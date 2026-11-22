@@ -62,7 +62,13 @@ Copy-Item $envSrc (Join-Path $out 'env.local')
 $server = Join-Path $repo 'SERVER.local.md'
 if (Test-Path $server) { Copy-Item $server (Join-Path $out 'SERVER.local.md') }
 $private = Join-Path $repo '.local\private'
-if (Test-Path $private) { Copy-Item $private (Join-Path $out 'private') -Recurse }
+if (Test-Path (Join-Path $private '.git')) {
+  # С 2026-11-22 бизнес-файлы живут в приватном репозитории open-finance-private:
+  # на Mac его клонируют, а копия .git отсюда затёрла бы тот клон.
+  Write-Host '  .local\private — git-репозиторий, на Mac клонируется отдельно; в пакет не кладу'
+} elseif (Test-Path $private) {
+  Copy-Item $private (Join-Path $out 'private') -Recurse
+}
 
 Write-Host '→ 5. sha256'
 $lines = Get-ChildItem $out -Recurse -File | Sort-Object FullName | ForEach-Object {

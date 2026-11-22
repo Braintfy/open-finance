@@ -237,7 +237,7 @@ export async function insertRealizationBatch(
   if (args.rows.length === 0) return { inserted: 0, mismatched: 0 };
 
   let mismatched = 0;
-  const inserts: NewOzonRealizationRow[] = args.rows.map((r) => {
+  const inserts: NewOzonRealizationRow[] = args.rows.map((r, idx) => {
     const plan = mapRealizationRow(r);
     if (plan.residualRub > MISMATCH_TOLERANCE_RUB) mismatched += 1;
     return {
@@ -245,6 +245,7 @@ export async function insertRealizationBatch(
       accountId: ctx.accountId,
       periodFrom: args.periodFrom,
       periodTo: args.periodTo,
+      rowNo: idx + 1,
       sku: plan.sku,
       offerId: plan.offerId,
       qty: plan.qty,

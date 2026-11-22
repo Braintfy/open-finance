@@ -119,7 +119,9 @@ if [ -f "$BUNDLE/SERVER.local.md" ]; then
   (umask 077; cp "$BUNDLE/SERVER.local.md" "$OF_APP_DIR/SERVER.local.md")
   echo "✓ SERVER.local.md → $OF_APP_DIR (вне git по маске *.local.md)"
 fi
-if [ -d "$BUNDLE/private" ]; then
+if [ -d "$BUNDLE/private" ] && [ -d "$HOME/of-private/.git" ]; then
+  echo "  ~/of-private — клон приватного репозитория, файлы из пакета не копирую (берите git pull)"
+elif [ -d "$BUNDLE/private" ]; then
   mkdir -p "$HOME/of-private" && chmod 700 "$HOME/of-private"
   cp -R "$BUNDLE/private/." "$HOME/of-private/"
   echo "✓ бизнес-файлы → ~/of-private"

@@ -282,6 +282,8 @@ export const ozonRealization = pgTable(
       .references(() => marketplaceAccounts.id, { onDelete: 'cascade' }),
     periodFrom: timestamp('period_from').notNull(),
     periodTo: timestamp('period_to').notNull(),
+    /** Порядковый номер строки в ответе площадки внутри периода (с 1); ключ проводки слоя метрик. */
+    rowNo: integer('row_no'),
     sku: varchar('sku', { length: 200 }),
     offerId: varchar('offer_id', { length: 200 }),
     qty: integer('qty').notNull().default(0),
