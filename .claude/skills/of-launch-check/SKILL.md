@@ -4,7 +4,7 @@ version: 1.0.0
 description: |
   Technical go-live gate for Open Finance before letting real users in: cross-tenant isolation, security audit status, 152-ФЗ operator details, feature flags, backups, single-instance limits. Produces a go / no-go verdict with a blocker list.
   TRIGGER when: user says «готовы ли к публичному запуску», «гейт запуска», «открываем регистрацию», «пускаем чужих пользователей», or before flipping FEATURE_OPEN_REGISTRATION on.
-  DO NOT TRIGGER when: routine release to the Pi (use `of-deploy-pi`) or a code diff review (use `of-review` / `of-security-reviewer`).
+  DO NOT TRIGGER when: routine release to the hub (use `of-deploy-mac`) or a code diff review (use `of-review` / `of-security-reviewer`).
 allowed-tools:
   - Bash
   - Read
@@ -71,10 +71,10 @@ grep -n "LEGAL_OPERATOR" -A 8 src/lib/legal.ts
 
 ## 6. Бэкапы и восстановление
 
-- Регулярный `pg_dump -Fc` настроен и **выгружается за пределы Pi**; дамп содержит финданные, ПДн и зашифрованные секреты.
+- Регулярный `pg_dump -Fc` настроен и **выгружается за пределы сервера**; дамп содержит финданные, ПДн и зашифрованные секреты.
 - `.env.production` бэкапится **отдельно** от дампов — без `INBOX_SECRET_KEY`/`MARKETPLACE_SECRET_KEY` восстановленный дамп не расшифрует креды Ozon/IMAP.
 - Восстановление хоть раз проверено на практике (не «по инструкции»). Не проверено = **warning**, для публичного запуска с чужими данными — **blocker**.
-- Порядок отката релиза — `.claude/skills/of-deploy-pi/SKILL.md` §6.
+- Порядок отката релиза — `.claude/skills/of-deploy-mac/SKILL.md` §4.
 
 ## 7. Вердикт
 

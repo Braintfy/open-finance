@@ -4,7 +4,7 @@ version: 1.0.0
 description: |
   Safely applying Drizzle migrations in Open Finance (dev and prod) and repairing a desynced `drizzle.__drizzle_migrations` journal: diagnostics, baseline insert, index-name check, and the never-mix-push-and-migrate rule.
   TRIGGER when: user says «накати миграции», «db:migrate падает», «already exists при миграции», «журнал миграций разъехался», or a finished schema change needs to reach a database.
-  DO NOT TRIGGER when: designing the schema itself (use `of-db-change`) or doing a full production deploy (use `of-deploy-pi`, which calls this one for the migration step).
+  DO NOT TRIGGER when: designing the schema itself (use `of-db-change`) or doing a full production deploy (use `of-deploy-mac`, which calls this one for the migration step).
 allowed-tools:
   - Bash
   - Read
@@ -15,7 +15,7 @@ allowed-tools:
 # Применение миграций Open Finance
 
 > Правила домена (multi-tenant, `workspace_id`-скоуп, postgres.js-грабли, JSONB merge) — `.cursor/rules/drizzle.mdc`. **Прочитать первым шагом.**
-> Проектирование схемы и генерация миграции — `.claude/skills/of-db-change/SKILL.md`. Прод-контур — `.claude/skills/of-deploy-pi/SKILL.md`.
+> Проектирование схемы и генерация миграции — `.claude/skills/of-db-change/SKILL.md`. Прод-контур — `.claude/skills/of-deploy-mac/SKILL.md` (legacy Pi — `of-deploy-pi`).
 > Первоисточник свежей грабли про журнал — `LEARNING_LOG.md`, запись **2026-08-12 «`db:push` в дев-БД ломает журнал Drizzle»**. Здесь — процедура, текст граблей не дублируем.
 
 ## Главное правило
@@ -74,7 +74,7 @@ docker exec -i openfinance-postgres psql -U openfinance_user -d <база> -v ON
   < drizzle/init/02-vector-indexes.sql
 ```
 
-Перед прод-миграцией — **`pg_dump -Fc` без исключений** (см. `of-deploy-pi` §3).
+Перед прод-миграцией — **`pg_dump -Fc` без исключений** (см. `of-deploy-mac` §2).
 
 ## 3. Рассинхрон журнала → baseline (а не `push` поверх)
 

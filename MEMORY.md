@@ -1,17 +1,17 @@
 # MEMORY.md — Open Finance
 
 > Handoff проекта. Читается **вторым** шагом bootstrap'а (после `START.md`): полный рабочий контекст без reverse-engineering.
-> **Фактический размер: 372 строки / 43,4K символов ≈ 13,8K токенов** (измерено `js-tiktoken`, o200k_base — 2026-08-12). Бюджет по `.claude/skills/of-end-session/SKILL.md`: **`LC_ALL=en_US.UTF-8 wc -m` ≤ 50 000 символов (НЕ `wc -c` — он считает байты, кириллица = 2 байта)** (строки — вторичная метрика, ориентир ≤ 400), **ни одна строка файла > 1100 символов** (сигнал, что запись пора разбивать или архивировать). При превышении — выносить нарративы в `docs/memory-archive/`, а не занижать оценку в шапке.
+> **Фактический размер: 350 строк / 48,6K символов ≈ 15,5K токенов** (измерено `js-tiktoken`, o200k_base — 2026-11-22). Бюджет по `.claude/skills/of-end-session/SKILL.md`: **`LC_ALL=en_US.UTF-8 wc -m` ≤ 50 000 символов (НЕ `wc -c` — он считает байты, кириллица = 2 байта)** (строки — вторичная метрика, ориентир ≤ 400), **ни одна строка файла > 1100 символов** (сигнал, что запись пора разбивать или архивировать). При превышении — выносить нарративы в `docs/memory-archive/`, а не занижать оценку в шапке.
 > Историю и детальные нарративы смотри в `docs/memory-archive/` (индекс — `docs/memory-archive/README.md`; читать **только по запросу**, не на старте).
 
 ## Bootstrap новой сессии (триггер «загрузи контекст Open Finance»)
 
-1. **`START.md`** — карта проекта, жёсткие правила, маршрутизация задач (~5K токенов).
-2. **`MEMORY.md`** (этот файл) — текущее состояние, ключевые файлы, активные грабли (**~13,8K токенов**).
+1. **`START.md`** — карта проекта, жёсткие правила, маршрутизация задач (~5,6K токенов).
+2. **`MEMORY.md`** (этот файл) — текущее состояние, ключевые файлы, активные грабли (**~15,5K токенов**).
 3. **`git log --oneline -20`** — последние коммиты (~0.5K токенов).
 4. (Опц., вне обязательных 3 шагов) **agentmemory MCP `memory_smart_search`** — точечно для исторических вопросов («когда мы перешли с X на Y»). См. `docs/MEMORY_SETUP.md`.
 
-После обязательных 3 шагов = **≈19K токенов** и можно работать любой сложности. Дальше — **только релевантное конкретной задаче** (см. таблицу маршрутизации в `START.md`).
+После обязательных 3 шагов = **≈21K токенов** и можно работать любой сложности. Дальше — **только релевантное конкретной задаче** (см. таблицу маршрутизации в `START.md`).
 
 ## Что НЕ загружать по умолчанию
 
@@ -33,14 +33,13 @@ Context7: `mcp0_resolve-library-id` → `mcp0_query-docs`. Не более 3 в�
 
 ## Идентичность проекта
 
-> **Цель пересмотрена 2026-11-17:** приватный хаб продавца на Pi, не публичный SaaS — канон `docs/HUB_PLAN.md`; роли моделей — `.claude/ORCHESTRATION.md`; сервер — `docs/SERVER.md`. Рабочая машина — Windows-ПК: абсолютных путей в доках не писать.
+> **Цель пересмотрена 2026-11-17:** приватный хаб продавца на своём сервере, не публичный SaaS — канон `docs/HUB_PLAN.md`; роли моделей — `.claude/ORCHESTRATION.md`; сервер — `docs/SERVER.md`. Рабочая машина — Windows-ПК: абсолютных путей в доках не писать.
 > **Решение владельца 2026-11-18 — хаб голова и центр по остаткам:** физический остаток и запись остатков в Ozon/WB — только хаб; сайты читают остатки и отдают хабу заказы. Канон — `docs/SITES_HUB_ARCHITECTURE.md`; хэндоффы по этапам 0, 3, 4 — в `docs/HUB_PLAN.md`.
 
-**Open Finance** — AI-первая модульная финансовая платформа для предпринимателей РФ (селлеры OZON/WB/ЯМ, ИП, фрилансеры, малый бизнес).
+**Open Finance** — приватный хаб одного продавца: Ozon, Wildberries, сайты, юнит-экономика, налоги, остатки. Next.js 15, один процесс, Postgres. Tauri, мобильное приложение и публичный SaaS сняты (`docs/HUB_PLAN.md` §1).
 
-- **Сейчас:** Next.js 15 SaaS.
-- **Phase 2:** Tauri 2.0 desktop.
-- **Phase 3:** React Native + Expo mobile.
+- **Сервер (2026-11-22):** MacBook — канон установки `docs/DEPLOY_MAC.md`, скрипты `deploy/macos/`, рутина — скил `of-deploy-mac`; доступ — Tailscale (рекомендация, ждёт владельца). Пока Mac готовится — локально на Windows-ПК (`docs/LOCAL_RUN.md`). Pi с v0.54 — legacy. Секреты и база переезжают пакетом по SSH, в git — никогда (ветка публичного репозитория тоже публична).
+- **Интерфейс новых страниц** — `docs/HUB_UI.md` (видео-референс владельца 2026-11-22): большое число с изменением, подписи аномалий на графике, очередь «Требует внимания» с подтверждением Enter/Esc.
 - **Новые разделы — обычные страницы с вкладками и таблицами (решение владельца 2026-11-18, `docs/HUB_PLAN.md` §4); готового образца в проекте нет — все нынешние страницы, включая склад, собраны на BlockGrid; первой обычной страницей станет «Аналитика». Конструктор BlockGrid остаётся только на сводной и на уже существующих страницах; новые блоки — лишь плитки-витрины поверх общего слоя метрик.**
 - **Источник правды версии:** первый заголовок `## [X.Y.Z]` в `CHANGELOG.md` + `git log` (`package.json` остался на `0.5.0`, не используется). UI читает версию через `src/lib/version.ts` (`APP_VERSION`), значение инжектируется в build-time из `CHANGELOG.md` через `next.config.mjs` → `env.NEXT_PUBLIC_APP_VERSION`. В доках версию НЕ хардкодить.
 
@@ -116,7 +115,7 @@ docs/memory-archive/      исторические разделы MEMORY.md (п�
 
 ## Агентная обвязка `.claude/`
 
-Карта — `.claude/README.md`; **актуальный состав смотреть через `ls .claude/{skills,agents,workflows}`** (числа и версии здесь НЕ хардкодим). Покрытие скилами: верификация, ритуал конца сессии (**канон** — `of-end-session`), smoke-тесты, новый блок / изменение схемы БД / **применение миграций** / AI-маршрут / AI-tool / колонка Ozon, маршрутизация памяти, **прод-деплой на Raspberry Pi** (`of-deploy-pi`) и **технический гейт публичного запуска** (`of-launch-check`). Сабагенты — доменные `of-*-dev` + read-only `of-code-reviewer`/`of-security-reviewer`. Воркфлоу — `of-test-sweep`, `of-review`, `of-rules-audit`. `settings.json` (permissions + hooks) **активен**; агент его сам не правит — изменения предлагает пользователю текстом. PreToolUse-хук `scripts/claude-rules-hint.sh` — аналог path-scoped правил Cursor (дедуп раз в сессию на домен).
+Карта — `.claude/README.md`; **актуальный состав смотреть через `ls .claude/{skills,agents,workflows}`** (числа и версии здесь НЕ хардкодим). Покрытие скилами: верификация, ритуал конца сессии (**канон** — `of-end-session`), smoke-тесты, новый блок / изменение схемы БД / **применение миграций** / AI-маршрут / AI-tool / колонка Ozon, маршрутизация памяти, **прод-деплой на MacBook-хаб** (`of-deploy-mac`; Pi — legacy `of-deploy-pi`) и **технический гейт публичного запуска** (`of-launch-check`). Сабагенты — доменные `of-*-dev` + read-only `of-code-reviewer`/`of-security-reviewer`. Воркфлоу — `of-test-sweep`, `of-review`, `of-rules-audit`. `settings.json` (permissions + hooks) **активен**; с 2026-11-22 агенту разрешены git add/commit/push, gh, pnpm, docker (deny — force-push, миграции, `.env`); правится только по прямой просьбе владельца. PreToolUse-хук `scripts/claude-rules-hint.sh` — аналог path-scoped правил Cursor (дедуп раз в сессию на домен).
 
 **Инварианты обвязки (не нарушать):**
 - Доменные правила живут ТОЛЬКО в `.cursor/rules/*.mdc` — скилы/агенты на них ссылаются, копии текста правил запрещены (уже было 4 дрейфующих копии до v0.41.0).
@@ -273,14 +272,6 @@ docs/memory-archive/      исторические разделы MEMORY.md (п�
 - Приоритет credentials: `user_ai_credentials (enabled) > tenants.settings.aiExternal > Ollama`.
 - `parseAction()` понимает fenced/unfenced JSON, `update_block`, `create_block`, `text_only`.
 
-## Аккаунт / 152-ФЗ (краткая навигация, v0.44.0)
-
-- **Согласие на ПДн:** `users.consent_version`/`consent_at`; версия и реквизиты оператора (плейсхолдеры!) — `src/lib/legal.ts` (`PRIVACY_POLICY_VERSION`). Обязательный чекбокс на `/register` + валидация `consent` в `/api/auth/register` → пишется в `register()` action.
-- **Privacy policy:** публичная `/privacy` (`src/app/privacy/page.tsx`), добавлена в `PUBLIC_PATHS` middleware.
-- **Удаление аккаунта (ручное подтверждение super_admin):** таблица `account_deletion_requests` (FK `SET NULL` + email-снапшот → строка-аудит переживает удаление), queries `src/lib/account/deletion-queries.ts`. Self-service — settings `danger-zone.tsx` + `/api/account/{deletion-request,ai-data}`. Очередь — `/app/admin/deletion-requests` + `/api/admin/deletion-requests` (POST=super_admin, каскад tenant+user через FK CASCADE).
-- **Очистка AI-данных:** `clearUserAiData()` — отчёты блоков/разделов + Ozon AI-инсайты + BYOK (`user_ai_credentials`), скоуп tenant+user.
-- **Миграция:** `drizzle/0009_conscious_squirrel_girl.sql` / `drizzle/init/15-account-deletion.sql` (НЕ применять автоматически — команды пользователю).
-
 ## Marketplace Integrations (краткая навигация)
 
 - **Foundation (v0.17.0):** `src/lib/db/schema/marketplaces.ts`, `src/lib/marketplaces/{types,crypto,queries}.ts`, `src/lib/marketplaces/ozon/{client,endpoints,types,upsert,upsert-plan}.ts`, `sync/{products,prices,stocks,orders,realization,transactions,turnover,analytics-data,clusters,warehouse-stocks,fbs-warehouse-stocks,perf-{campaigns,sku-stats,cpo-daily,expense-daily}}.ts`.
@@ -295,11 +286,11 @@ docs/memory-archive/      исторические разделы MEMORY.md (п�
 
 ## Unit Economics (краткая навигация)
 
-- **Types/calculate:** `src/lib/unit-economics/{types,ozon/{tariffs-2026-04-07,calculate,migrate},yandex/{tariffs-2026-04-01,calculate}}.ts`.
+- **Types/calculate:** `src/lib/unit-economics/{types,ozon/{calculate,migrate},yandex/calculate}.ts`; актуальные паки — `ozon/tariffs-2026-08-30.ts`, `yandex/tariffs-2026-07-01.ts` (апрельские заморожены).
 - **Bindings:** `src/lib/unit-economics/bindings.ts`, `src/lib/unit-economics/use-live-block-values.ts`.
 - **Tabs CRUD:** `src/lib/db/schema/unit-economics-tabs.ts`, `src/app/api/unit-economics/tabs/*`.
 - **Import Ozon Analytics → My Store:** `src/lib/unit-economics/ozon-to-my-store.ts`, `src/components/unit-economics/ozon-import-from-analytics-dialog.tsx`, `src/app/api/unit-economics/import/ozon-analytics/route.ts`.
-- **Tariff versioning:** `OZON_TARIFF_VERSION = 'ozon_2026_04_07'`, `YANDEX_TARIFF_VERSION = 'yandex_2026_04_01'`. Никогда не редактировать inplace.
+- **Tariff versioning:** значение константы — по актуальному паку (сверять грепом `OZON_TARIFF_VERSION`/`YANDEX_TARIFF_VERSION`, здесь не хардкодим). Никогда не редактировать inplace.
 
 ## Sheet / custom.data / Excel Cell
 
@@ -308,12 +299,9 @@ docs/memory-archive/      исторические разделы MEMORY.md (п�
 - **`custom.data`** (v0.18.26 + v0.22.0) — multi-column блок «Данные». Formula engine portable client+server. Notion-style popover с табами «Значение/Формула/Связь». Sticky formula bar, DnD-реордер, виртуализация при `rows > 50`. Draggable popover, cell-pick mode (v0.22.0).
 - **Money metadata:** `sheet`/`excel.cell` сохраняют `moneyRefs: Record<string, boolean>` в config; `custom.data` — `cells[colId].isMoney`. KPI публикуют `__money: 'col1,col2'` через `useBlockValuePublisher`.
 
-## RAG / AI Orchestrator (TODO)
+## Наследие SaaS
 
-- Schema готова: `src/lib/db/schema/ai.ts` (`memory_chunks`, `ai_usage`, `ai_audit_log`, `ai_agents`).
-- `src/lib/ai/orchestrator.ts` пока scaffold.
-- `src/lib/ai/memory/search.ts` TODO для hybrid semantic + full-text + RRF.
-- Векторные индексы вручную: `drizzle/init/02-vector-indexes.sql`.
+- 152-ФЗ, удаление аккаунта, RAG/оркестратор (заглушки) — `docs/memory-archive/saas-legacy.md`; по `HUB_PLAN.md` удаляются или заморожены.
 
 ## Inbox / Currency / Boards (краткая навигация)
 
@@ -348,7 +336,7 @@ pnpm tsx scripts/test-<name>.ts         # smoke-тест; список — ls sc
 
 - **Схема БД и миграции — командами пользователю, самому не запускать.** Канон: `.claude/skills/of-db-change/SKILL.md` (схема) и `.claude/skills/of-db-migrate/SKILL.md` (применение, dev/прод, baseline журнала при рассинхроне).
 - Все init-файлы разом: `for f in drizzle/init/*.sql; do docker exec -i openfinance-postgres psql -U openfinance_user -d openfinance_dev < "$f"; done`.
-- **Прод-деплой на Raspberry Pi** — канон `.claude/skills/of-deploy-pi/SKILL.md` (+ `docs/DEPLOY_RPI5.md` как справочник по фазам и реестру граблей).
+- **Прод-деплой на MacBook-хаб** — канон `.claude/skills/of-deploy-mac/SKILL.md` (+ `docs/DEPLOY_MAC.md` — установка и перенос с ПК). Старый Pi — `of-deploy-pi` (legacy).
 - Карта «домен → тесты» и прогон всех — `.claude/skills/of-run-tests/SKILL.md`; параллельно — воркфлоу `of-test-sweep`. **Грабля:** `pnpm tsx` в песочнице падает с `EPERM listen` — запускать без sandbox.
 ## Что отложили (канон — `PLAN.md` → «Отложенные задачи»)
 
@@ -359,21 +347,4 @@ pnpm tsx scripts/test-<name>.ts         # smoke-тест; список — ls sc
 - **Перформанс:** Этап 3c — per-block `useQuery`-кэш тяжёлых Ozon-блоков (нужен живой сервер для проверки sync-refresh/period).
 ## Файлы документации (по запросу задачи)
 
-- `START.md`, `MEMORY.md`, `CLAUDE.md`, `AGENTS.md` — bootstrap + правила (читаются при загрузке контекста).
-- `.cursor/rules/*.mdc` — path-scoped правила Cursor 2026 (auto-attach по globs).
-- `CHANGELOG.md`, `PLAN.md` — только по запросу.
-- `docs/memory-archive/*` — историческая память.
-- `docs/MEMPALACE_RUNBOOK.md` — legacy mempalace (deprecated с v0.22.4; актуальная память — `docs/MEMORY_SETUP.md`).
-- `docs/SECURITY.md` — **обязательно** при работе с секретами/сетью/биллингом.
-- `docs/DEPLOY_RPI5.md` — справочник по минисерверу Raspberry Pi 5 16GB: фазы A-H первого деплоя, реестр граблей §11. **Канон рутины обновления — скил `.claude/skills/of-deploy-pi/SKILL.md`** (rsync → build → бэкап → migrate → restart → health → откат). Роли: пользователь прошивает ОС/даёт SSH, Claude настраивает и деплоит.
-- `docs/CASHFLOW_BLOCKS.md`, `docs/KPI_GRID.md`, `docs/CUSTOM_DATA_BLOCK.md`, `docs/UNIT_ECONOMICS_TABS.md` — блочные системы.
-- `docs/AI_TOOLS.md`, `docs/AI_VISION.md` — AI integration.
-- `docs/MARKETPLACES_OZON_PERFORMANCE.md`, `docs/MARKETPLACES_FUTURE_PLAN.md`, `docs/OZON_ADS_GAP.md` — Ozon.
-- `docs/LK_V2_PLAN.md` — **канон ЛК v2**: воркспейсы («кабинеты»), переработка блоков, VLESS-VPN (этапы).
-- `docs/TENANT_SCOPING.md`, `docs/SECURITY_AUDIT.md`, `docs/SMARTCAPTCHA.md` — tenant-гейт I1 и аудит безопасности.
-- `docs/AI_PROMPT_LAYERS.md`, `docs/AI_ENVIRONMENT_BLUEPRINT.md` — иерархия промптов и перенос схемы «памяти и правил».
-- `docs/PAGE_PERIODS.md` — единая система периодов.
-- `docs/BILLING.md`, `docs/LICENSING.md`, `docs/DESKTOP_STRATEGY.md`, `docs/DESKTOP_PLAN.md`, `docs/PERSONAL_USE.md`, `docs/ONBOARDING.md` — продуктовое.
-- `docs/EMAIL_BEGET.md`, `docs/LOCAL_AI.md`, `docs/VPN_FOR_AI.md`, `docs/ARCHITECTURE.md` — инфраструктура (`docs/ARCHITECTURE.md` — целевая карта, часть блоков ещё план).
-- `docs/MODULES.md` — исторический (описывает `src/modules/` + tRPC, которых в проекте нет); реальный реестр — `src/lib/modules/registry.ts`.
-- `LEARNING_LOG.md` — append-only AI learnings (новые грабли пишутся сюда, раз в неделю → MEMORY.md).
+Полный список с назначением каждого файла — `CLAUDE.md`, раздел «Документация»; маршрутизация по задачам — `START.md`. Новые грабли — в `LEARNING_LOG.md` (append-only, раз в неделю → сюда).

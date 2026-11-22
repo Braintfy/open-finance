@@ -2,8 +2,8 @@
 name: of-deploy-pi
 version: 1.0.0
 description: |
-  Canonical production deploy routine for Open Finance on the Raspberry Pi 5 mini-server: rsync → install → build → migrate → restart → health check. Covers backup-before-migration, the migration/restart ordering rule, and post-deploy verification.
-  TRIGGER when: user says «задеплой на Pi», «выкати на прод», «обнови сервер», «релиз на минисервер», or asks to apply a finished change on the production server.
+  LEGACY since 2026-11-22 (the hub server is a MacBook — use of-deploy-mac). Deploy routine for the old Raspberry Pi 5 that still runs v0.54: rsync → install → build → migrate → restart → health check. Covers backup-before-migration, the migration/restart ordering rule, and post-deploy verification.
+  TRIGGER when: user explicitly says «задеплой на Pi» or «обнови Pi».
   DO NOT TRIGGER when: first-time provisioning of a fresh Pi (that is `docs/DEPLOY_RPI5.md` phases A-H), local dev work, or migration mechanics only (use `of-db-migrate`).
 allowed-tools:
   - Bash

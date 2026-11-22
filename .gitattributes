@@ -7,3 +7,4 @@
 *.service text eol=lf
 *.timer text eol=lf
 *.path text eol=lf
+*.plist text eol=lf

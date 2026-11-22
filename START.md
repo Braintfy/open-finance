@@ -3,10 +3,10 @@
 > Первый файл AI-агента в новой сессии. Триггер: «загрузи контекст Open Finance» / «прогрев of».
 > Остальная документация — **по запросу**, не по умолчанию.
 
-## Bootstrap (3 шага, ~19K токенов)
+## Bootstrap (3 шага, ~21K токенов)
 
-1. **`START.md`** (этот файл, ~5K токенов) — карта проекта, правила, маршрутизация.
-2. **`MEMORY.md`** (**~13,8K токенов**, ~370 строк) — текущее состояние, инварианты, активные грабли. Детальные нарративы вынесены в `docs/memory-archive/` — читать только по запросу.
+1. **`START.md`** (этот файл, ~5,6K токенов) — карта проекта, правила, маршрутизация.
+2. **`MEMORY.md`** (**~15,5K токенов**, ~350 строк) — текущее состояние, инварианты, активные грабли. Детальные нарративы вынесены в `docs/memory-archive/` — читать только по запросу.
 3. **`git log --oneline -20`** (~0.5K) — последние коммиты.
 
 После этого можно работать любой сложности. Дальше — **только релевантное конкретной задаче** (см. таблицу маршрутизации).
@@ -109,7 +109,7 @@ src/
 | **Аналитика / P&L / любая метрика прибыли** | `docs/METRICS_LAYER_DESIGN.md` — единый слой метрик (журнал проводок → дневные факты → формулы). Новые метрики считать только через него, своих формул в блоках и роутах не заводить. |
 | **Сервер: доступ, бэкап, перенос на NVMe** | `docs/SERVER.md` (паспорт, SSH с новой машины), `docs/BACKUP_RESTORE.md` (бэкап/восстановление/NVMe), секреты — `SERVER.local.md` (вне git). |
 | **Сайты и остатки: единый остаток, запись остатков в Ozon, заказы сайтов** | **`docs/SITES_HUB_ARCHITECTURE.md`** — канон с 2026-11-18: хаб — голова и единственный писатель остатков в маркетплейсы; сайты (ShopA, ShopB) остатки только читают и отдают хабу заказы; служба склада на VPS — пограничная копия. Код сайтов и службы — в их репозиториях (`Braintfy/shopa`, `Braintfy/shopb-site`, служба — `deploy/inventory/`). |
-| **Деплой на прод (Raspberry Pi 5)** | **Канон рутины — скил `of-deploy-pi`** (rsync → install → build → бэкап → migrate → restart → health-чек → откат). Справочник по железу, фазам первого деплоя и реестру граблей — `docs/DEPLOY_RPI5.md`. Сопутствующее: `deploy/xray/README.md` (VLESS), `docs/VPN_FOR_AI.md`. |
+| **Деплой на прод (MacBook-хаб)** | **Канон рутины — скил `of-deploy-mac`** (git pull → install → build → гейт миграций → restart → health → откат). Первая установка и перенос с ПК — `docs/DEPLOY_MAC.md`, скрипты — `deploy/macos/`. Старый Pi (v0.54, legacy) — скил `of-deploy-pi` и `docs/DEPLOY_RPI5.md`. |
 | **Готовность к публичному запуску** | Скил `of-launch-check` (технический гейт: tenant-изоляция, статусы `docs/SECURITY_AUDIT.md`, реквизиты в `src/lib/legal.ts`, фичефлаги, бэкапы, one-instance). Продуктовая часть запуска — `docs/ROADMAP_V2.md`. |
 | **Tauri / desktop** | `docs/DESKTOP_STRATEGY.md` (выбор стека), `docs/DESKTOP_PLAN.md` (план работ), `docs/LICENSING.md`. |
 | **Локальный AI / Ollama / VPN** | `docs/LOCAL_AI.md`, `docs/VPN_FOR_AI.md`. |
@@ -122,7 +122,7 @@ src/
 | **Верификация / smoke-тесты** | Скилы `.claude/skills/of-verify`, `of-run-tests`; все тесты параллельно — воркфлоу `of-test-sweep`. |
 | **Ревью перед коммитом** | Сабагенты `of-code-reviewer`/`of-security-reviewer` или воркфлоу `of-review` (мультиагентный с верификацией находок). |
 | **Конец сессии (CHANGELOG/MEMORY/handoff)** | **Канон:** `.claude/skills/of-end-session/SKILL.md`. |
-| **Процедуры** | Скилы `of-new-block`, `of-db-change`, `of-db-migrate`, `of-new-ai-route`, `of-new-ai-tool`, `of-ozon-column`, `of-deploy-pi`, `of-launch-check`, `of-memory`. Полная карта — `.claude/README.md`. |
+| **Процедуры** | Скилы `of-new-block`, `of-db-change`, `of-db-migrate`, `of-new-ai-route`, `of-new-ai-tool`, `of-ozon-column`, `of-deploy-mac`, `of-deploy-pi` (legacy), `of-launch-check`, `of-memory`. Полная карта — `.claude/README.md`. |
 
 ## Команды
 

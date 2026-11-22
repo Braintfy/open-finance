@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- PURPOSE: Postgres 16 + pgvector на 127.0.0.1:5434 — база Open Finance, стартует при загрузке -->
+<!-- Шаблон: __USER__/__APP_DIR__/__BREW__/__LOG_DIR__ подставляет deploy/macos/install-launchd.sh. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.openfinance.postgres</string>
+  <key>UserName</key>
+  <string>__USER__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>__APP_DIR__/deploy/macos/of-run.sh</string>
+    <string>postgres</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__APP_DIR__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>OF_APP_DIR</key>
+    <string>__APP_DIR__</string>
+    <key>OF_BREW</key>
+    <string>__BREW__</string>
+    <key>OF_LOG_DIR</key>
+    <string>__LOG_DIR__</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ExitTimeOut</key>
+  <integer>60</integer>
+  <key>StandardOutPath</key>
+  <string>__LOG_DIR__/launchd-postgres.err</string>
+  <key>StandardErrorPath</key>
+  <string>__LOG_DIR__/launchd-postgres.err</string>
+</dict>
+</plist>
