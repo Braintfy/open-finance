@@ -9,7 +9,12 @@
 - Прод работает: `https://of-server.local` → вход 200, `/api/health` → `"db":"ok"`, версия совпадает с `CHANGELOG.md`.
 - Код — чистый клон `origin/main` в `~/srv/open-finance`; миграции применены все (0000–0017).
 - **База — свежая установка без данных**: администратор и его арендатор, Ozon не подключён, синк каждое утро пишет «синхронизировать нечего».
-- **Следующий шаг — перенос реальной базы с ПК** (§5). Делает агент ПК.
+- **Следующий шаг — перенос реальной базы с ПК** (§5). Делает агент ПК:
+  1. `git pull` в рабочей копии ПК (канон сервера — этот файл, v0.59.0).
+  2. Ключ ПК на сервер (§3), проверка `ssh of-server 'echo ok'`.
+  3. `ssh of-server 'bash ~/srv/open-finance/deploy/macos/import-on-mac.sh --check-target'` — база сервера всё ещё без данных.
+  4. `export-from-pc.ps1 -MacHost firay@of-server.local` → `import-on-mac.sh ~/of-transfer/<метка> --replace-empty-prod` (§5); миграции, если база ПК отстаёт, — `deploy.sh --migrate` после «да» владельца.
+  5. Удалить пакет на обеих машинах; синк Ozon на ПК не запускать. Дальше разработка как обычно: `git push` → `ssh of-server '…/deploy.sh'` (§4).
 
 ## 1. Схема
 
@@ -51,26 +56,26 @@ launchd local.openfinance.awake     ──> caffeinate -s (не засыпать
 
 ## 3. SSH для агентов с других машин
 
-Сейчас вход по паролю. Каждая машина (ПК, ноутбук) один раз добавляет свой ключ; пароль спросят последний раз.
+Сейчас вход по паролю. Каждая машина (ПК, ноутбук) один раз добавляет свой ключ — обычный `id_ed25519` (как в `~/mac-server/docs/CONNECT.md` на сервере); пароль `firay` спросят последний раз, вводит владелец.
 
 **Windows-ПК (PowerShell):**
 ```powershell
-ssh-keygen -t ed25519 -f $env:USERPROFILE\.ssh\of_server -C "pc -> of-server"   # если ключа ещё нет
-type $env:USERPROFILE\.ssh\of_server.pub | ssh firay@of-server.local "umask 077; mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys"
+if (-not (Test-Path $env:USERPROFILE\.ssh\id_ed25519)) { ssh-keygen -t ed25519 -f $env:USERPROFILE\.ssh\id_ed25519 -N '""' -C "$env:COMPUTERNAME" }
+type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh firay@192.168.31.55 "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
 ```
 **Ноутбук (macOS):**
 ```bash
-ssh-keygen -t ed25519 -f ~/.ssh/of_server -C "laptop -> of-server"
-ssh-copy-id -i ~/.ssh/of_server.pub firay@of-server.local
+[ -f ~/.ssh/id_ed25519 ] || ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N '' -C "$(hostname -s)"
+ssh-copy-id -i ~/.ssh/id_ed25519.pub firay@of-server.local
 ```
-Затем в `~/.ssh/config` (на Windows — `%USERPROFILE%\.ssh\config`):
+Короткое имя `of-server` (им пользуются скил `of-deploy-mac` и примеры ниже) — в `~/.ssh/config` (на Windows — `%USERPROFILE%\.ssh\config`):
 ```
 Host of-server
   HostName of-server.local
   User firay
-  IdentityFile ~/.ssh/of_server
+  IdentityFile ~/.ssh/id_ed25519
 ```
-Если Windows не находит `of-server.local` (mDNS) — `HostName 192.168.31.55`. Проверка: `ssh of-server 'echo ok'` без пароля.
+Если Windows не находит `of-server.local` (mDNS) — `HostName 192.168.31.55`. Проверка: `ssh of-server 'echo ok'` без пароля. Без этой записи везде вместо `of-server` — `firay@of-server.local`.
 
 **Отключить вход по паролю** — только владелец и только когда ключи всех машин проверены: `sudo bash ~/srv/open-finance/deploy/macos/ssh-keys-only.sh` (скрипт сам откажется, если `authorized_keys` пуст). Вернуть — `sudo rm /etc/ssh/sshd_config.d/000-of-keys-only.conf && sudo launchctl kickstart -k system/com.openssh.sshd`.
 
