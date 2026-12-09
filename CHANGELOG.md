@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.59.0] - 2026-12-09
+
+> Код приложения и схема БД не менялись. **Прод на Mac `of-server.local` работает по канону из git**: прод-каталог `~/srv/open-finance` (чистый клон), на прод-базе применены миграции 0016–0017 (база — свежая установка без данных, перед миграциями снят бэкап). Следующий шаг — перенос базы с ПК (`docs/DEPLOY_MAC.md` §5).
+
+### Changed — один канон сервера (`docs/DEPLOY_MAC.md`, `deploy/macos/`)
+
+- Сведены два варианта: канон 2026-11-22 (Homebrew Postgres, LaunchDaemons через sudo, Tailscale; на Mac не запускался) и незакоммиченный рабочий вариант сервера 2026-11-29 (Docker Postgres + Caddy, LaunchAgents `ru.openfinance.*`). Канон — то, что работает без sudo и прожило 10 дней: **Postgres и Caddy в Docker, LaunchAgents пользователя `local.openfinance.{app,ozon-sync,backup,awake}`**, HTTPS в LAN через Caddy с внутренним CA. Homebrew-Postgres + LaunchDaemons и Tailscale — опции (`OF_DB_MODE=brew`, `install.sh --system`, §9).
+- **`docs/DEPLOY_MAC.md`** — единственный паспорт прода: схема, где что лежит, SSH-ключи для агентов с ПК и ноутбука, деплой по SSH, перенос базы, бэкап и проверка восстановлением, HTTPS, грабли, что проверено. `docs/SERVER.md` (Pi) — история.
+- **`deploy.sh`:** гейт миграций **до** `git pull` (код 3 — ничего не изменено), `--migrate` (бэкап → `db:migrate` → векторные индексы; только после «да» владельца), блокировка от параллельного деплоя, остановка приложения на время сборки, `pnpm install` без `NODE_ENV=production`, health с проверкой версии и HTTPS. Запуск с другой машины: `ssh of-server 'bash ~/srv/open-finance/deploy/macos/deploy.sh'`.
+- **`install.sh`** (вместо `install-launchd.sh`) — идемпотентная установка без sudo: контейнеры, рендер plist-ов в `~/Library/LaunchAgents`, снятие прежних агентов `ru.openfinance.*`; `--restart`, `--uninstall`, `--system`.
+- **`of-run.sh`:** приложение ждёт Docker Desktop (сам запускает) и `pg_isready`; синк Ozon и бэкап — раз в сутки после 05:00/04:00 МСК по ежечасному вызову с отметкой дня (не зависят от системного пояса, догоняют пропуск), таймаут синка 1 час; короткие задания пишут лог конвейером (хвост лога больше не теряется).
+- **`of-backup.sh`:** режимы Docker/Homebrew, в архиве CA Caddy и plist-ы, `counts.txt`, ротация по времени изменения, `OF_BACKUP_MIRROR` из `.env.production`. Каталог — `~/of-backups`.
+- **`import-on-mac.sh`:** работает с базой в Docker; `--replace-empty-prod` заменяет только базу свежей установки (≤1 пользователь и арендатор, 0 аккаунтов маркетплейсов, прочие таблицы пусты) после полного бэкапа; `--check-target` — проверка без изменений; `.env.production` собирается из ключей ПК и серверных настроек прода; `SERVER.local.md` с ПК — как `SERVER-pc.local.md`.
+- `export-from-pc.ps1`: подсказки под `of-server.local` и `--replace-empty-prod`, параметр `-Db` для базы с другим именем.
+- Скил `of-deploy-mac` 0.2.0 — сверен с первым реальным деплоем.
+
+### Added
+
+- `deploy/macos/docker-compose.server.yml`, `deploy/macos/Caddyfile` (из варианта 2026-11-29), шаблон `local.openfinance.awake` (`caffeinate -s`), `deploy/macos/ssh-keys-only.sh` — отключение входа по паролю в SSH владельцем, когда ключи добавлены.
+
+### Docs
+
+- `START.md`, `CLAUDE.md`, `MEMORY.md` — маршрутизация «Сервер» и «Деплой» на `docs/DEPLOY_MAC.md`; жёсткие правила не менялись (список из 14 пунктов в пяти файлах не трогался). `docs/HUB_PLAN.md` — статус этапа 0 и очереди. `LEARNING_LOG.md` — грабли 2026-11-29 и 2026-12-09.
+
 ## [0.58.0] - 2026-11-22
 
 > **Требуется миграция `drizzle/0017_metrics_layer.sql`** (восемь новых таблиц слоя метрик и колонка `ozon_realization.row_no`). Применяет владелец: `pnpm db:migrate` либо идемпотентный `drizzle/init/21-metrics.sql` — не смешивать оба пути в одной базе. Старые строки отчёта о реализации получат `row_no` только после пересинка своего периода.

@@ -1,0 +1,40 @@
+# PURPOSE: HTTPS-вход в Open Finance из локальной сети. Сертификат выпускает внутренний CA Caddy
+# (tls internal); его корневой сертификат один раз ставится в доверенные на ПК и ноутбуке
+# (как — docs/DEPLOY_MAC.md, раздел «HTTPS»). Наружу в интернет не открывать.
+{
+	# Корень CA в trust store контейнера не ставим — он нужен клиентам, не самому Caddy.
+	skip_install_trust
+	# Внутренние имена — без ACME/Let's Encrypt.
+	local_certs
+	# Вход по IP приходит без SNI, а Caddy в контейнере не видит адрес 192.168.31.55 —
+	# без этой строки https://192.168.31.55 обрывается на рукопожатии.
+	default_sni 192.168.31.55
+}
+
+of-server.local, 192.168.31.55, localhost {
+	tls internal
+
+	encode zstd gzip
+
+	request_body {
+		max_size 25MB
+	}
+
+	reverse_proxy host.docker.internal:3000 {
+		# Заголовки контекста ставит только middleware приложения — клиентские срезаем.
+		header_up -X-User-Id
+		header_up -X-Tenant-Id
+		header_up -X-User-Role
+		# NDJSON-стриминг AI и долгий поллинг синка Ozon: без буферизации, длинные таймауты.
+		flush_interval -1
+		transport http {
+			read_timeout 300s
+			write_timeout 300s
+		}
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

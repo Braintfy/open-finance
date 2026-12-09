@@ -1,13 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- PURPOSE: Ежедневный синк Ozon в 05:30 по времени Mac (часовой пояс — Europe/Moscow) -->
-<!-- Шаблон: __USER__/__APP_DIR__/__BREW__/__LOG_DIR__ подставляет deploy/macos/install-launchd.sh. -->
+<!-- PURPOSE: Синк Ozon: launchd будит каждый час в :45, of-run.sh запускает синк раз в сутки после 05:00 МСК -->
+<!-- Шаблон: __HOME__/__APP_DIR__/__LOG_DIR__ подставляет deploy/macos/install.sh. Канон — docs/DEPLOY_MAC.md. -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
   <string>local.openfinance.ozon-sync</string>
-  <key>UserName</key>
-  <string>__USER__</string>
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
@@ -22,22 +20,22 @@
     <string>__HOME__</string>
     <key>OF_APP_DIR</key>
     <string>__APP_DIR__</string>
-    <key>OF_BREW</key>
-    <string>__BREW__</string>
     <key>OF_LOG_DIR</key>
     <string>__LOG_DIR__</string>
+    <key>TZ</key>
+    <string>Europe/Moscow</string>
   </dict>
   <key>StartCalendarInterval</key>
   <dict>
-    <key>Hour</key>
-    <integer>5</integer>
     <key>Minute</key>
-    <integer>30</integer>
+    <integer>45</integer>
   </dict>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Background</string>
   <key>LowPriorityIO</key>
   <true/>
-  <key>ExitTimeOut</key>
-  <integer>30</integer>
   <key>StandardOutPath</key>
   <string>__LOG_DIR__/launchd-ozon-sync.err</string>
   <key>StandardErrorPath</key>

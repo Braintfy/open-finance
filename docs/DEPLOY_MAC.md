@@ -1,194 +1,250 @@
-# DEPLOY_MAC.md — хаб на MacBook: первая установка и перенос с ПК
+# DEPLOY_MAC.md — прод-сервер на Mac: паспорт, деплой, перенос базы
 
-> **Канон этапа 0 с 2026-11-22** (решение владельца: сервером-хабом становится MacBook; Pi 5 с NVMe снят, см. `docs/HUB_PLAN.md`, этап 0).
-> Рутина обновления уже живого сервера — скил `.claude/skills/of-deploy-mac/SKILL.md`. Скрипты — `deploy/macos/` (обзор — `deploy/macos/README.md`).
-> **Ни один скрипт ещё не запускался на настоящем Mac:** первый проход делаем вместе, правя по ходу. Абсолютных путей и адресов здесь нет; они попадут в `SERVER.local.md` (вне git).
+> **Единственная точка правды о проде** (с 2026-12-09, v0.59.0). Описывает то, что реально работает на сервере; при расхождении с живым сервером — правится этот файл.
+> Рутина обновления — скил `.claude/skills/of-deploy-mac/SKILL.md`; скрипты — `deploy/macos/` (обзор — `deploy/macos/README.md`).
+> Секретов здесь нет: пароли и ключи — в `SERVER.local.md` в прод-каталоге (вне git, маска `*.local.md`). Прежние паспорта: `docs/SERVER.md` (Raspberry Pi, выключен).
 
-## 0. Как это устроено
+## 0. Состояние на 2026-12-09
+
+- Прод работает: `https://of-server.local` → вход 200, `/api/health` → `"db":"ok"`, версия совпадает с `CHANGELOG.md`.
+- Код — чистый клон `origin/main` в `~/srv/open-finance`; миграции применены все (0000–0017).
+- **База — свежая установка без данных**: администратор и его арендатор, Ozon не подключён, синк каждое утро пишет «синхронизировать нечего».
+- **Следующий шаг — перенос реальной базы с ПК** (§5). Делает агент ПК.
+
+## 1. Схема
 
 ```
-телефон, ПК ──Tailscale (HTTPS, <имя>.<tailnet>.ts.net)──┐
-                                                         ▼
-MacBook ── tailscale serve :443 ──> next start 127.0.0.1:3000   (launchd, ОДИН процесс)
-                                        ├─> Postgres 16 + pgvector  127.0.0.1:5434  (launchd)
-                                        └─> задания launchd: бэкап 04:30, синк Ozon 05:30
+ПК, ноутбук ──HTTPS :443──> Caddy (Docker, openfinance-caddy, внутренний CA)
+                                └─> next start 0.0.0.0:3000 (launchd local.openfinance.app, ОДИН процесс)
+                                       └─> Postgres 16 + pgvector (Docker, openfinance-postgres, 127.0.0.1:5434)
+launchd local.openfinance.ozon-sync ──> синк Ozon раз в сутки после 05:00 МСК
+launchd local.openfinance.backup    ──> бэкап раз в сутки после 04:00 МСК
+launchd local.openfinance.awake     ──> caffeinate -s (не засыпать на питании от сети)
+агент ПК/ноутбука ──git push──> GitHub ──ssh …/deploy.sh──> git pull → build → рестарт
 ```
 
-| Что | Где на Mac |
+## 2. Паспорт
+
+| Что | Значение |
 |---|---|
-| Прод-копия кода | `~/srv/open-finance` — чистый клон, только `git pull` |
-| Рабочая копия для разработки (если понадобится) | `~/open-finance`, своя база `openfinance_dev` |
-| Окружение прода | `~/srv/open-finance/.env.production` (600, вне git) |
-| База | Homebrew `postgresql@16`, данные `/opt/homebrew/var/postgresql@16`, порт 5434, база `openfinance`, роль `openfinance_user` |
-| Пароль роли базы | `~/.of-pg-pass` (600) |
-| Службы | `/Library/LaunchDaemons/local.openfinance.{postgres,app,ozon-sync,backup}.plist` |
-| Логи | `~/Library/Logs/open-finance/<служба>-ГГГГММДД.log`, хранятся 14 дней и не больше 1 ГБ |
-| Бэкапы | `~/of-backups`, 14 последних + копия на внешний диск (`OF_BACKUP_MIRROR`) |
-| Бизнес-файлы из `.local/private` | `~/of-private` (700) |
+| Машина | MacBook Pro M3 Pro, macOS 27, пользователь `firay`; крышка закрыта, питание от сети |
+| Сеть | `of-server.local` (mDNS), `192.168.31.55` (Wi-Fi `en0`), только домашняя сеть, на роутере ничего не проброшено |
+| Вход в приложение | `https://of-server.local` или `https://192.168.31.55` |
+| SSH | `ssh firay@of-server.local` (вход по ключу — §3) |
+| Прод-каталог | `~/srv/open-finance` — чистый клон, код приходит только `git pull` |
+| Окружение прода | `~/srv/open-finance/.env.production` (600, вне git); `SERVER.local.md` рядом |
+| База | Docker-контейнер `openfinance-postgres` (`pgvector/pgvector:pg16`), `127.0.0.1:5434`, база `openfinance`, роль `openfinance_user` (её пароль — в `.env.production`) |
+| Контейнеры | compose-проект `openfinance-server`: `deploy/macos/docker-compose.server.yml` |
+| Тома Docker | `openfinance-server_pgdata` (база), `openfinance-server_caddy_data` (CA и сертификаты) |
+| HTTPS | Caddy, `deploy/macos/Caddyfile`, корневой сертификат для клиентов — `~/.openfinance/of-server-root-ca.crt` |
+| Службы | LaunchAgents `~/Library/LaunchAgents/local.openfinance.{app,ozon-sync,backup,awake}.plist` (рендерит `install.sh` из `deploy/macos/launchd/`) |
+| Логи | `~/Library/Logs/open-finance/<служба>-ГГГГММДД.log` (14 дней, не больше 1 ГБ); ранние ошибки launchd — `launchd-<служба>.err` |
+| Бэкапы | `~/of-backups/of-backup-*.tar[.gpg]`, 14 последних |
+| Состояние | `~/.openfinance/`: отметки `ozon-sync.last`, `backup.last`, блокировка деплоя, spool Xray |
+| Бизнес-файлы | `~/of-private` — клон приватного `Braintfy/open-finance-private` (700) |
+| Node, pnpm | Volta (`~/.volta/bin`), Node 22 |
+| Часовой пояс | системный пояс Mac не важен: службы и Postgres работают с `TZ=Europe/Moscow`, расписания считаются по московскому часу |
 
-Почему так, а не как на Pi:
-- **Postgres из Homebrew, а не Docker.** Docker Desktop на Mac стартует только после входа пользователя и держит виртуальную машину; служба launchd поднимает базу при загрузке без входа. Дамп переезжает через `pg_dump`/`pg_restore`, версия та же — 16.
-- **launchd вместо systemd.** Юниты из `deploy/{ozon-sync,backup,pi-status,xray}` остаются для Linux; логика скриптов та же.
-- **Tailscale вместо nginx и сертификатов.** Прод-cookie `secure`, по HTTP вход невозможен. `tailscale serve` даёт HTTPS с настоящим сертификатом на имени в частной сети, наружу ничего не открывается. Это ответ на вопрос 5 из `HUB_PLAN.md` §8 — **рекомендация, ждёт подтверждения владельца**. Если выбор будет WireGuard до своего VPS, меняется только фаза G.
-- **VPN для внешнего AI (Xray) не переносим сразу:** AI заморожен (`HUB_PLAN.md` §2). Понадобится — отдельной задачей.
+**Почему так, а не Homebrew + LaunchDaemons + Tailscale** (вариант 2026-11-22, остаётся опцией, §9):
+- Postgres в Docker и LaunchAgents пользователя работают без `sudo` и прошли 10 дней на этом Mac без сбоев. Цена — службы стартуют после входа пользователя: **автовход включён**, FileVault выключен, поэтому после перезагрузки сервер поднимается сам.
+- Caddy с внутренним CA даёт HTTPS в домашней сети без аккаунтов и внешних сервисов. Прод-cookie `secure`, по HTTP вход невозможен. Доступ вне дома (телефон) — Tailscale, опция §9.1.
 
-## 1. Что сделать владельцу до первого сообщения с Mac
+## 3. SSH для агентов с других машин
 
-1. Обновить macOS. Имя компьютера — короткое, латиницей (Настройки → Основные → Общий доступ → Локальное имя хоста), например `of-hub`.
-2. Решить про **FileVault** (раздел «Решения» ниже). Рекомендация: включить.
-3. Поставить инструменты разработчика: `xcode-select --install`.
-4. Поставить Homebrew с brew.sh (одна команда из окна Терминала).
-5. Поставить приложение Claude, войти, открыть Code и в нём папку, куда склонировать репозиторий:
-   ```bash
-   git clone https://github.com/Braintfy/open-finance.git ~/open-finance
-   ```
-6. Склонировать приватный репозиторий бизнес-файлов: `git clone https://github.com/Braintfy/open-finance-private.git ~/of-private` (понадобится вход в GitHub — `gh auth login` или токен).
-7. Включить **Удалённый вход** (Настройки → Основные → Общий доступ → Удалённый вход) — по нему ПК отправит пакет с базой и ключами.
-8. Написать агенту на Mac: «загрузи контекст Open Finance и продолжай по docs/DEPLOY_MAC.md». Всё остальное агент делает сам, команды с `sudo` подтверждает владелец.
+Сейчас вход по паролю. Каждая машина (ПК, ноутбук) один раз добавляет свой ключ; пароль спросят последний раз.
 
-## 2. Фаза A — macOS как сервер
-
-```bash
-sudo systemsetup -settimezone Europe/Moscow        # задания launchd идут по местному времени
-sudo pmset -a sleep 0 disksleep 0 displaysleep 10 powernap 0 womp 1 autorestart 1 tcpkeepalive 1
-sudo pmset -a disablesleep 1                        # не засыпать с закрытой крышкой
-pmset -g                                            # проверить, что встало
+**Windows-ПК (PowerShell):**
+```powershell
+ssh-keygen -t ed25519 -f $env:USERPROFILE\.ssh\of_server -C "pc -> of-server"   # если ключа ещё нет
+type $env:USERPROFILE\.ssh\of_server.pub | ssh firay@of-server.local "umask 077; mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys"
 ```
-
-- **Крышка закрыта, питание подключено.** `disablesleep` — недокументированный, но рабочий флаг; проверить на месте: закрыть крышку и через минуту открыть хаб с телефона.
-- **Батарея — встроенный ИБП** (пункт 7 этапа 0 закрыт железом). Для постоянной работы от сети включить «Оптимизированную зарядку»; если в настройках аккумулятора есть ограничение заряда — 80 %.
-- **Обновления:** загружать автоматически, устанавливать вручную — иначе Mac перезагрузится ночью сам. Перезагружаться через `sudo fdesetup authrestart` (с FileVault пропускает экран разблокировки один раз).
-- **Брандмауэр** включить; входящие разрешить только `tailscaled` и `sshd`.
-- **SSH только по ключу:** ключ ПК — в `~/.ssh/authorized_keys`, затем в `/etc/ssh/sshd_config.d/100-of.conf` строки `PasswordAuthentication no` и `KbdInteractiveAuthentication no`, `sudo launchctl kickstart -k system/com.openssh.sshd`. Проверить вход по ключу ДО отключения пароля.
-
-## 3. Фаза B — окружение
-
+**Ноутбук (macOS):**
 ```bash
-brew install git node@22 postgresql@16 tailscale gnupg
-corepack enable --install-directory "$(brew --prefix node@22)/bin"
-corepack prepare pnpm@9.12.3 --activate
-
-# pgvector под postgresql@16 — из исходников, версия зафиксирована
-git clone --branch v0.8.1 --depth 1 https://github.com/pgvector/pgvector.git /tmp/pgvector
-make -C /tmp/pgvector PG_CONFIG="$(brew --prefix postgresql@16)/bin/pg_config"
-make -C /tmp/pgvector install PG_CONFIG="$(brew --prefix postgresql@16)/bin/pg_config"
-rm -rf /tmp/pgvector
+ssh-keygen -t ed25519 -f ~/.ssh/of_server -C "laptop -> of-server"
+ssh-copy-id -i ~/.ssh/of_server.pub firay@of-server.local
 ```
+Затем в `~/.ssh/config` (на Windows — `%USERPROFILE%\.ssh\config`):
+```
+Host of-server
+  HostName of-server.local
+  User firay
+  IdentityFile ~/.ssh/of_server
+```
+Если Windows не находит `of-server.local` (mDNS) — `HostName 192.168.31.55`. Проверка: `ssh of-server 'echo ok'` без пароля.
 
-- `node@22` и `postgresql@16` в Homebrew keg-only: в `PATH` их не кладём, скрипты `deploy/macos` берут абсолютные пути (`lib.sh`).
-- На Intel-Mac префикс Homebrew — `/usr/local`: задать `OF_BREW=/usr/local` для всех скриптов.
-- Тег pgvector сверить с github.com/pgvector/pgvector/tags перед установкой.
+**Отключить вход по паролю** — только владелец и только когда ключи всех машин проверены: `sudo bash ~/srv/open-finance/deploy/macos/ssh-keys-only.sh` (скрипт сам откажется, если `authorized_keys` пуст). Вернуть — `sudo rm /etc/ssh/sshd_config.d/000-of-keys-only.conf && sudo launchctl kickstart -k system/com.openssh.sshd`.
 
-## 4. Фаза C — база
+## 4. Деплой (рутина)
 
-Homebrew уже создал кластер (`initdb --locale=C -E UTF-8`, локальный вход без пароля для пользователя macOS). Сервер слушает только `127.0.0.1` и сокет в `/tmp`.
-
+Код попадает на прод только через GitHub. С любой машины:
 ```bash
-git clone https://github.com/Braintfy/open-finance.git ~/srv/open-finance
-brew services stop postgresql@16 2>/dev/null || true     # своя служба вместо brew services
-sudo bash ~/srv/open-finance/deploy/macos/install-launchd.sh postgres
-"$(brew --prefix postgresql@16)/bin/pg_isready" -h /tmp -p 5434
+git push origin main
+ssh of-server 'bash ~/srv/open-finance/deploy/macos/deploy.sh'
 ```
+`deploy.sh`: блокировка от параллельного деплоя → ждёт базу → `git fetch` → **гейт миграций до pull** → проверка, что синк Ozon не идёт → `git pull --ff-only` → `pnpm install --frozen-lockfile` → остановка приложения → `pnpm build` с окружением прода (`NEXT_PUBLIC_*` вшиваются здесь) → `install.sh` (обновит изменившиеся plist-ы, поднимет контейнеры) → старт → `/api/health` (`db ok`, версия = `CHANGELOG.md`) и `https://localhost/login` → 200. Повторный запуск безопасен.
 
-Роль, базу и расширения создаёт `import-on-mac.sh` в фазе D.
+| Флаг / код | Значение |
+|---|---|
+| код 3 | в `origin/main` есть неприменённые миграции; **ничего не изменено** (код, сборка и база прежние) |
+| `--migrate` | то же с миграциями: бэкап → `pnpm db:migrate` → `drizzle/init/02-vector-indexes.sql` → рестарт. **Только после «да» владельца** (жёсткое правило; механика — скил `of-db-migrate`) |
+| `--restart-only` | только рестарт приложения и health |
+| `--during-sync` | не ждать окончания синка Ozon (рестарт рвёт job) |
 
-## 5. Фаза D — перенос данных с ПК
+Приложение во время сборки остановлено (2–4 минуты). Упавшая сборка оставляет его остановленным — починить и повторить `deploy.sh`; откат — скил `of-deploy-mac` §4.
 
-Секреты и база **в git не попадают никогда** (жёсткие правила 1 и 3; репозиторий публичный, ветка в нём тоже публичная). Переносим пакетом по SSH внутри домашней сети.
+**Управление и логи** (на сервере; с другой машины — через `ssh of-server '…'`):
+```bash
+cd ~/srv/open-finance
+bash deploy/macos/install.sh                 # состояние служб; вернуть снятые (идемпотентно)
+bash deploy/macos/install.sh --restart       # то же + рестарт приложения
+launchctl kickstart -k gui/$(id -u)/local.openfinance.app
+tail -f ~/Library/Logs/open-finance/app-$(date +%Y%m%d).log
+ls -lt ~/Library/Logs/open-finance | head
+docker ps --filter name=openfinance
+docker exec -it openfinance-postgres psql -U openfinance_user -d openfinance
+docker restart openfinance-caddy             # после правки Caddyfile — обязательно (bind mount держит старый inode)
+```
+Один процесс приложения: лимиты Ozon, rate-limit и кэши живут в памяти. `KeepAlive` поднимает упавший процесс не чаще раза в 30 с; перед стартом `of-run.sh app` ждёт Docker Desktop (до 10 минут, при необходимости сам его запускает) и `pg_isready`.
+
+## 5. Перенос базы с ПК
+
+Секреты и база **в git не попадают никогда** (репозиторий и любая его ветка публичны). Переносим пакетом по SSH внутри домашней сети. Нужен ключ ПК на сервере (§3).
 
 **На ПК** (Docker Desktop запущен, контейнер базы поднят, синк не идёт):
 ```powershell
-powershell -ExecutionPolicy Bypass -File deploy\macos\export-from-pc.ps1 -MacHost <пользователь>@<имя-mac>.local
+powershell -ExecutionPolicy Bypass -File deploy\macos\export-from-pc.ps1 -MacHost firay@of-server.local
 ```
-Скрипт делает свежий `pg_dump`, считает строки в каждой таблице, кладёт рядом `.env.local` (в нём `MARKETPLACE_SECRET_KEY` и `INBOX_SECRET_KEY` — без них ключи Ozon в базе не расшифруются), `SERVER.local.md`, `.local/private`, считает sha256 и отправляет по `scp`.
+База на ПК называется иначе (например, `openfinance_dev`) — добавить `-Db <имя>`. Скрипт делает свежий `pg_dump`, считает строки в каждой таблице, кладёт `.env.local` (в нём `MARKETPLACE_SECRET_KEY` и `INBOX_SECRET_KEY` — без них ключи Ozon в базе не расшифруются), `SERVER.local.md`, `.local/private` (если это не git-клон), sha256 и отправляет в `~/of-transfer/<метка>` на сервере.
 
-**На Mac:**
+**На сервере** (или с ПК через `ssh of-server '…'`):
 ```bash
-cd ~/srv/open-finance
-bash deploy/macos/import-on-mac.sh ~/of-transfer/<метка> --url https://<имя>.<tailnet>.ts.net
+bash ~/srv/open-finance/deploy/macos/import-on-mac.sh ~/of-transfer/<метка> --replace-empty-prod
 ```
-Скрипт проверяет sha256, создаёт роль с новым паролем и базу, ставит расширения, восстанавливает дамп, **сверяет число строк по каждой таблице с ПК** и собирает `.env.production`: ключи шифрования переносятся как есть, а `NODE_ENV`, `DATABASE_URL`, адрес и флаги прода задаются заново. Непустую базу он не трогает.
+Что делает: sha256 → проверяет, что в текущей базе **нет данных** (не больше одного пользователя и арендатора, 0 аккаунтов маркетплейсов, остальные таблицы пусты; иначе отказ) → полный бэкап текущей базы → останавливает приложение и синк → пересоздаёт базу `openfinance` в контейнере, ставит расширения → `pg_restore` → **сверяет число строк каждой таблицы с ПК** → собирает `.env.production`: всё с ПК (ключи шифрования, AI-ключи), кроме настроек сервера (`DATABASE_URL`, `POSTGRES_*`, `APP_URL`, `NEXTAUTH_URL`, `FEATURE_*`, `TZ`, `NODE_ENV`, `XRAY_SPOOL_PATH`, `OF_*` — остаются серверные; прежний файл — рядом, `.env.production.before-import-*`) → `SERVER.local.md` с ПК кладёт как `SERVER-pc.local.md` → запускает службы, health.
 
-После проверки удалить пакет на обеих машинах (`~/of-transfer/<метка>` и `.local\mac-transfer\<метка>`) — в нём секреты.
+После импорта:
+1. Если база с ПК отстаёт по миграциям, скрипт это напишет — `bash deploy/macos/deploy.sh --migrate` после «да» владельца.
+2. Вход — учётками с ПК (администратор свежей установки заменён).
+3. Удалить пакет на обеих машинах (`~/of-transfer/<метка>` и `.local\mac-transfer\<метка>`) — в нём секреты.
+4. Синк Ozon на Pi (если Pi включат) и на ПК не запускать: два синка одного магазина делят лимит API. База на ПК с этого момента — копия.
+5. Порция 0 слоя метрик (`docs/METRICS_LAYER_DESIGN.md` §11) — диагностика на живой базе.
 
-**Pi и ПК после переезда.** На Pi с v0.54 в 05:30 тоже работает синк Ozon. Два синка одного магазина делят лимит API, поэтому до первого ночного синка на Mac таймер на Pi выключить (`sudo systemctl disable --now of-ozon-sync.timer`) или выключить Pi совсем. База на ПК с этого момента устаревает, работать с ней только как с копией.
+Сервер без `.env.production` (новый Mac, режим Homebrew) — `--url https://<адрес>` вместо `--replace-empty-prod`; в режиме Docker файл нужен заранее (пароль контейнера).
 
-## 6. Фаза E — приложение
+## 6. Бэкап
 
-```bash
-cd ~/srv/open-finance
-bash deploy/macos/deploy.sh
-```
-Первый прогон сделает `pnpm install --frozen-lockfile` и `pnpm build` с окружением прода. Если журнал миграций отстаёт (на ПК применена 0016, дамп её несёт), скрипт остановится и напечатает команды. Применять их — по скилу `of-db-migrate`, только после «да» владельца. До фазы F рестарт закончится ошибкой «служба не установлена» — это ожидаемо.
+Раз в сутки после 04:00 МСК: launchd будит `of-run.sh backup` каждый час в :15, архив делается один раз в сутки (отметка `~/.openfinance/backup.last`), неудача — повтор через час, пропуск после выключения догоняется. Руками: `bash deploy/macos/of-backup.sh`.
 
-## 7. Фаза F — службы launchd
+Архив `~/of-backups/of-backup-<дата>.tar`: `db.dump` (`pg_dump -Fc`, проверен `pg_restore --list`), `secrets.tgz` (`.env.production`, `SERVER.local.md`, CA Caddy), `counts.txt` (число строк каждой таблицы), `config.tgz` (plist-ы), `MANIFEST` (версия, коммит, миграции, sha256). Хранятся 14 последних.
 
-```bash
-sudo bash deploy/macos/install-launchd.sh            # postgres, app, ozon-sync, backup
-sudo launchctl print system/local.openfinance.app | grep -E 'state|pid|last exit'
-curl -s http://127.0.0.1:3000/api/health             # {"status":"ok",...,"db":"ok"}
-```
-
-- `local.openfinance.app` — `KeepAlive`: launchd поднимет процесс после падения, не чаще раза в 10 секунд. **Только один экземпляр**: лимиты Ozon, rate-limit и кэши живут в памяти процесса.
-- `ozon-sync` и `backup` — по календарю. Если Mac был выключен в момент запуска, задание не догоняется (в отличие от `Persistent=true` в systemd); пропуск видно по отсутствию лога за день. Окна стейджей скользящие, следующий прогон дотянет пропущенное.
-- Разово запустить: `sudo launchctl kickstart system/local.openfinance.ozon-sync`.
-- Снять: `sudo bash deploy/macos/install-launchd.sh --uninstall`.
-
-## 8. Фаза G — доступ отовсюду (Tailscale)
-
-```bash
-sudo brew services start tailscale          # демон при загрузке, без входа в систему
-sudo tailscale up --hostname=of-hub
-sudo tailscale serve --bg --https=443 http://127.0.0.1:3000
-tailscale serve status
-```
-В админке Tailscale включить MagicDNS и HTTPS-сертификаты. Адрес хаба — `https://of-hub.<tailnet>.ts.net`; он же `APP_URL` и `NEXTAUTH_URL` в `.env.production` (после правки — `bash deploy/macos/deploy.sh --restart-only`). Телефон и ПК — приложение Tailscale с тем же аккаунтом. Из интернета хаб не виден; Funnel не включать.
-
-## 9. Фаза H — бэкапы
-
-- Ночной архив в 04:30 — `deploy/macos/of-backup.sh`: дамп + проверка `pg_restore --list` + секреты + точное число строк + sha256. Шифрование: `brew install gnupg`, парольная фраза в `~/.of-backup-pass` (600) и копией в `SERVER.local.md`.
-- **Вторая копия обязательна:** внешний диск (`OF_BACKUP_MIRROR` в `EnvironmentVariables` plist-а бэкапа) или регулярная выгрузка на ПК по `scp`. Архив на том же SSD от отказа диска не спасает.
-- **Проверка восстановлением** — сразу после первой ночи и раз в месяц:
+- **Шифрование:** парольная фраза в `~/.of-backup-pass` (600) и копией в `SERVER.local.md` → архивы `*.tar.gpg` (gpg уже стоит). Пока не включено.
+- **Вторая копия обязательна:** `OF_BACKUP_MIRROR=/Volumes/<диск>/of-backups` строкой в `.env.production` (внешний диск) или регулярный `scp of-server:of-backups/… .` на ПК. Не в облачные папки — внутри секреты. Пока не настроено.
+- **Проверка восстановлением** — после переноса базы и раз в месяц:
   ```bash
-  mkdir /tmp/ofb && tar -xf ~/of-backups/of-backup-<метка>.tar -C /tmp/ofb && cat /tmp/ofb/MANIFEST
-  createdb -h /tmp -p 5434 of_restore_test
-  pg_restore -h /tmp -p 5434 -d of_restore_test --no-owner /tmp/ofb/db.dump
-  psql -h /tmp -p 5434 -d of_restore_test -tA -F ' ' -f deploy/macos/table-counts.sql | diff - /tmp/ofb/counts.txt && echo совпало
-  dropdb -h /tmp -p 5434 of_restore_test; rm -rf /tmp/ofb
+  mkdir /tmp/ofb && tar -xf ~/of-backups/of-backup-<дата>.tar -C /tmp/ofb
+  (cd /tmp/ofb && sed -n '/--- sha256/,$p' MANIFEST | tail -n +2 | shasum -a 256 -c -)
+  docker exec openfinance-postgres createdb -U openfinance_user of_restore_test
+  docker exec -i openfinance-postgres pg_restore -U openfinance_user -d of_restore_test --no-owner < /tmp/ofb/db.dump
+  docker exec -i openfinance-postgres psql -U openfinance_user -d of_restore_test -tA -F ' ' \
+    < ~/srv/open-finance/deploy/macos/table-counts.sql | diff - /tmp/ofb/counts.txt && echo совпало
+  docker exec openfinance-postgres dropdb -U openfinance_user of_restore_test; rm -rf /tmp/ofb
   ```
   `dropdb` удаляет только тестовую `of_restore_test`; последняя строка обязательна — в `/tmp/ofb` распакованные секреты.
+- **Восстановление** (новый Mac или потерянный том): код из git (§10) → `.env.production` и `SERVER.local.md` из `secrets.tgz` (ключи — как есть) → `bash deploy/macos/install.sh` → `docker exec -i openfinance-postgres pg_restore -U openfinance_user -d openfinance --clean --if-exists --no-owner < db.dump` → `bash deploy/macos/deploy.sh`. Миграции после восстановления не нужны: дамп несёт схему и журнал Drizzle. CA Caddy из `secrets.tgz/caddy-ca` вернуть в том `caddy_data` (`/data/caddy/pki/authorities/local`), чтобы не ставить сертификат клиентам заново.
 
-## 10. Готово, когда
+## 7. HTTPS в домашней сети (Caddy)
 
-- [ ] Хаб открывается по HTTPS с телефона вне дома, вход работает.
-- [ ] Число строк всех таблиц на Mac совпало с ПК.
-- [ ] Ночной синк Ozon прошёл сам: в логе `ozon-sync-<дата>.log` все стейджи ok; синк на Pi выключен.
-- [ ] Ночной бэкап есть, его копия на втором носителе, восстановление проверено.
-- [ ] Mac пережил перезагрузку (`fdesetup authrestart`) и закрытую крышку: службы поднялись сами.
-- [ ] `docs/SERVER.md` описывает Mac, секреты — в `SERVER.local.md`.
+Сессионная cookie в проде `secure`: по `http://of-server.local:3000` страница откроется, но вход зациклится. Рабочий вход — только `https://`.
 
-Сразу после этого — **порция 0** слоя метрик (`docs/METRICS_LAYER_DESIGN.md` §11, диагностика на живой базе).
+Caddy (`caddy:2-alpine`) выпускает сертификат на `of-server.local`, `192.168.31.55` и `localhost` от своего корневого CA (срок — до 2036 г.); HTTP :80 перенаправляет на HTTPS; буферизация выключена (стриминг AI), таймауты 300 с, тело до 25 МБ, клиентские `X-User-*`/`X-Tenant-Id` срезаются.
 
-## 11. Решения, которые нужны от владельца
+**Корневой сертификат — один раз на каждое устройство.** Забрать: `scp of-server:.openfinance/of-server-root-ca.crt .`; сверить отпечаток с сервером: `openssl x509 -in ~/.openfinance/of-server-root-ca.crt -noout -fingerprint -sha256`.
+- **Windows:** от администратора `certutil -addstore -f Root of-server-root-ca.crt`, перезапустить браузер.
+- **macOS:** `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain of-server-root-ca.crt`.
+- Нет mDNS — `https://192.168.31.55` или строка `192.168.31.55 of-server.local` в `C:\Windows\System32\drivers\etc\hosts`.
 
-| Вопрос | Рекомендация | Почему |
-|---|---|---|
-| FileVault | включить | ноутбук могут унести; на диске `.env.production` с ключами, которые расшифровывают доступы Ozon. Цена: после внезапной перезагрузки службы ждут ввода пароля у экрана (запланированные — через `fdesetup authrestart`). Батарея делает внезапные перезагрузки редкими |
-| Доступ | Tailscale (`HUB_PLAN.md` §8.5) | HTTPS без своего домена и сертификатов, ничего не открывается наружу, работает на телефоне |
-| Вторая копия бэкапа | внешний диск, подключённый к Mac | без участия ПК; выгрузка на ПК — запасной вариант |
+Ограничение: через проброс портов Docker Desktop приложение видит адрес шлюза Docker, а не клиента, поэтому per-IP rate-limit считает все устройства одним клиентом. Для приватного хаба допустимо.
 
-## 12. Грабли (перенесены с Pi и новые для macOS)
+## 8. Синк Ozon
+
+Раз в сутки после 05:00 МСК: launchd будит `of-run.sh ozon-sync` каждый час в :45; отметка `~/.openfinance/ozon-sync.last`; `--take-over-stale`, таймаут 1 час, `nice 10` — как на Pi. Код 2 (не запустился) — повтор через час. Логика и коды — `deploy/ozon-sync/README.md`.
+```bash
+bash deploy/macos/of-run.sh ozon-sync --now              # сейчас, без проверки времени
+bash deploy/macos/of-run.sh ozon-sync --now --dry-run    # план без записи
+tail -f ~/Library/Logs/open-finance/ozon-sync-$(date +%Y%m%d).log
+```
+
+## 9. Опции (не включены)
+
+### 9.1. Tailscale — доступ с телефона и вне дома
+
+Рекомендация `HUB_PLAN.md` §8.5, ждёт решения владельца. Нужны вход в аккаунт Tailscale и `sudo` — делает владелец:
+```bash
+/opt/homebrew/bin/brew install tailscale
+sudo /opt/homebrew/bin/brew services start tailscale     # демон при загрузке
+sudo tailscale up --hostname=of-server                   # откроет вход в аккаунт в браузере
+tailscale serve --bg --https=443 http://127.0.0.1:3000
+tailscale serve status
+```
+В админке Tailscale включить MagicDNS и HTTPS-сертификаты. Адрес — `https://of-server.<tailnet>.ts.net`; если он становится основным — `APP_URL` и `NEXTAUTH_URL` в `.env.production`, затем `deploy.sh`. Funnel не включать. Совместная работа с Caddy на :443 не проверялась: при конфликте Caddy можно оставить на LAN-адресах, а Tailscale — на своём.
+
+### 9.2. Homebrew Postgres + LaunchDaemons — старт без входа в систему
+
+Нужно, только если откажутся от автовхода (например, включат FileVault). Скрипты готовы (`OF_DB_MODE=brew`, `of-run.sh postgres`, `install.sh --system`), **на этом Mac не проверялось**:
+1. `brew install postgresql@16` (arm64-Homebrew `/opt/homebrew`), pgvector из исходников (`make PG_CONFIG=/opt/homebrew/opt/postgresql@16/bin/pg_config && make install`).
+2. Бэкап (§6) → `brew services stop postgresql@16` → в `.env.production`: `OF_DB_MODE=brew`, `OF_HTTPS=none`, новый `DATABASE_URL` → восстановить `db.dump` в кластер Homebrew (`createdb -h /tmp -p 5434 openfinance`, `pg_restore`).
+3. `bash deploy/macos/install.sh --uninstall` → `sudo bash deploy/macos/install.sh --system` → Tailscale (§9.1) для HTTPS.
+
+## 10. Установка с нуля (новый Mac)
+
+1. Настройки macOS (§11). Docker Desktop, Volta (`volta install node@22 pnpm`), `xcode-select --install`.
+2. `git clone https://github.com/Braintfy/open-finance.git ~/srv/open-finance`; `gh auth login` и `git clone https://github.com/Braintfy/open-finance-private.git ~/of-private && chmod 700 ~/of-private`.
+3. `.env.production` (600): из бэкапа (`secrets.tgz`) либо по образцу `.env.example` с `NODE_ENV=production`, `POSTGRES_DB/USER/PASSWORD`, `DATABASE_URL=postgresql://openfinance_user:<пароль>@127.0.0.1:5434/openfinance`, `APP_URL`/`NEXTAUTH_URL=https://of-server.local`, новыми `NEXTAUTH_SECRET`; ключи `MARKETPLACE_SECRET_KEY`/`INBOX_SECRET_KEY` — с машины, откуда придёт база.
+4. `bash deploy/macos/install.sh` (контейнеры и службы) → `bash deploy/macos/deploy.sh --migrate` (на пустой базе — схема с нуля).
+5. База: перенос (§5) или восстановление (§6). Только пустая установка без переноса — администратор: `(cd ~/srv/open-finance && . deploy/macos/lib.sh && of_load_env && SEED_ADMIN_EMAIL=<email> SEED_ADMIN_PASSWORD=<пароль> pnpm db:seed)`.
+6. Корневой сертификат Caddy клиентам (§7).
+
+## 11. macOS как сервер
+
+Уже настроено: имя `of-server`, **автовход пользователя `firay`** (службы — LaunchAgents, живут в его сессии), FileVault выключен, сон выключен (`pmset`: `SleepDisabled 1`, `sleep 0`) плюс `local.openfinance.awake`, Docker Desktop стартует при входе, Удалённый вход (SSH) и Общий экран включены.
+- **Обновления macOS** — ставить вручную: перезагрузка останавливает сервер на несколько минут (автовход → Docker Desktop → службы поднимаются сами).
+- **Файрвол macOS** разрешает входящие для `node` (порт 3000) и `com.docker.backend` (443/80).
+- Системный пояс Mac — не московский; это не важно (§2), менять не нужно.
+
+## 12. Грабли
 
 | # | Грабля | Что делать |
 |---|---|---|
-| 1 | `.env.local` в прод-каталоге молча перебивает `.env.production` | его там быть не должно; `of-run.sh` и `deploy.sh` отказываются стартовать |
-| 2 | Копия `.env.example` в прод включает `NODE_ENV=development` | `.env.production` собирает `import-on-mac.sh`, `NODE_ENV` задаётся явно |
-| 3 | По HTTP вход невозможен (cookie `secure`) | только через `tailscale serve` |
-| 4 | `NEXT_PUBLIC_*` вшиваются на сборке | `deploy.sh` грузит окружение перед `pnpm build` |
-| 5 | launchd даёт минимальный `PATH` | абсолютные пути в `lib.sh`; ничего не рассчитывает на `~/.zshrc` |
-| 6 | `pnpm db:push` сносит HNSW/FTS/trgm-индексы | на проде запрещён навсегда, только `db:migrate` по `of-db-migrate` |
+| 1 | `.env.local` в прод-каталоге молча перебивает `.env.production` (Next.js и CLI-скрипты читают его) | его там быть не должно; `of-run.sh`, `deploy.sh`, `install.sh` отказываются работать |
+| 2 | По HTTP вход невозможен (cookie `secure`) | только `https://` через Caddy (или Tailscale) |
+| 3 | `NEXT_PUBLIC_*` вшиваются на сборке | `deploy.sh` грузит окружение перед `pnpm build` |
+| 4 | `NODE_ENV=production` в окружении `pnpm install` выкидывает devDependencies — сборка падает | `deploy.sh` ставит зависимости без него |
+| 5 | launchd даёт минимальный `PATH` и системный пояс | `lib.sh` задаёт PATH (Volta, Docker CLI) и `TZ=Europe/Moscow`; расписания — по московскому часу внутри `of-run.sh`, а не `StartCalendarInterval` с часом |
+| 6 | `pnpm db:push` сносит HNSW/FTS/trgm-индексы | на проде запрещён навсегда, только `deploy.sh --migrate` |
 | 7 | Ротация ключей шифрования ломает доступы в базе | ключи переносятся как есть; ротация — `pnpm admin:reencrypt-secrets` |
-| 8 | Два синка одного магазина (Pi + Mac) делят лимит Ozon | выключить синк на Pi до первой ночи на Mac |
-| 9 | `node_modules` и `.next` не переносимы между ОС | на Mac только `pnpm install` + `pnpm build`, никакого копирования |
-| 10 | Задания по календарю не догоняются после выключения | не выключать Mac; пропуск виден по отсутствию суточного лога |
-| 11 | Управляющие символы в скриптах (сырой CR, NUL) | только эскейпами; проверка `grep -c $'\r'` по `deploy/macos` |
+| 8 | Новый код на старой схеме: синк Ozon запускает `tsx` прямо из исходников | гейт миграций в `deploy.sh` стоит до `git pull` |
+| 9 | `next build` перезаписывает `.next` под живым процессом | `deploy.sh` останавливает приложение на время сборки |
+| 10 | `https://192.168.31.55` обрывался на рукопожатии (вход по IP без SNI) | `default_sni 192.168.31.55` в `Caddyfile` |
+| 11 | После правки `Caddyfile` Caddy видит старый файл (редактор пишет через rename) | `docker restart openfinance-caddy` |
+| 12 | `pg_isready` в контейнере «готов» на пустом томе до конца initdb | проверка через `-h 127.0.0.1` |
+| 13 | `ls маска1 маска2` в ротации бэкапа при `pipefail` ронял скрипт после создания архива | обход масок `for` + `[ -f ]` |
+| 14 | Два синка одного магазина делят лимит Ozon | синк только на сервере |
+| 15 | `node_modules` и `.next` не переносимы между ОС | на Mac только `pnpm install` + `pnpm build` |
+| 16 | Управляющие символы в скриптах (CR, NUL) | только эскейпами; проверка `grep -c $'\r' deploy/macos/*` |
+
+Проверять скрипты launchd из чистого окружения (`env -i HOME=$HOME /bin/bash deploy/macos/of-run.sh …`) и через `launchctl kickstart`, а не только из своего терминала.
+
+## 13. Что проверено (2026-12-09) и что нет
+
+Проверено на сервере: `deploy.sh --migrate` целиком (бэкап → миграции 0016–0017 → векторные индексы → сборка → службы → health `db ok` → `https://localhost/login` 200); переключение со старых агентов `ru.openfinance.*` и пересоздание контейнеров с сохранением томов и CA Caddy; `install.sh` повторно (без изменений); `deploy.sh --restart-only` и обычный `deploy.sh` **по SSH**; бэкап через `launchctl kickstart` и восстановление архива в тестовую базу с совпадением числа строк; отказ бэкапа не ставит отметку дня; `of-run.sh ozon-sync` из чистого окружения (`env -i`; Ozon не подключён — «нечего синхронизировать»); HTTPS на `of-server.local`, `192.168.31.55`, `localhost` с проверкой цепочки по корневому CA, редирект с HTTP; `import-on-mac.sh --check-target` на живой базе (можно заменить) и на копии с лишним арендатором (отказ); `bash -n` всех скриптов системным bash 3.2.
+
+Не проверено: `import-on-mac.sh` с настоящим пакетом (данных с ПК ещё нет), `export-from-pc.ps1` после правок, вход с другого устройства в сети, Tailscale и режим Homebrew + LaunchDaemons (§9), шифрование бэкапа и вторая копия, поведение после перезагрузки Mac с новыми службами.
+
+## 14. Решения владельца
+
+| Вопрос | Рекомендация |
+|---|---|
+| Доступ вне дома | Tailscale (§9.1) |
+| Вторая копия бэкапа | внешний диск, `OF_BACKUP_MIRROR` |
+| Шифрование бэкапа | включить: `~/.of-backup-pass` |
+| Вход по SSH только по ключу | после добавления ключей ПК и ноутбука — `ssh-keys-only.sh` (§3) |

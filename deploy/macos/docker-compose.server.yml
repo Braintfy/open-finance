@@ -1,0 +1,64 @@
+# PURPOSE: Прод-контейнеры Open Finance на Mac-сервере (of-server.local) — только то, что нужно приложению.
+#
+# Отдельный compose-проект `openfinance-server` со своими томами: dev-файл docker-compose.yml
+# не трогаем, dev-том open-finance_openfinance_postgres_data не используется и не удаляется.
+#   - postgres: Postgres 16 + pgvector, только 127.0.0.1:5434, учётка из .env.production;
+#   - caddy (профиль https): HTTPS для LAN с внутренним сертификатом Caddy — нужен, потому что
+#     прод-cookie сессии secure (src/lib/auth/session.ts) и по http://of-server.local:3000 вход невозможен.
+# Redis / MinIO / Adminer НЕ поднимаются: код к ним не обращается (src/lib/redis.ts — in-memory shim,
+# S3-SDK нет), Adminer в проде — лишняя дверь в базу.
+#
+# Запуск делает deploy/macos/install.sh (и of_ensure_stack в lib.sh, если контейнер пропал):
+#   docker compose --env-file .env.production -f deploy/macos/docker-compose.server.yml --profile https up -d
+# Имя проекта фиксировано — тома openfinance-server_* не зависят от каталога клона.
+# Канон — docs/DEPLOY_MAC.md.
+
+name: openfinance-server
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: openfinance-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB не задан — запускать с --env-file .env.production}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER не задан}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD не задан}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --locale=C"
+      TZ: Europe/Moscow
+      PGTZ: Europe/Moscow
+    ports:
+      # Только loopback: Docker Desktop публикует порты в обход системного файрвола.
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Только расширения: схему создаёт pnpm db:migrate (deploy.sh --migrate) или дамп (import-on-mac.sh),
+      # остальные drizzle/init/*.sql на пустом томе упали бы (ссылаются на ещё не созданные таблицы).
+      - ../../drizzle/init/01-extensions.sql:/docker-entrypoint-initdb.d/01-extensions.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: openfinance-caddy
+    restart: unless-stopped
+    profiles: ["https"]
+    ports:
+      # LAN-доступ: https://of-server.local и https://192.168.31.55. На роутере в интернет не пробрасывать.
+      - "0.0.0.0:443:443"
+      - "0.0.0.0:80:80"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

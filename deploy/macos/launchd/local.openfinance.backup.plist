@@ -1,13 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- PURPOSE: Ночной бэкап базы и секретов в 04:30 — deploy/macos/of-backup.sh -->
-<!-- Шаблон: __USER__/__APP_DIR__/__BREW__/__LOG_DIR__ подставляет deploy/macos/install-launchd.sh. -->
+<!-- PURPOSE: Бэкап: launchd будит каждый час в :15, of-run.sh делает архив раз в сутки после 04:00 МСК (неудача — повтор через час) -->
+<!-- Шаблон: __HOME__/__APP_DIR__/__LOG_DIR__ подставляет deploy/macos/install.sh. Канон — docs/DEPLOY_MAC.md. -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
   <string>local.openfinance.backup</string>
-  <key>UserName</key>
-  <string>__USER__</string>
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
@@ -22,22 +20,22 @@
     <string>__HOME__</string>
     <key>OF_APP_DIR</key>
     <string>__APP_DIR__</string>
-    <key>OF_BREW</key>
-    <string>__BREW__</string>
     <key>OF_LOG_DIR</key>
     <string>__LOG_DIR__</string>
+    <key>TZ</key>
+    <string>Europe/Moscow</string>
   </dict>
   <key>StartCalendarInterval</key>
   <dict>
-    <key>Hour</key>
-    <integer>4</integer>
     <key>Minute</key>
-    <integer>30</integer>
+    <integer>15</integer>
   </dict>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Background</string>
   <key>LowPriorityIO</key>
   <true/>
-  <key>ExitTimeOut</key>
-  <integer>30</integer>
   <key>StandardOutPath</key>
   <string>__LOG_DIR__/launchd-backup.err</string>
   <key>StandardErrorPath</key>

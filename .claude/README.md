@@ -27,7 +27,7 @@
 │   ├── of-new-block/        чеклист нового блока BlockGrid
 │   ├── of-db-change/        проектирование схемы БД (+ миррор init-SQL, чек журнала)
 │   ├── of-db-migrate/       применение миграций (dev/прод) и починка журнала Drizzle
-│   ├── of-deploy-mac/       КАНОН прод-деплоя на MacBook-хаб (pull→build→гейт миграций→restart→health)
+│   ├── of-deploy-mac/       КАНОН прод-деплоя на Mac of-server.local (ssh → deploy.sh: гейт миграций→pull→build→restart→health)
 │   ├── of-deploy-pi/        legacy: деплой на старый Raspberry Pi (rsync→build→migrate→restart→health)
 │   ├── of-launch-check/     технический гейт публичного запуска (go / no-go)
 │   ├── of-new-ai-route/     новый AI-маршрут (prompt stack, NDJSON, отчёты в БД, trust boundary)

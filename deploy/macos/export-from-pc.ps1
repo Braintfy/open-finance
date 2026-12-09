@@ -4,10 +4,11 @@
 # пакет по SSH (scp) — секреты не покидают домашнюю сеть и не попадают в git.
 #
 #   powershell -ExecutionPolicy Bypass -File deploy\macos\export-from-pc.ps1
-#   powershell -ExecutionPolicy Bypass -File deploy\macos\export-from-pc.ps1 -MacHost user@mac-name.local
+#   powershell -ExecutionPolicy Bypass -File deploy\macos\export-from-pc.ps1 -MacHost firay@of-server.local
+#   (база на ПК называется иначе — добавить -Db <имя>, например -Db openfinance_dev)
 #
 # Пакет: .local\mac-transfer\<метка>\ (каталог вне git). На Mac его разворачивает
-# deploy/macos/import-on-mac.sh. Канон — docs/DEPLOY_MAC.md, фаза D.
+# deploy/macos/import-on-mac.sh. Канон — docs/DEPLOY_MAC.md, раздел «Перенос базы с ПК».
 # Совместим с Windows PowerShell 5.1: без ??, без -AsByteStream.
 
 param(
@@ -93,8 +94,8 @@ if ($MacHost -ne '') {
   Invoke-Native 'ssh mkdir' { ssh $MacHost 'mkdir -p ~/of-transfer && chmod 700 ~/of-transfer' } | Out-Null
   Invoke-Native 'scp' { scp -r -q $out "${MacHost}:of-transfer/" } | Out-Null
   Write-Host "✓ на Mac: ~/of-transfer/$stamp"
-  Write-Host "  дальше на Mac: bash deploy/macos/import-on-mac.sh ~/of-transfer/$stamp --url https://<адрес хаба>"
+  Write-Host "  дальше: ssh $MacHost 'bash ~/srv/open-finance/deploy/macos/import-on-mac.sh ~/of-transfer/$stamp --replace-empty-prod'"
 } else {
-  Write-Host '  отправить: тот же скрипт с -MacHost <пользователь>@<имя-mac>.local'
+  Write-Host '  отправить: тот же скрипт с -MacHost firay@of-server.local'
 }
 Write-Host '  в пакете секреты: удалить каталог после проверки на Mac.'

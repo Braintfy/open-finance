@@ -1,13 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- PURPOSE: Open Finance — next start на 127.0.0.1:3000, ровно один процесс, перезапуск при падении -->
-<!-- Шаблон: __USER__/__APP_DIR__/__BREW__/__LOG_DIR__ подставляет deploy/macos/install-launchd.sh. -->
+<!-- PURPOSE: Open Finance — next start на :3000, ровно один процесс; ждёт Docker и базу, перезапуск при падении -->
+<!-- Шаблон: __HOME__/__APP_DIR__/__LOG_DIR__ подставляет deploy/macos/install.sh. Канон — docs/DEPLOY_MAC.md. -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
   <string>local.openfinance.app</string>
-  <key>UserName</key>
-  <string>__USER__</string>
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
@@ -22,19 +20,26 @@
     <string>__HOME__</string>
     <key>OF_APP_DIR</key>
     <string>__APP_DIR__</string>
-    <key>OF_BREW</key>
-    <string>__BREW__</string>
     <key>OF_LOG_DIR</key>
     <string>__LOG_DIR__</string>
+    <key>TZ</key>
+    <string>Europe/Moscow</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>ThrottleInterval</key>
-  <integer>10</integer>
+  <integer>30</integer>
   <key>ExitTimeOut</key>
   <integer>30</integer>
+  <key>ProcessType</key>
+  <string>Standard</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>8192</integer>
+  </dict>
   <key>StandardOutPath</key>
   <string>__LOG_DIR__/launchd-app.err</string>
   <key>StandardErrorPath</key>

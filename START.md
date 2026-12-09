@@ -17,7 +17,7 @@
 
 ## Идентичность
 
-> **Цель пересмотрена 2026-11-17: приватный хаб продавца, а не публичный SaaS.** Канон цели, карты и этапов — **`docs/HUB_PLAN.md`**; роли моделей (старшие управляют, младшие исполняют) — **`.claude/ORCHESTRATION.md`**; сервер — `docs/SERVER.md`. Абзацы ниже описывают, как проект устроен сейчас.
+> **Цель пересмотрена 2026-11-17: приватный хаб продавца, а не публичный SaaS.** Канон цели, карты и этапов — **`docs/HUB_PLAN.md`**; роли моделей (старшие управляют, младшие исполняют) — **`.claude/ORCHESTRATION.md`**; сервер — **`docs/DEPLOY_MAC.md`** (прод на Mac `of-server.local` с 2026-12-09). Абзацы ниже описывают, как проект устроен сейчас.
 
 **Open Finance** — AI-первая модульная финансовая платформа для предпринимателей РФ (селлеры OZON/WB/ЯМ, ИП, фрилансеры, малый бизнес). Сейчас — Next.js 15 SaaS. Phase 2 — Tauri 2.0. Phase 3 — React Native + Expo.
 
@@ -107,9 +107,9 @@ src/
 | **Безопасность / секреты / 152-ФЗ** | `docs/SECURITY.md` (**ОБЯЗАТЕЛЬНО** при работе с секретами/сетью/биллингом), `docs/SECURITY_AUDIT.md` (статусы находок I1-I7), `docs/SMARTCAPTCHA.md`. Rules: `security.mdc` auto-loads на соотв. файлы. |
 | **Tenant-изоляция / cross-tenant ревью** | `docs/TENANT_SCOPING.md` (review-gate `requireTenant()`/`requireTenantRoute()` вместо Postgres RLS), `src/lib/auth/guards.ts`, проверка `pnpm check:tenant-isolation`. |
 | **Аналитика / P&L / любая метрика прибыли** | `docs/METRICS_LAYER_DESIGN.md` — единый слой метрик (журнал проводок → дневные факты → формулы). Новые метрики считать только через него, своих формул в блоках и роутах не заводить. |
-| **Сервер: доступ, бэкап, перенос на NVMe** | `docs/SERVER.md` (паспорт, SSH с новой машины), `docs/BACKUP_RESTORE.md` (бэкап/восстановление/NVMe), секреты — `SERVER.local.md` (вне git). |
+| **Сервер: доступ, SSH, бэкап, перенос базы с ПК** | **`docs/DEPLOY_MAC.md`** — единственный паспорт прода (Mac `of-server.local`: Docker Postgres + Caddy, LaunchAgents `local.openfinance.*`, бэкап, SSH-ключи, перенос `export-from-pc.ps1` → `import-on-mac.sh`), секреты — `SERVER.local.md` в прод-каталоге (вне git). Прежний Pi (выключен): `docs/SERVER.md`, `docs/BACKUP_RESTORE.md`. |
 | **Сайты и остатки: единый остаток, запись остатков в Ozon, заказы сайтов** | **`docs/SITES_HUB_ARCHITECTURE.md`** — канон с 2026-11-18: хаб — голова и единственный писатель остатков в маркетплейсы; сайты (ShopA, ShopB) остатки только читают и отдают хабу заказы; служба склада на VPS — пограничная копия. Код сайтов и службы — в их репозиториях (`Braintfy/shopa`, `Braintfy/shopb-site`, служба — `deploy/inventory/`). |
-| **Деплой на прод (MacBook-хаб)** | **Канон рутины — скил `of-deploy-mac`** (git pull → install → build → гейт миграций → restart → health → откат). Первая установка и перенос с ПК — `docs/DEPLOY_MAC.md`, скрипты — `deploy/macos/`. Старый Pi (v0.54, legacy) — скил `of-deploy-pi` и `docs/DEPLOY_RPI5.md`. |
+| **Деплой на прод (Mac `of-server.local`)** | **Канон рутины — скил `of-deploy-mac`**: `git push` → `ssh of-server 'bash ~/srv/open-finance/deploy/macos/deploy.sh'` (гейт миграций → pull → install → build → restart → health; миграции — `--migrate` после «да» владельца). Паспорт, перенос с ПК, установка — `docs/DEPLOY_MAC.md`, скрипты — `deploy/macos/`. Старый Pi (v0.54, legacy) — скил `of-deploy-pi` и `docs/DEPLOY_RPI5.md`. |
 | **Готовность к публичному запуску** | Скил `of-launch-check` (технический гейт: tenant-изоляция, статусы `docs/SECURITY_AUDIT.md`, реквизиты в `src/lib/legal.ts`, фичефлаги, бэкапы, one-instance). Продуктовая часть запуска — `docs/ROADMAP_V2.md`. |
 | **Tauri / desktop** | `docs/DESKTOP_STRATEGY.md` (выбор стека), `docs/DESKTOP_PLAN.md` (план работ), `docs/LICENSING.md`. |
 | **Локальный AI / Ollama / VPN** | `docs/LOCAL_AI.md`, `docs/VPN_FOR_AI.md`. |
