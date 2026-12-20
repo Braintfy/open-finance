@@ -118,8 +118,17 @@ export class OzonApiError extends Error {
 export class OzonClient {
   private readonly creds: OzonCredentials;
 
-  constructor(creds: OzonCredentials) {
+  private readonly deadlineAt?: number;
+  private readonly deadline?: AbortSignal;
+
+  constructor(creds: OzonCredentials & { deadlineAt?: number }) {
     this.creds = creds;
+    this.deadlineAt = creds.deadlineAt;
+    if (creds.deadlineAt !== undefined) {
+      // One deadline covers throttling, in-flight fetches and every retry delay.
+      const ms = Math.min(2_147_483_647, Math.max(0, creds.deadlineAt - Date.now()));
+      this.deadline = AbortSignal.timeout(ms);
+    }
   }
 
   /**
@@ -141,13 +150,18 @@ export class OzonClient {
     schema?: ZodSchema<T>,
     options?: { timeoutMs?: number; retry?: number; strict?: boolean; signal?: AbortSignal },
   ): Promise<T> {
+    const signal = this.deadline && options?.signal ? AbortSignal.any([this.deadline, options.signal])
+      : this.deadline ?? options?.signal;
     const limiter = getLimiter(this.creds.clientId);
     let attempt = 0;
     let lastError: unknown = null;
     const maxRetry = options?.retry ?? MAX_RETRIES;
 
     while (attempt <= maxRetry) {
-      await limiter.acquire(options?.signal);
+      if (this.deadlineAt !== undefined && Date.now() >= this.deadlineAt) {
+        throw new Error('Время синхронизации Ozon истекло.');
+      }
+      await limiter.acquire(signal);
       const controller = new AbortController();
       const timeout = setTimeout(
         () => controller.abort(),
@@ -165,15 +179,15 @@ export class OzonClient {
             Accept: 'application/json',
           },
           body: JSON.stringify(body ?? {}),
-          signal: options?.signal
-            ? AbortSignal.any([controller.signal, options.signal])
+          signal: signal
+            ? AbortSignal.any([controller.signal, signal])
             : controller.signal,
         });
 
         if (res.status === 429 || res.status >= 500) {
           const text = await res.text().catch(() => '');
           if (attempt < maxRetry) {
-            await sleep(backoffMs(attempt), options?.signal);
+            await sleep(backoffMs(attempt), signal);
             attempt += 1;
             continue;
           }
@@ -186,7 +200,8 @@ export class OzonClient {
         }
 
         const json = (await res.json().catch(() => null)) as unknown;
-        options?.signal?.throwIfAborted();
+        signal?.throwIfAborted();
+        controller.signal.throwIfAborted();
         if (!res.ok) {
           throw new OzonApiError(
             `Ozon ${res.status} on ${path}: ${describeError(json)}`,
@@ -213,19 +228,19 @@ export class OzonClient {
           }
           // Lenient: предупреждаем и возвращаем raw — downstream код
           // на наших .passthrough() схемах справится.
-          console.warn(`[ozon] schema mismatch on ${path}: ${summary}`);
+          console.warn('[ozon] schema mismatch, issue count', parsed.error.issues.length);
           return json as T;
         }
         return parsed.data;
       } catch (e) {
-        options?.signal?.throwIfAborted();
+        signal?.throwIfAborted();
         lastError = e;
         // Сетевые ошибки (AbortError, fetch failed) — тоже ретраим.
         if (
           attempt < maxRetry &&
           !(e instanceof OzonApiError && e.status !== 0 && e.status < 500 && e.status !== 429)
         ) {
-          await sleep(backoffMs(attempt), options?.signal);
+          await sleep(backoffMs(attempt), signal);
           attempt += 1;
           continue;
         }

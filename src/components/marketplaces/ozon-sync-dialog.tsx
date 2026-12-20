@@ -35,6 +35,7 @@ import { useMarketplaceAccounts } from '@/lib/marketplaces/use-accounts';
 import type { AccountPublic } from '@/lib/marketplaces/types';
 import {
   describePreset,
+  diffDaysInclusive,
   moscowToday,
   PRESET_LABELS,
   resolvePresetRange,
@@ -42,158 +43,17 @@ import {
   type DateRangePreset,
 } from './ozon-sync-presets';
 
-// ---------------------------------------------------------------------------
-// Stages metadata
-// ---------------------------------------------------------------------------
-
-type StageKey =
-  | 'products'
-  | 'prices'
-  | 'stocks'
-  | 'analyticsData'
-  | 'orders'
-  | 'accruals'
-  | 'realization'
-  | 'turnover'
-  | 'clusters'
-  | 'warehouseStocks'
-  | 'fbsWarehouseStocks'
-  | 'perfCampaigns'
-  | 'perfSkuStats'
-  | 'perfCpoDaily'
-  | 'perfExpenseDaily'
-  | 'perfPhrases';
-
-type StageMeta = {
-  key: StageKey;
-  label: string;
-  /** Зависит от диапазона дат. catalog/snapshot стейджи — false. */
-  dateAware: boolean;
-  /** Performance API стейдж. */
-  perf?: boolean;
-  recommended?: boolean;
-  hint?: string;
-};
-
-const STAGES_CATALOG: StageMeta[] = [
-  {
-    key: 'products',
-    label: 'Каталог товаров',
-    dateAware: false,
-    hint: 'Артикулы, названия, SKU, штрихкоды, габариты. Не зависит от даты.',
-  },
-  {
-    key: 'prices',
-    label: 'Цены и комиссии',
-    dateAware: false,
-    hint: 'Текущие цены и комиссии FBO/FBS. Не зависит от даты.',
-  },
-  {
-    key: 'stocks',
-    label: 'Остатки',
-    dateAware: false,
-    hint: 'Текущие остатки FBO + FBS. Не зависит от даты.',
-  },
-  {
-    key: 'turnover',
-    label: 'Оборачиваемость',
-    dateAware: false,
-    hint: 'Метаданные оборачиваемости. Не зависит от даты.',
-  },
-  {
-    key: 'clusters',
-    label: 'Кластеры регионов',
-    dateAware: false,
-    hint: 'Справочник кластеров. Не зависит от даты.',
-  },
-  {
-    key: 'warehouseStocks',
-    label: 'Остатки по складам (FBO)',
-    dateAware: false,
-    hint: 'Снимок остатков по складам фулфилмента Ozon. Не зависит от даты.',
-  },
-  {
-    key: 'fbsWarehouseStocks',
-    label: 'Остатки по своим складам (FBS)',
-    dateAware: false,
-    hint: 'Снимок остатков на складах продавца (FBS/rFBS). Не зависит от даты.',
-  },
-];
-
-const STAGES_SALES: StageMeta[] = [
-  {
-    key: 'analyticsData',
-    label: 'Аналитика продаж (Seller API)',
-    dateAware: true,
-    recommended: true,
-    hint: 'Родной /v1/analytics/data. Primary для блока Аналитики.',
-  },
-  {
-    key: 'orders',
-    label: 'Заказы FBO/FBS',
-    dateAware: true,
-    hint: 'История postings — для FBO/FBS-разделения и fallback-аналитики.',
-  },
-  {
-    key: 'accruals',
-    label: 'Начисления',
-    dateAware: true,
-    hint: 'Финансовые начисления Ozon по дням и товарам (/v1/finance/accrual/*). Без диапазона — с 1-го числа позапрошлого месяца.',
-  },
-  {
-    key: 'realization',
-    label: 'Реализация (закрытые месяцы)',
-    dateAware: false,
-    hint: 'Работает только по календарным месяцам — диапазон дат игнорируется.',
-  },
-];
-
-const STAGES_ADS: StageMeta[] = [
-  {
-    key: 'perfCampaigns',
-    label: 'Рекламные кампании',
-    dateAware: false,
-    perf: true,
-    hint: 'Список активных кампаний с типом продвижения. Не зависит от даты.',
-  },
-  {
-    key: 'perfSkuStats',
-    label: 'Статистика рекламы по товарам',
-    dateAware: true,
-    perf: true,
-    recommended: true,
-    hint: 'CPC/CPM расход per-SKU per-day. Без этого «Расход» и «ДРР» пустые.',
-  },
-  {
-    key: 'perfCpoDaily',
-    label: 'CPO рекламы',
-    dateAware: true,
-    perf: true,
-    hint: 'Дневной агрегат CPO (Оплата за заказ).',
-  },
-  {
-    key: 'perfExpenseDaily',
-    label: 'Дневной расход',
-    dateAware: true,
-    perf: true,
-    hint: 'Performance /statistics/expense. Источник totals «Реклама».',
-  },
-  {
-    key: 'perfPhrases',
-    label: 'Поисковые фразы',
-    dateAware: true,
-    perf: true,
-    hint: 'Отчёт поисковых фраз. Может быть недоступен у некоторых аккаунтов.',
-  },
-];
-
-const ALL_STAGES = [...STAGES_CATALOG, ...STAGES_SALES, ...STAGES_ADS];
+import {
+  ALL_STAGES, STAGES_ADS, STAGES_CATALOG, STAGES_SALES, stageLabel, type StageKey, type StageMeta,
+} from './ozon-sync-stages';
 
 /** Стейджи, которые автоматически включаются в режиме «Догрузить день/диапазон». */
 const DATE_AWARE_DEFAULT: StageKey[] = [
   'analyticsData',
   'orders',
   'accruals',
+  'realization',
+  'perfCampaigns',
   'perfExpenseDaily',
   'perfSkuStats',
   'perfCpoDaily',
@@ -246,6 +106,7 @@ export function OzonSyncDialog({
     return accounts.find((a) => a.id === pinnedAccountId) ?? null;
   }, [accounts, pinnedAccountId]);
 
+  const withPhrases = account?.syncSettings?.perfPhrases === true;
   const [preset, setPreset] = useState<DateRangePreset>(defaultPreset);
   const [customFrom, setCustomFrom] = useState<string>(() => shiftIsoDate(moscowToday(), -1));
   const [customTo, setCustomTo] = useState<string>(() => shiftIsoDate(moscowToday(), -1));
@@ -261,21 +122,21 @@ export function OzonSyncDialog({
   // Смена preset: применяем дефолты ТОЛЬКО если пользователь не настраивал вручную.
   useEffect(() => {
     if (manuallyEditedRef.current) return;
-    setEnabled(initialStages(preset));
-  }, [preset]);
+    setEnabled(initialStages(preset, withPhrases));
+  }, [preset, withPhrases]);
 
   // Загрузка сохранённых тогглов из localStorage при открытии / смене аккаунта.
   // SSR-safe: localStorage читаем только в эффекте. Должен идти ПОСЛЕ preset-эффекта,
   // чтобы при открытии сохранённый выбор перекрывал дефолты пресета.
   useEffect(() => {
     if (!open || !account) return;
-    const saved = loadSavedStages(account.id, preset);
+    const saved = loadSavedStages(account.id, preset, withPhrases);
     if (saved) {
       manuallyEditedRef.current = true;
       setEnabled(saved);
     } else {
       manuallyEditedRef.current = false;
-      setEnabled(initialStages(preset));
+      setEnabled(initialStages(preset, withPhrases));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, account?.id]);
@@ -293,14 +154,15 @@ export function OzonSyncDialog({
   // Сбросить к дефолтам текущего пресета (и очистить сохранённое).
   const resetStagesToPreset = useCallback(() => {
     manuallyEditedRef.current = false;
-    setEnabled(initialStages(preset));
+    setEnabled(initialStages(preset, withPhrases));
     if (account) clearSavedStages(account.id);
-  }, [account, preset]);
+  }, [account, preset, withPhrases]);
 
   // Reset когда модалка закрывается.
   useEffect(() => {
     if (!open) {
       setActiveJobId(null);
+      setForce(false);
       setProgress(0);
       setError(null);
       setSuccess(null);
@@ -315,7 +177,6 @@ export function OzonSyncDialog({
   const [progressStage, setProgressStage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
-  const pollRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -342,9 +203,10 @@ export function OzonSyncDialog({
   const effectiveFrom = preset === 'custom' ? customFrom : (resolvedRange?.from ?? null);
   const effectiveTo = preset === 'custom' ? customTo : (resolvedRange?.to ?? null);
   const sendDateOverride = preset !== 'window';
-  const dateRangeInvalid = sendDateOverride && (!effectiveFrom || !effectiveTo || effectiveFrom > effectiveTo);
+  const dateRangeInvalid = sendDateOverride && (!effectiveFrom || !effectiveTo || effectiveFrom > effectiveTo ||
+    effectiveTo > moscowToday() || diffDaysInclusive(effectiveFrom, effectiveTo) > 400);
 
-  const selectedStages = (Object.keys(enabled) as StageKey[]).filter((k) => enabled[k]);
+  const selectedStages = ALL_STAGES.filter((s) => enabled[s.key] && (!s.perf || account?.perfConnected)).map((s) => s.key);
   const selectedCount = selectedStages.length;
 
   const runSync = useCallback(async () => {
@@ -353,7 +215,7 @@ export function OzonSyncDialog({
       return;
     }
     if (selectedCount === 0) {
-      setError('Выберите хотя бы один стейдж');
+      setError('Выберите хотя бы один этап');
       return;
     }
     if (dateRangeInvalid) {
@@ -366,16 +228,14 @@ export function OzonSyncDialog({
     setProgress(0);
     setProgressStage(null);
     try {
-      const stages = selectedStages.reduce<Record<string, boolean>>((acc, s) => {
-        acc[s] = true;
-        return acc;
-      }, {});
+      // Omitting unchecked keys would let the server enable them again from account defaults.
+      const stages = Object.fromEntries(ALL_STAGES.map(({ key }) => [key, selectedStages.includes(key)]));
       const body: Record<string, unknown> = { stages, kind: 'full' };
       if (sendDateOverride && effectiveFrom && effectiveTo) {
         body.fromDate = effectiveFrom;
         body.toDate = effectiveTo;
       }
-      if (force) body.force = true;
+      if (force && selectedStages.includes('realization')) body.force = true;
 
       const res = await fetch(`/api/marketplaces/accounts/${account.id}/sync`, {
         method: 'POST',
@@ -390,9 +250,9 @@ export function OzonSyncDialog({
         return;
       }
       setActiveJobId(data.jobId);
-    } catch (e) {
+    } catch {
       if (!mountedRef.current) return;
-      setError(e instanceof Error ? e.message : 'Network error');
+      setError('Не удалось получить ответ сервера. Проверьте состояние загрузки в интеграциях.');
       setSubmitting(false);
     }
   }, [
@@ -410,59 +270,70 @@ export function OzonSyncDialog({
   useEffect(() => {
     if (!activeJobId || !account) return;
     let cancelled = false;
+    let timer: number | undefined;
+    const controller = new AbortController();
+    let misses = 0;
     const tick = async () => {
       try {
-        const res = await fetch(`/api/marketplaces/accounts/${account.id}/jobs/${activeJobId}`);
+        const res = await fetch(`/api/marketplaces/accounts/${account.id}/jobs/${activeJobId}`, {
+          cache: 'no-store', signal: controller.signal,
+        });
         const data = await res.json();
         if (cancelled || !mountedRef.current) return;
-        if (!data.ok) return;
+        if (!data.ok || data.job?.id !== activeJobId) throw new Error();
+        misses = 0;
         const job: Job = data.job;
         setProgress(job.itemsProcessed);
-        // Найти текущий running-стейдж
-        const runningEntry = Object.entries(job.stages ?? {}).find(([, s]) => s.status === 'running');
-        setProgressStage(runningEntry ? runningEntry[0] : null);
+        const running = Object.entries(job.stages ?? {}).find(([, s]) => s.status === 'running');
+        setProgressStage(running ? stageLabel(running[0]) : null);
         if (['success', 'partial', 'error'].includes(job.status)) {
           setActiveJobId(null);
           setSubmitting(false);
-          if (job.status === 'error') {
-            setError(job.errors?.[0]?.message ?? 'Синхронизация завершилась с ошибкой');
+          if (job.status === 'success') {
+            setSuccess(`Готово · обработано строк ${job.itemsProcessed}`);
           } else {
-            const label = job.status === 'partial' ? 'Готово с предупреждениями' : 'Готово';
-            setSuccess(`${label} · ${job.itemsProcessed} элементов`);
+            const failed = Object.entries(job.stages ?? {}).filter(([, s]) => s.status === 'error');
+            const list = failed.map(([key]) => stageLabel(key)).join(', ');
+            setError((job.status === 'partial' ? 'Данные загружены частично.' : 'Сбой загрузки.') +
+              (list ? ' Проверьте этапы · ' + list : ' Проверьте журнал синхронизации.'));
           }
-          if (onCompleted) {
-            await onCompleted({ accountId: account.id, status: job.status });
-          }
+          if (onCompleted) void Promise.resolve(onCompleted({ accountId: account.id, status: job.status })).catch(() => {});
+          return;
         }
       } catch {
-        // ignore
+        if (cancelled || !mountedRef.current) return;
+        if (++misses >= 4) {
+          setActiveJobId(null);
+          setSubmitting(false);
+          setError('Нет связи с сервером. Загрузка может продолжаться. Проверьте журнал в интеграциях.');
+          return;
+        }
       }
+      if (!cancelled) timer = window.setTimeout(tick, misses ? 4000 : 2000);
     };
-    tick();
-    pollRef.current = window.setInterval(tick, 1500);
+    void tick();
     return () => {
       cancelled = true;
-      if (pollRef.current) window.clearInterval(pollRef.current);
-      pollRef.current = null;
+      controller.abort();
+      if (timer) window.clearTimeout(timer);
     };
   }, [activeJobId, account, onCompleted]);
 
   const lastSync = account?.lastSyncAt
-    ? new Date(account.lastSyncAt).toLocaleString('ru-RU')
+    ? new Date(account.lastSyncAt).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' })
     : null;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[85vh] max-w-xl flex-col">
+      <DialogContent className="flex max-h-[90dvh] w-[calc(100%-1rem)] max-w-xl flex-col gap-3 p-4 sm:p-6">
         <DialogHeader className="shrink-0">
-          <DialogTitle className="flex items-center gap-2">
+          <DialogTitle className="flex flex-wrap items-center gap-2 pr-6 [overflow-wrap:anywhere]">
             <CloudDownload className="h-4 w-4" />
             Синхронизация Ozon
             {account && <span className="text-muted-foreground">· {account.name}</span>}
           </DialogTitle>
           <DialogDescription>
-            Загрузка данных из Ozon Seller API и Performance API. Поддерживает
-            «догрузить вчерашний день» одним кликом.
+            Выберите период и данные для загрузки. В отчётах реализации проверяем месяцы целиком.
           </DialogDescription>
         </DialogHeader>
 
@@ -492,6 +363,7 @@ export function OzonSyncDialog({
                     <button
                       key={p}
                       type="button"
+                      aria-pressed={preset === p}
                       onClick={() => setPreset(p)}
                       title={tooltipText}
                       className={
@@ -517,32 +389,29 @@ export function OzonSyncDialog({
                 <div className="flex items-center gap-2 pt-1">
                   <Input
                     type="date"
+                    aria-label="Загрузить с"
                     value={customFrom}
                     onChange={(e) => setCustomFrom(e.target.value)}
                     max={moscowToday()}
-                    className="h-7 text-[11px]"
+                    className="h-8 min-w-0 flex-1 px-1 text-[11px]"
                   />
                   <span className="text-muted-foreground">→</span>
                   <Input
                     type="date"
+                    aria-label="Загрузить по"
                     value={customTo}
                     onChange={(e) => setCustomTo(e.target.value)}
                     max={moscowToday()}
-                    className="h-7 text-[11px]"
+                    className="h-8 min-w-0 flex-1 px-1 text-[11px]"
                   />
                 </div>
               )}
               <div className="text-[10px] text-muted-foreground">
                 {preset === 'window'
-                  ? 'Используется sliding-window из настроек аккаунта (90 дней для аналитики, 30 для рекламы).'
-                  : preset === 'auto'
-                    ? autoHint +
-                      (effectiveFrom && effectiveTo
-                        ? '. Date-aware стейджи загрузят только это окно.'
-                        : '')
-                    : effectiveFrom && effectiveTo
-                      ? `Диапазон: ${effectiveFrom} → ${effectiveTo} (MSC). Date-aware стейджи загрузят только это окно.`
-                      : 'Выберите даты'}
+                  ? 'Даты берутся из настроек магазина. Отчёты о реализации проверяются за текущий и два предыдущих месяца.'
+                  : dateRangeInvalid ? 'Выберите от 1 до 400 дней по сегодня включительно.'
+                  : preset === 'auto' ? autoHint + ' · МСК'
+                  : `${effectiveFrom} – ${effectiveTo} · МСК`}
               </div>
             </section>
 
@@ -550,22 +419,23 @@ export function OzonSyncDialog({
             <section className="rounded border border-border/60 bg-card/50">
               <button
                 type="button"
+                aria-expanded={stagesOpen}
                 onClick={() => setStagesOpen(!stagesOpen)}
                 className="flex w-full items-center gap-2 px-2 py-1.5 text-left text-[11px] font-medium hover:bg-accent/40"
               >
                 {stagesOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
                 <Zap className="h-3 w-3" />
                 <span>
-                  Стейджи: <strong>{selectedCount}</strong> из {ALL_STAGES.length}
+                  Данные · <strong>{selectedCount}</strong> из {ALL_STAGES.length}
                 </span>
                 <span className="ml-auto text-[10px] text-muted-foreground">
-                  {selectedCount === 0 ? 'выберите ≥ 1' : 'настроить'}
+                  {selectedCount === 0 ? 'выберите этап' : 'настроить'}
                 </span>
               </button>
               {stagesOpen && (
                 <div className="max-h-[50vh] space-y-3 overflow-y-auto border-t border-border/40 px-2 py-2">
                   <StageGroup
-                    title="Каталог · snapshot (не зависит от даты)"
+                    title="Каталог и остатки на сегодня"
                     stages={STAGES_CATALOG}
                     enabled={enabled}
                     setEnabled={updateEnabled}
@@ -587,18 +457,18 @@ export function OzonSyncDialog({
                   />
                   {!account.perfConnected && (
                     <div className="rounded border border-amber-400/40 bg-amber-50 p-2 text-[10px] text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-                      Performance API не подключён — perf-стейджи пропустятся.
+                      Данные о рекламе недоступны без Performance API.
                       Подключите в Настройки → Интеграции для полной аналитики.
                     </div>
                   )}
                   <div className="flex items-center justify-between gap-2 border-t border-border/40 pt-2 text-[10px] text-muted-foreground">
-                    <span>Выбор стейджей сохраняется для этого магазина.</span>
+                    <span>Выбор для ручной загрузки сохранится в браузере.</span>
                     <button
                       type="button"
                       onClick={resetStagesToPreset}
                       className="shrink-0 rounded px-1.5 py-0.5 font-medium text-primary transition hover:bg-accent/40"
                     >
-                      Сбросить по пресету
+                      Сбросить выбор
                     </button>
                   </div>
                 </div>
@@ -609,26 +479,25 @@ export function OzonSyncDialog({
             <section className="rounded border border-border/60 bg-card/50">
               <button
                 type="button"
+                aria-expanded={optionsOpen}
                 onClick={() => setOptionsOpen(!optionsOpen)}
                 className="flex w-full items-center gap-2 px-2 py-1.5 text-left text-[11px] font-medium hover:bg-accent/40"
               >
                 {optionsOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
                 <span>Опции</span>
                 <span className="ml-auto text-[10px] text-muted-foreground">
-                  {force ? 'force' : 'по умолчанию'}
+                  {enabled.realization && force ? 'повторная проверка' : 'по умолчанию'}
                 </span>
               </button>
               {optionsOpen && (
                 <div className="space-y-2 border-t border-border/40 px-2 py-2">
                   <label className="flex cursor-pointer items-start gap-2 text-[11px]">
-                    <Switch checked={force} onCheckedChange={setForce} />
+                    <Switch aria-label="Запросить новые файлы реализации" disabled={!enabled.realization} checked={enabled.realization && force} onCheckedChange={setForce} />
                     <span className="flex-1">
-                      <span className="font-medium">Принудительно перезаписать</span>
+                      <span className="font-medium">Запросить новые файлы реализации</span>
                       <span className="block text-[10px] text-muted-foreground">
-                        Daily-таблицы (аналитика, perf) и так перезаписываются в окне.
-                        Начисления заменяются по дням только при полной выборке.
-                        Флаг — задел под будущую оптимизацию skip-if-already-loaded
-                        для заказов.
+                        Повторно запросить финансовые отчёты, даже если номера и баланс не менялись.
+                        При ошибке проверки прежние данные останутся в базе.
                       </span>
                     </span>
                   </label>
@@ -640,7 +509,7 @@ export function OzonSyncDialog({
             <div className="flex items-center justify-between gap-2 border-t border-border/40 pt-2 text-[10px] text-muted-foreground">
               <span>
                 {lastSync
-                  ? `Последний успешный sync: ${lastSync}`
+                  ? `Последняя загрузка · ${lastSync} МСК`
                   : 'Ещё не синхронизировано'}
               </span>
               {submitting && progressStage && (
@@ -718,6 +587,7 @@ function stagesStorageKey(accountId: string): string {
 function loadSavedStages(
   accountId: string,
   preset: DateRangePreset,
+  withPhrases: boolean,
 ): Record<StageKey, boolean> | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -725,9 +595,9 @@ function loadSavedStages(
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== 'object') return null;
-    const defaults = initialStages(preset);
+    const defaults = initialStages(preset, withPhrases);
     const out = ALL_STAGES.reduce<Record<StageKey, boolean>>((acc, s) => {
-      acc[s.key] = s.key in parsed ? Boolean(parsed[s.key]) : defaults[s.key];
+      acc[s.key] = typeof parsed[s.key] === 'boolean' ? parsed[s.key] as boolean : defaults[s.key];
       return acc;
     }, {} as Record<StageKey, boolean>);
     return out;
@@ -754,7 +624,7 @@ function clearSavedStages(accountId: string): void {
   }
 }
 
-function initialStages(preset: DateRangePreset): Record<StageKey, boolean> {
+function initialStages(preset: DateRangePreset, withPhrases = false): Record<StageKey, boolean> {
   const out = ALL_STAGES.reduce<Record<StageKey, boolean>>((acc, s) => {
     acc[s.key] = false;
     return acc;
@@ -769,6 +639,7 @@ function initialStages(preset: DateRangePreset): Record<StageKey, boolean> {
     // при «догрузить вчера».
     for (const k of DATE_AWARE_DEFAULT) out[k] = true;
   }
+  out.perfPhrases = withPhrases;
   return out;
 }
 
@@ -800,8 +671,8 @@ function StageGroup({
               title={opt.hint}
             >
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5 text-[11px] font-medium">
-                  <span className="truncate">{opt.label}</span>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium">
+                  <span>{opt.label}</span>
                   {!opt.dateAware && (
                     <span className="rounded-full bg-slate-100 px-1.5 text-[9px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                       без даты
@@ -823,6 +694,7 @@ function StageGroup({
                 )}
               </div>
               <Switch
+                aria-label={opt.label}
                 checked={enabled[opt.key] && !disabled}
                 disabled={disabled}
                 onCheckedChange={(on) => setEnabled({ ...enabled, [opt.key]: on })}

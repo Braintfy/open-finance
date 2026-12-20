@@ -195,17 +195,23 @@ export async function collectLastIdPages<T>(opts: {
   const items: T[] = [];
   const warnings: string[] = [];
   let lastId = '';
+  const seen = new Set<string>();
   for (let page = 0; page < opts.maxPages; page += 1) {
     const parsed = opts.parse(await opts.fetchPage(lastId));
     warnings.push(...parsed.problems);
     if (!parsed.shapeOk) return { items, shapeOk: false, complete: false, pages: page + 1, warnings };
-    if (parsed.items.length === 0) return { items, shapeOk: true, complete: true, pages: page + 1, warnings };
+    if (parsed.items.length === 0) {
+      const complete = !parsed.lastId || parsed.lastId === lastId;
+      if (!complete) warnings.push(`${opts.label}: пустая страница с продолжением — выборка неполная`);
+      return { items, shapeOk: true, complete, pages: page + 1, warnings };
+    }
     items.push(...parsed.items);
     if (!parsed.lastId) return { items, shapeOk: true, complete: true, pages: page + 1, warnings };
-    if (parsed.lastId === lastId) {
-      warnings.push(`${opts.label}: last_id не изменился (${lastId}) — выборка неполная`);
+    if (seen.has(parsed.lastId)) {
+      warnings.push(`${opts.label}: last_id не изменился или повторился — выборка неполная`);
       return { items, shapeOk: true, complete: false, pages: page + 1, warnings };
     }
+    seen.add(parsed.lastId);
     lastId = parsed.lastId;
   }
   warnings.push(`${opts.label}: достигнут лимит ${opts.maxPages} страниц — выборка неполная`);
@@ -227,12 +233,24 @@ export function parseAccrualByDayPage(data: unknown): LastIdPage<AccrualByDay> {
       problems: [`/v1/finance/accrual/by-day: ответ не прошёл схему (${summary})`],
     };
   }
+  if (typeof parsed.data.last_id !== 'string' || parsed.data.last_id.trim() !== parsed.data.last_id) {
+    return { items: [], lastId: '', shapeOk: false, problems: ['В ответе по начислениям нет корректного last_id.'] };
+  }
   return {
     items: parsed.data.accruals,
-    lastId: parsed.data.last_id ?? '',
+    lastId: parsed.data.last_id,
     shapeOk: true,
     problems: [],
   };
+}
+
+// A missing page can still be syntactically valid. Do not replace a known day with fewer facts.
+export function containsKnownAccruals(
+  prior: Array<{ accrualId: number | null }>, rows: Array<{ accrualId?: number | null; lineKind: string }>,
+) {
+  const totals = rows.filter((r) => r.lineKind === 'total');
+  const ids = new Set(totals.map((r) => r.accrualId).filter((id) => id != null));
+  return totals.length >= prior.length && prior.every((old) => old.accrualId == null || ids.has(old.accrualId));
 }
 
 // ---- Маппинг дня ------------------------------------------------------------
@@ -382,6 +400,10 @@ export function mapAccrualDay(args: {
     const unitNumber = nonEmpty(a.unit_number);
     const deliverySchema = nonEmpty(a.posting?.delivery_schema);
     const ozonDate = nonEmpty(a.date);
+    if (ozonDate?.slice(0, 10) !== args.day) accrualFatal.push(`${where}: начисление за другую дату`);
+    if (category === 'POSTING' && !a.posting?.products?.length) {
+      accrualFatal.push(`${where}: нет товаров отправления`);
+    }
 
     const push = (
       kind: OzonAccrualLineKind,

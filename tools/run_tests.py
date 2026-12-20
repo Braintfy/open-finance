@@ -16,6 +16,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OFFLINE = tuple("""
+analytics-abc analytics-ads analytics-formulas analytics-insights analytics-overview analytics-period
+analytics-perf-sync analytics-products analytics-stock ozon-finance-reports ozon-job
 block-import-export block-period blockgrid-responsive cashflow-kpi custom-data-formulas
 decimal-resolution fill-handle formula-pick-mode kpi-grid-config metrics-allocate
 metrics-formulas metrics-lines metrics-period metrics-resolve-link metrics-tax metrics-tax-profile

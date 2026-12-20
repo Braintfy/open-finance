@@ -47,7 +47,7 @@ export function resolvePeriod(
 ): Period {
   const options =
     nowOrOptions instanceof Date ? { now: nowOrOptions } : nowOrOptions;
-  const msc = resolveOzonQueryPeriod(preset, customFrom, customTo, options);
+  const msc = resolveOzonQueryPeriod(preset, customFrom, customTo, { ...options, legacyPartial: true });
   return ozonQueryPeriodToLegacyDates(msc);
 }
 

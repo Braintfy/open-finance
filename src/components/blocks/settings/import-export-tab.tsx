@@ -18,6 +18,9 @@ import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import type { BlockDef, BlockInstance } from '@/lib/blocks/types';
 import { BlockValuesContext } from '@/lib/blocks/values';
+import { usePagePeriod } from '@/lib/blocks/page-period-context';
+import { useBlockSources } from '@/lib/blocks/use-block-sources';
+import { formulaValues, linkedPagesNeeded, type FormulaValues } from '@/lib/blocks/source-values';
 import { getImportExportAdapter } from '@/lib/blocks/import-export/registry';
 import { parseJsonPayload } from '@/lib/blocks/import-export/json-adapter';
 import {
@@ -71,7 +74,12 @@ type LoadedFile = {
 
 export function ImportExportTab({ def, instance, onApply }: Props) {
   const adapter = getImportExportAdapter(def.type);
-  const liveValues = useLiveValuesSnapshot();
+  const local = useLiveValuesSnapshot();
+  const { pageKey, ready } = usePagePeriod();
+  const config = instance.config ?? {};
+  const remote = linkedPagesNeeded(def.type, config, pageKey);
+  const { pages, loading } = useBlockSources(remote);
+  const resolving = remote && (!ready || loading);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [loaded, setLoaded] = useState<LoadedFile | null>(null);
   const [showScrubbed, setShowScrubbed] = useState(false);
@@ -89,7 +97,12 @@ export function ImportExportTab({ def, instance, onApply }: Props) {
   }
 
   function handleExportXlsx() {
-    if (!adapter.exportXlsx) return;
+    if (!adapter.exportXlsx || resolving) return;
+    // Mirror the renderer. When a source is missing keep it missing, including
+    // scoped references to local blocks, even if a legacy snapshot was saved.
+    const liveValues = ['sheet', 'excel.cell', 'custom.data'].includes(def.type)
+      ? formulaValues(local, pages, (config.blockRefs ?? {}) as FormulaValues, pageKey, true)
+      : local;
     const bytes = adapter.exportXlsx(instance, def, { liveValues });
     const arrCopy = bytes.slice().buffer;
     const blob = new Blob([arrCopy], {
@@ -194,9 +207,9 @@ export function ImportExportTab({ def, instance, onApply }: Props) {
                 ? 'Данные и формулы в табличном формате. Можно редактировать в Excel/Numbers/Google Sheets и импортировать обратно.'
                 : 'Недоступен для этого типа блока (нет редактируемых таблиц или формул).'
             }
-            buttonLabel="Скачать .xlsx"
+            buttonLabel={resolving ? 'Загрузка данных…' : 'Скачать .xlsx'}
             onClick={handleExportXlsx}
-            disabled={!adapter.supportsXlsx}
+            disabled={!adapter.supportsXlsx || resolving}
           />
         </div>
       </section>

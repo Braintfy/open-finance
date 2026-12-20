@@ -35,9 +35,9 @@ export const OZON_FULL_STAGES = [
   'stocks',
   'analyticsData',
   'orders',
-  'realization',
   // Начисления /v1/finance/accrual/* — замена `transactions`.
   'accruals',
+  'realization',
   'turnover',
   'clusters',
   'warehouseStocks',
@@ -45,8 +45,8 @@ export const OZON_FULL_STAGES = [
   // непересекающиеся окна (source='FBO' / 'FBS').
   'fbsWarehouseStocks',
   'perfCampaigns',
-  'perfSkuStats',
   'perfCpoDaily',
+  'perfSkuStats',
   'perfExpenseDaily',
   'perfPhrases',
 ] as const;

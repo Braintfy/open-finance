@@ -13,25 +13,7 @@ import Link from 'next/link';
 import { CheckCircle2, ChevronRight, Loader2, X } from 'lucide-react';
 import type { SyncStageState } from '@/lib/db/schema/marketplaces';
 
-const STAGE_TITLES: Record<string, string> = {
-  full: 'Полная синхронизация',
-  products: 'Каталог товаров',
-  prices: 'Цены и комиссии',
-  stocks: 'Остатки',
-  orders: 'Заказы',
-  realization: 'Реализация',
-  accruals: 'Начисления',
-  transactions: 'Транзакции (устарело)',
-  perfCampaigns: 'Рекламные кампании',
-  perfSkuStats: 'Реклама CPC/CPM (per-SKU)',
-  perfCpoDaily: 'Реклама CPO (Оплата за заказ)',
-  perfPhrases: 'Поисковые фразы',
-  turnover: 'Оборачиваемость',
-  analyticsData: 'Аналитика продаж',
-  clusters: 'Кластеры регионов',
-  warehouseStocks: 'Остатки по складам (FBO)',
-  fbsWarehouseStocks: 'Остатки по своим складам (FBS)',
-};
+import { stageLabel } from './ozon-sync-stages';
 
 type ActiveJob = {
   jobId: string;
@@ -121,7 +103,7 @@ function SyncJobCard({
   onDismiss: () => void;
 }) {
   const stageTitle = job.currentStage
-    ? STAGE_TITLES[job.currentStage] ?? job.currentStage
+    ? stageLabel(job.currentStage)
     : 'Подготовка…';
   const stageProgress =
     job.currentStageTotal > 0
@@ -143,7 +125,7 @@ function SyncJobCard({
             Синхронизация · {job.accountName}
           </div>
           <div className="text-[10px] text-muted-foreground">
-            {STAGE_TITLES[job.kind] ?? job.kind} · {overallPct}%
+            {stageLabel(job.kind)} · {overallPct}%
           </div>
         </div>
         <button

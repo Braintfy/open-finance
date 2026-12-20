@@ -10,6 +10,8 @@
 //   5. «Импортировать» → fetch + merge → callback.
 'use client';
 
+import { useDashboardSearch } from '@/lib/blocks/use-block-sources';
+
 import { useEffect, useMemo, useState } from 'react';
 import { Loader2, Database, ChevronRight, Check, X } from 'lucide-react';
 import {
@@ -76,13 +78,14 @@ export function OzonImportFromAnalyticsDialog({
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const dashboardSearch = useDashboardSearch();
   // Load available sources при открытии.
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
     setLoadingSources(true);
     setError(null);
-    fetch('/api/blocks/sources')
+    fetch('/api/blocks/sources' + dashboardSearch)
       .then((r) => r.json())
       .then((data) => {
         if (cancelled) return;
@@ -105,7 +108,7 @@ export function OzonImportFromAnalyticsDialog({
               blockId: block.blockId,
               pageKey: block.pageKey,
               pageLabel: block.pageLabel,
-              label: block.label,
+              label: block.instanceLabel ?? block.label,
               config: {
                 accountId: null,
                 periodPreset: '30d',
@@ -134,7 +137,7 @@ export function OzonImportFromAnalyticsDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, initialSettings?.blockId]);
+  }, [open, initialSettings?.blockId, dashboardSearch]);
 
   const filteredSources = useMemo(() => {
     const q = search.trim().toLowerCase();

@@ -2,8 +2,11 @@
 // ozon_sync_jobs. Все запросы фильтруются по tenant_id. Plan-gate
 // canAddAccount() ограничивает добавление >1 магазина на free/trial.
 
-import { and, desc, eq, inArray, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, lt, or, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
+import {
+  MIN_STALE_MINUTES, ownedJob, requireJobRecord, STALE_RUNNING_MINUTES, type SyncJobScope,
+} from './ozon/sync/job-scope';
 import {
   marketplaceAccounts,
   ozonAnalyticsDaily,
@@ -14,7 +17,6 @@ import {
   type OzonSyncJob,
   type SyncStageState,
   type SyncJobKind,
-  type SyncJobStatus,
   type AccountStatus,
   type OzonSyncSettings,
   type SyncSummary,
@@ -370,44 +372,23 @@ export async function toPublicAccountsWithCoverage(args: {
   return args.accounts.map((a) => toPublicAccount(a, coverage[a.id] ?? null));
 }
 
-/**
- * ВАЖНО: при `status: 'error'` НЕ двигаем `lastSyncAt` — см. инвариант в
- * `last-sync-plan.ts`. Упавший sync не должен «отмечать» период как
- * загруженный, иначе auto-preset схлопывает окно и данные теряются навсегда.
- */
-export async function updateAccountLastSync(args: {
-  tenantId: string;
-  id: string;
-  status: LastSyncStatus;
-  error?: string;
-  summary?: SyncSummary;
-}): Promise<void> {
-  await db
-    .update(marketplaceAccounts)
-    .set(
-      planLastSyncUpdate({
-        status: args.status,
-        error: args.error,
-        summary: args.summary,
-      }),
-    )
-    .where(
-      and(
-        eq(marketplaceAccounts.tenantId, args.tenantId),
-        eq(marketplaceAccounts.id, args.id),
-      ),
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Sync jobs
 // ---------------------------------------------------------------------------
+
+export class SyncInProgressError extends Error {
+  constructor() {
+    super('Синхронизация магазина уже идёт. Дождитесь её завершения.');
+  }
+}
 
 export async function createSyncJob(input: {
   tenantId: string;
   accountId: string;
   kind: SyncJobKind;
   stages: Record<string, SyncStageState>;
+  /** Manual runs recover abandoned jobs. The daily CLI can opt out or supply its own threshold. */
+  reclaimAfterMinutes?: number | false;
 }): Promise<OzonSyncJob> {
   const payload: NewOzonSyncJob = {
     tenantId: input.tenantId,
@@ -416,84 +397,138 @@ export async function createSyncJob(input: {
     status: 'pending',
     stages: input.stages,
   };
-  const [row] = await db.insert(ozonSyncJobs).values(payload).returning();
-  return row;
+  // Serialise only admission, never hold a transaction open during an API call.
+  return db.transaction(async (tx) => {
+    const key = `ozon-sync:${input.tenantId}:${input.accountId}`.toLowerCase();
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+    if (input.reclaimAfterMinutes !== false) {
+      await expireInactiveJobs(tx, {
+        tenantId: input.tenantId,
+        accountId: input.accountId,
+        pendingMinutes: input.reclaimAfterMinutes ?? 10,
+        runningMinutes: input.reclaimAfterMinutes ?? STALE_RUNNING_MINUTES,
+      });
+    }
+    const [active] = await tx.select({ id: ozonSyncJobs.id }).from(ozonSyncJobs).where(and(
+      eq(ozonSyncJobs.tenantId, input.tenantId), eq(ozonSyncJobs.accountId, input.accountId),
+      inArray(ozonSyncJobs.status, ['pending', 'running']),
+    )).limit(1);
+    if (active) throw new SyncInProgressError();
+    const [row] = await tx.insert(ozonSyncJobs).values(payload).returning();
+    return row;
+  });
 }
 
-/** Закрывает как error зависшие pending-jobs старше N минут (фоновая задача
- * упала до setSyncJobRunning или процесс перезапустили) — иначе GlobalSyncIndicator
- * бесконечно показывает «подготовку к синхронизации». Нормальный переход
- * pending→running занимает секунды, поэтому 10 минут — безопасный порог. */
-export async function failStaleSyncJobs(args: {
-  tenantId: string;
-  olderThanMinutes?: number;
-}): Promise<void> {
-  const cutoff = new Date(Date.now() - (args.olderThanMinutes ?? 10) * 60_000);
-  await db
+/** The UPDATE rechecks status and heartbeat after any concurrent row lock is released.
+ * Running jobs can only be reclaimed by admission under the account lock. */
+async function expireInactiveJobs(
+  executor: Pick<typeof db, 'update'>,
+  args: { tenantId: string; pendingMinutes: number } & (
+    { accountId: string; runningMinutes: number } | { accountId?: never; runningMinutes?: never }
+  ),
+) {
+  const now = new Date();
+  const cutoff = (minutes: number) => {
+    if (!Number.isSafeInteger(minutes) || minutes < MIN_STALE_MINUTES) throw new Error('Некорректный порог ожидания.');
+    return new Date(now.getTime() - minutes * 60_000);
+  };
+  await executor
     .update(ozonSyncJobs)
     .set({
       status: 'error',
-      finishedAt: new Date(),
-      errors: [
-        {
-          message:
-            'Синхронизация не стартовала (фоновый процесс прерван) — job закрыт автоматически',
-          at: new Date().toISOString(),
-        },
-      ],
-      updatedAt: new Date(),
+      finishedAt: now,
+      errors: [{ message: 'Синхронизация прервана. Превышено время ожидания ответа от процесса.', at: now.toISOString() }],
+      updatedAt: now,
     })
     .where(
       and(
         eq(ozonSyncJobs.tenantId, args.tenantId),
-        eq(ozonSyncJobs.status, 'pending'),
-        lt(ozonSyncJobs.createdAt, cutoff),
+        args.accountId !== undefined ? eq(ozonSyncJobs.accountId, args.accountId) : undefined,
+        or(
+          and(eq(ozonSyncJobs.status, 'pending'), lt(ozonSyncJobs.updatedAt, cutoff(args.pendingMinutes))),
+          args.runningMinutes !== undefined
+            ? and(eq(ozonSyncJobs.status, 'running'), lt(ozonSyncJobs.updatedAt, cutoff(args.runningMinutes)))
+            : undefined,
+        ),
       ),
     );
 }
 
-export async function setSyncJobRunning(jobId: string): Promise<void> {
-  await db
-    .update(ozonSyncJobs)
-    .set({ status: 'running', startedAt: new Date(), updatedAt: new Date() })
-    .where(eq(ozonSyncJobs.id, jobId));
+/** The activity indicator can close orphaned pending jobs only, without admitting a replacement. */
+export async function failStaleSyncJobs(args: { tenantId: string; olderThanMinutes?: number }) {
+  await expireInactiveJobs(db, { tenantId: args.tenantId, pendingMinutes: args.olderThanMinutes ?? 10 });
 }
 
-export async function updateSyncJobStage(args: {
-  jobId: string;
+export async function setSyncJobRunning(scope: SyncJobScope): Promise<void> {
+  requireJobRecord(await db.update(ozonSyncJobs)
+    .set({ status: 'running', startedAt: new Date(), updatedAt: new Date() })
+    .where(ownedJob(scope, 'pending')).returning({ id: ozonSyncJobs.id }));
+}
+
+export async function refreshSyncJob(scope: SyncJobScope): Promise<void> {
+  requireJobRecord(await db.update(ozonSyncJobs).set({ updatedAt: new Date() })
+    .where(ownedJob(scope, 'running')).returning({ id: ozonSyncJobs.id }));
+}
+
+export async function updateSyncJobStage(args: SyncJobScope & {
   stage: string;
   state: SyncStageState;
 }): Promise<void> {
   // Merge через jsonb_set, чтобы избежать гонок с другими стейджами.
-  await db
-    .update(ozonSyncJobs)
+  requireJobRecord(await db.update(ozonSyncJobs)
     .set({
       stages: sql`jsonb_set(${ozonSyncJobs.stages}, ${'{' + args.stage + '}'}::text[], ${JSON.stringify(
         args.state,
       )}::jsonb, true)`,
       updatedAt: new Date(),
     })
-    .where(eq(ozonSyncJobs.id, args.jobId));
+    .where(ownedJob(args, 'running')).returning({ id: ozonSyncJobs.id }));
 }
 
-export async function finishSyncJob(args: {
-  jobId: string;
-  status: SyncJobStatus;
+export async function finishSyncJob(args: SyncJobScope & {
+  status: LastSyncStatus;
   itemsProcessed?: number;
   itemsTotal?: number;
   errors?: Array<{ stage?: string; message: string; at: string }>;
+  account?: {
+    summary?: SyncSummary;
+    sellerSucceeded: boolean;
+    performance?: { error: string | null };
+  };
 }): Promise<void> {
-  await db
-    .update(ozonSyncJobs)
-    .set({
-      status: args.status,
-      finishedAt: new Date(),
-      itemsProcessed: args.itemsProcessed ?? 0,
-      itemsTotal: args.itemsTotal ?? 0,
-      errors: args.errors ?? [],
-      updatedAt: new Date(),
-    })
-    .where(eq(ozonSyncJobs.id, args.jobId));
+  // Keep admission closed until both the owned job and its account summary commit.
+  await db.transaction(async (tx) => {
+    const now = new Date();
+    requireJobRecord(await tx.update(ozonSyncJobs)
+      .set({
+        status: args.status,
+        finishedAt: now,
+        itemsProcessed: args.itemsProcessed ?? 0,
+        itemsTotal: args.itemsTotal ?? 0,
+        errors: args.errors ?? [],
+        updatedAt: now,
+      })
+      .where(ownedJob(args, 'running')).returning({ id: ozonSyncJobs.id }));
+    // Invalid account or transfer-only. Record the refused job without touching the account.
+    if (!args.account) return;
+    const patch = planLastSyncUpdate({
+      status: args.status, summary: args.account.summary, error: args.errors?.[0]?.message, now,
+    });
+    // A Performance-only refresh or a failed Seller stage cannot indicate fresh Seller data.
+    if (!args.account.sellerSucceeded) delete patch.lastSyncAt;
+    const performance = args.account.performance;
+    requireJobRecord(await tx.update(marketplaceAccounts).set({
+      ...patch,
+      ...(performance && {
+        perfStatus: performance.error ? 'error' : 'active',
+        perfLastSyncError: performance.error,
+        ...(performance.error ? {} : { perfLastSyncAt: now }),
+      }),
+    }).where(and(
+      eq(marketplaceAccounts.tenantId, args.tenantId), eq(marketplaceAccounts.id, args.accountId),
+      eq(marketplaceAccounts.marketplace, 'ozon'),
+    )).returning({ id: marketplaceAccounts.id }));
+  });
 }
 
 export async function listSyncJobs(args: {

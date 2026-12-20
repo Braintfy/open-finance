@@ -4,9 +4,9 @@
 import { getRedis } from '@/lib/redis';
 
 /** Bump при изменении формы response analytics API.
- * v6 — суммы по цене реализации и отдельные возвраты.
+ * v7 — сторно, реклама по дням и суммы после возвратов.
  */
-export const OZON_ANALYTICS_CACHE_VERSION = 'v6';
+export const OZON_ANALYTICS_CACHE_VERSION = 'v8';
 
 export function ozonAnalyticsCacheKey(
   tenantId: string,

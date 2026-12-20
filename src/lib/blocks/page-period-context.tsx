@@ -17,7 +17,7 @@
 //   • Registry (v0.22.5): блоки автоматически регистрируются через
 //     `useBlockPeriod` и могут быть массово сброшены к global через
 //     `resetAllOverrides()`. Header показывает счётчик overridden блоков.
-//   • Persistence (по странице, через localStorage) ключ `page:${pageKey}:period:v1`.
+//   • Настройки периода изолированы по организации, кабинету и странице.
 
 'use client';
 
@@ -31,25 +31,16 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import type {
-  OzonAnalyticsPeriodPreset,
-} from './catalog/unit-ozon-analytics-types';
+import {
+  pagePeriodKey,
+  parsePeriodValue,
+  periodScope,
+  readStoredPeriod,
+  type DashboardPeriod,
+} from './analytics-period';
+import type { PeriodPreset } from './period-resolver';
 
-export type PagePeriodValue = {
-  preset: OzonAnalyticsPeriodPreset;
-  customFrom: string | null;
-  customTo: string | null;
-};
-
-const VALID_PRESETS: OzonAnalyticsPeriodPreset[] = [
-  'today',
-  'yesterday',
-  '7d',
-  '14d',
-  '30d',
-  'mtd',
-  'custom',
-];
+export type PagePeriodValue = DashboardPeriod;
 
 const DEFAULT_VALUE: PagePeriodValue = {
   preset: 'mtd',
@@ -68,7 +59,10 @@ type BlockRegistryEntry = {
 };
 
 type PagePeriodCtx = {
-  pageKey: string;
+  pageKey: string | null;
+  scope: string;
+  maxDays?: number;
+  ready: boolean;
   value: PagePeriodValue;
   setValue: (v: PagePeriodValue) => void;
   reset: () => void;
@@ -85,76 +79,51 @@ type PagePeriodCtx = {
 
 export const PagePeriodContext = createContext<PagePeriodCtx | null>(null);
 
-function storageKey(pageKey: string): string {
-  return `page:${pageKey}:period:v1`;
-}
-
-function readStorage(pageKey: string): PagePeriodValue | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(storageKey(pageKey));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PagePeriodValue>;
-    if (!parsed || typeof parsed !== 'object') return null;
-    if (!VALID_PRESETS.includes(parsed.preset as OzonAnalyticsPeriodPreset)) return null;
-    if (parsed.preset === 'custom' && (!parsed.customFrom || !parsed.customTo)) return null;
-    return {
-      preset: parsed.preset as OzonAnalyticsPeriodPreset,
-      customFrom: parsed.customFrom ?? null,
-      customTo: parsed.customTo ?? null,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function writeStorage(pageKey: string, value: PagePeriodValue): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(storageKey(pageKey), JSON.stringify(value));
-  } catch {
-    // ignore quota errors
-  }
-}
-
 export function PagePeriodProvider({
   pageKey,
+  tenantId,
+  workspaceId,
+  maxDays,
   defaultPreset = 'mtd',
   children,
 }: {
   pageKey: string;
-  defaultPreset?: OzonAnalyticsPeriodPreset;
+  tenantId?: string;
+  workspaceId?: string;
+  maxDays?: number;
+  defaultPreset?: PeriodPreset;
   children: ReactNode;
 }) {
-  const [value, setValueState] = useState<PagePeriodValue>(() => ({
-    preset: defaultPreset,
-    customFrom: null,
-    customTo: null,
-  }));
+  const scope = periodScope(pageKey, tenantId, workspaceId);
+  const key = pagePeriodKey(scope);
+  const fallback = useMemo(() => parsePeriodValue({ preset: defaultPreset }) ?? DEFAULT_VALUE, [defaultPreset]);
+  const [selection, setSelection] = useState<{ key: string; value: PagePeriodValue } | null>(null);
+  const ready = selection?.key === key;
+  const value = ready ? selection.value : fallback;
 
-  // Hydrate from localStorage after mount (SSR-safe).
   useEffect(() => {
-    const stored = readStorage(pageKey);
-    if (stored) setValueState(stored);
-  }, [pageKey]);
+    let stored: PagePeriodValue | null | undefined;
+    try {
+      const scopedOnly = (pageKey === 'marketplaces-ozon-dashboard' || pageKey === 'dashboard') && (tenantId || workspaceId);
+      stored = readStoredPeriod(window.localStorage, key, scopedOnly ? key : `page:${pageKey}:period:v1`, maxDays);
+    } catch {
+      // Браузер может запретить даже чтение свойства localStorage.
+    }
+    setSelection({ key, value: stored ?? fallback });
+  }, [key, pageKey, fallback, maxDays, tenantId, workspaceId]);
 
-  const setValue = useCallback(
-    (next: PagePeriodValue) => {
-      setValueState(next);
-      writeStorage(pageKey, next);
-    },
-    [pageKey],
-  );
+  const setValue = useCallback((next: PagePeriodValue) => {
+    const parsed = parsePeriodValue(next, maxDays);
+    if (!parsed) return;
+    setSelection({ key, value: parsed });
+    try {
+      window.localStorage.setItem(key, JSON.stringify(parsed));
+    } catch {
+      // С закрытым хранилищем период остаётся доступен до перезагрузки.
+    }
+  }, [key, maxDays]);
 
-  const reset = useCallback(() => {
-    const fallback: PagePeriodValue = {
-      preset: defaultPreset,
-      customFrom: null,
-      customTo: null,
-    };
-    setValueState(fallback);
-    writeStorage(pageKey, fallback);
-  }, [pageKey, defaultPreset]);
+  const reset = useCallback(() => setValue(fallback), [setValue, fallback]);
 
   // ── Block registry (v0.22.5) ──
   // Хранится в ref'е, чтобы избежать re-render всего поддерева при
@@ -218,6 +187,9 @@ export function PagePeriodProvider({
   const ctx = useMemo<PagePeriodCtx>(
     () => ({
       pageKey,
+      scope,
+      maxDays,
+      ready,
       value,
       setValue,
       reset,
@@ -229,6 +201,9 @@ export function PagePeriodProvider({
     }),
     [
       pageKey,
+      scope,
+      maxDays,
+      ready,
       value,
       setValue,
       reset,
@@ -245,21 +220,13 @@ export function PagePeriodProvider({
 
 const NOOP = () => {};
 
-export function usePagePeriod(): {
-  pageKey: string | null;
-  value: PagePeriodValue;
-  setValue: (v: PagePeriodValue) => void;
-  reset: () => void;
-  registerBlock: (instanceId: string, entry: BlockRegistryEntry) => void;
-  unregisterBlock: (instanceId: string) => void;
-  countOverridden: () => number;
-  subscribeRegistry: (cb: () => void) => () => void;
-  resetAllOverrides: () => void;
-} {
+export function usePagePeriod(): PagePeriodCtx {
   const ctx = useContext(PagePeriodContext);
   if (!ctx) {
     return {
       pageKey: null,
+      scope: '',
+      ready: true,
       value: DEFAULT_VALUE,
       setValue: NOOP,
       reset: NOOP,

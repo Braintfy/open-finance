@@ -9,6 +9,7 @@ import { db } from '@/lib/db/client';
 import { unitProducts } from '@/lib/db/schema/unit-economics';
 import { productInfoPrices } from '../endpoints';
 import { upsertUnitProductFromOzon } from '../upsert';
+import { checkSellerTime, sellerPages } from './seller-pages';
 import { runStageWithTiming, type StageContext, type StageResult } from './types';
 import type { ProductInfo } from '../types';
 
@@ -32,12 +33,11 @@ export async function syncPricesStage(ctx: StageContext): Promise<StageResult> {
       );
     const byArticle = new Map(existing.map((r) => [r.article ?? '', r]));
 
-    let cursor = '';
     let processed = 0;
-    while (true) {
-      const res = await productInfoPrices(ctx.client, { cursor, limit: 1000 });
-      const items = res.items ?? [];
+    const pages = sellerPages(ctx, 1000, (cursor) => productInfoPrices(ctx.client, { cursor, limit: 1000 }));
+    for await (const items of pages) {
       for (const item of items) {
+        checkSellerTime(ctx);
         const existingRow = byArticle.get(item.offer_id ?? '');
         // Минимальный ProductInfo с id/offer_id/name, остальное дополним из ozon prices.
         const info: ProductInfo = {
@@ -50,8 +50,6 @@ export async function syncPricesStage(ctx: StageContext): Promise<StageResult> {
         processed += 1;
       }
       ctx.onProgress?.(processed);
-      if (!res.cursor || items.length === 0) break;
-      cursor = res.cursor;
     }
     return { itemsProcessed: processed };
   });

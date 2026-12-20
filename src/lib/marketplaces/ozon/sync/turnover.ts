@@ -3,22 +3,20 @@
 
 import { analyticsTurnoverStocks } from '../endpoints';
 import { updateTurnoverForProduct } from '../upsert';
+import { checkSellerTime, sellerPages } from './seller-pages';
 import { runStageWithTiming, type StageContext, type StageResult } from './types';
 
 export async function syncTurnoverStage(ctx: StageContext): Promise<StageResult> {
   return runStageWithTiming(async () => {
-    let cursor = '';
     let processed = 0;
-    while (true) {
-      const res = await analyticsTurnoverStocks(ctx.client, { cursor, limit: 1000 });
-      const items = res.items ?? [];
+    const pages = sellerPages(ctx, 1000, (cursor) => analyticsTurnoverStocks(ctx.client, { cursor, limit: 1000 }));
+    for await (const items of pages) {
       for (const row of items) {
+        checkSellerTime(ctx);
         await updateTurnoverForProduct(ctx, row);
         processed += 1;
       }
       ctx.onProgress?.(processed);
-      if (!res.cursor || items.length === 0) break;
-      cursor = res.cursor;
     }
     return { itemsProcessed: processed };
   });

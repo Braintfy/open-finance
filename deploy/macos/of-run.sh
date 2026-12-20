@@ -8,7 +8,7 @@
 # Логи — ~/Library/Logs/open-finance/<служба>-ГГГГММДД.log. Канон — docs/DEPLOY_MAC.md.
 #
 # ozon-sync и backup launchd дёргает каждый час; скрипт сам решает, пора ли: по Москве
-# уже >= часа старта и сегодня (МСК) ещё не запускался (отметка ~/.openfinance/<служба>.last).
+# уже >= часа старта и сегодня (МСК) ещё не завершился успешно (отметка ~/.openfinance/<служба>.last).
 # Так расписание не зависит от системного часового пояса Mac и догоняет пропуск после
 # выключения. --now — запустить сейчас, без проверки времени и без отметки.
 
@@ -21,6 +21,8 @@ MODE="${1:-}"
 shift
 FORCE=0
 if [ "${1:-}" = "--now" ]; then FORCE=1; shift; fi
+# Informational and scoped runs cannot satisfy a scheduled full sync.
+if [ "$MODE" = ozon-sync ] && [ "$#" -gt 0 ]; then FORCE=1; fi
 
 # Гейт «раз в сутки после HH:00 МСК» — до перенаправления логов, чтобы холостые
 # ежечасные вызовы ничего не писали.
@@ -57,18 +59,36 @@ run_app() {
 
 run_ozon_sync() {
   set -e   # вызывается в конвейере после set +e — вернуть строгий режим
-  local pid watchdog rc end
+  local pid watchdog rc end today saved_day tries deadline attempts="$OF_STATE_DIR/ozon-sync.attempts"
+  today="$(of_msk_date)"
+  tries=0
+  if [ "$FORCE" -eq 0 ] && [ -f "$attempts" ]; then
+    read -r saved_day tries < "$attempts" || of_die "не удалось прочитать счётчик попыток Ozon"
+    if [ "$saved_day" != "$today" ]; then tries=0; fi
+    case "$tries" in
+      0|1|2) ;;
+      3) echo "Ozon не завершил синк за три попытки. Проверьте журнал. Следующий запуск завтра."; return 1 ;;
+      *) of_die "неверный счётчик попыток Ozon" ;;
+    esac
+  fi
   cd "$OF_APP_DIR"
   of_wait_db 120 || of_die "база не готова — повтор в следующий час"
+  # The deployer takes this lock before inspecting the timer and the jobs table.
+  if [ -e "$OF_STATE_DIR/deploy.lock" ] || [ -L "$OF_STATE_DIR/deploy.lock" ]; then
+    echo "Идёт обновление приложения. Синхронизация отложена до следующего часа."
+    return 3
+  fi
   of_load_env
   export NODE_ENV=production
   echo "старт синка Ozon (сутки МСК $(of_msk_date))"
   TIMEOUT_SEC=3600   # ограничить фоновую задачу одним часом
+  # Оставить две минуты до сигнала TERM для записи статуса и закрытия задания.
+  deadline=$(( $(date +%s) + TIMEOUT_SEC - 120 ))
   set +e
   # --take-over-stale: брошенный job (процесс умер при деплое) старше 90 минут
   # закрывается как error, иначе он навсегда заблокировал бы ежедневный запуск.
   # Логика и коды возврата — deploy/ozon-sync/README.md (одна для Linux и macOS).
-  nice -n 10 "$OF_APP_DIR/node_modules/.bin/tsx" scripts/sync-ozon-daily.ts --take-over-stale "$@" &
+  nice -n 10 "$OF_APP_DIR/node_modules/.bin/tsx" scripts/sync-ozon-daily.ts --strict --take-over-stale "$@" --deadline="$deadline" &
   pid=$!
   # Сторож таймаута (в macOS нет `timeout`).
   ( end=$((SECONDS + TIMEOUT_SEC))
@@ -80,9 +100,19 @@ run_ozon_sync() {
   wait "$pid"; rc=$?
   wait "$watchdog" 2>/dev/null
   set -e
-  # Код 2 — не запустился (нет DATABASE_URL, битые аргументы): пусть повторит через час.
-  # 0/1/таймаут — попытка за сутки сделана, Ozon больше не дёргаем до завтра.
-  [ "$rc" -eq 2 ] || mark_done
+  # Exit 3 means every shop was busy. A mixed run has used requests and returns 1.
+  # Limit actual failed loads to three per Moscow day and never stamp them as successful.
+  if [ "$FORCE" -eq 0 ] && [ "$today" = "$(of_msk_date)" ]; then
+    case "$rc" in
+      0) mark_done ;;
+      2|3) echo "запуск отложен до следующего часа" ;;
+      *)
+        mkdir -p "$OF_STATE_DIR"
+        printf '%s %d\n' "$today" "$((tries + 1))" > "$attempts"
+        echo "неудачная попытка $((tries + 1)) из 3"
+        ;;
+    esac
+  fi
   echo "синк завершён с кодом $rc"
   return "$rc"
 }

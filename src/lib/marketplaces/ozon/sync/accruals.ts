@@ -14,6 +14,8 @@
 // Сбой одного дня не останавливает остальные: его старые строки остаются,
 // причина — в StageResult.error, стейдж ok=false (а не «тихий успех»).
 
+import { FinanceReportError } from '../realization-csv';
+import { OzonApiError } from '../client';
 import { mskDayOf } from '@/lib/metrics/period';
 import { financeAccrualTypes, getFinanceAccrualsByDay } from '../endpoints';
 import {
@@ -23,12 +25,18 @@ import {
   planAccrualWindow,
 } from '../accruals-map';
 import { loadOzonOfferIdBySku, replaceAccrualDay, upsertAccrualTypes } from '../upsert';
-import { runStageWithTiming, type StageContext, type StageResult } from './types';
+import { SyncStageError, runStageWithTiming, type StageContext, type StageResult } from './types';
 
 /** Сколько ошибок дней перечислять в error (остальные — счётчиком). */
 const MAX_DAY_ERRORS = 5;
 /** Сколько замечаний класть в warnings. */
 const MAX_WARNINGS = 30;
+
+function safeAccrualError(e: unknown) {
+  if (e instanceof FinanceReportError) return e.message;
+  if (e instanceof OzonApiError) return `Seller API, HTTP ${e.status}`;
+  return 'Не удалось прочитать или сохранить начисления.';
+}
 
 export async function syncAccrualsStage(ctx: StageContext): Promise<StageResult> {
   return runStageWithTiming(async () => {
@@ -39,26 +47,26 @@ export async function syncAccrualsStage(ctx: StageContext): Promise<StageResult>
     };
 
     const plan = planAccrualWindow({
-      todayMsk: mskDayOf(new Date()),
+      todayMsk: mskDayOf(ctx.jobStartedAt ?? new Date()),
       overrideFrom: ctx.overrideFromDate,
       overrideTo: ctx.overrideToDate,
     });
     plan.problems.forEach(warn);
-    if (plan.error) throw new Error(plan.error);
+    if (plan.error) throw new SyncStageError(plan.error);
 
     // 1. Справочник типов. Его сбой не мешает записи начислений (type_id
     // хранится числом), но и не прячется: стейдж станет ok=false.
     try {
       const types = mapAccrualTypes(await financeAccrualTypes(ctx.client));
-      types.problems.forEach(warn);
       if (!types.shapeOk) {
-        errors.push(`справочник типов: ${types.problems.join('; ')}`);
+        errors.push('Справочник типов начислений Ozon получен в неожиданном формате.');
       } else {
+        if (types.problems.length) warn('В справочнике типов начислений пропущены некорректные строки.');
         await upsertAccrualTypes(ctx, types.rows);
         if (types.rows.length === 0) warn('Справочник типов начислений пуст (/v1/finance/accrual/types)');
       }
     } catch (e) {
-      errors.push(`справочник типов (/v1/finance/accrual/types): ${(e as Error).message}`);
+      errors.push(`справочник типов (/v1/finance/accrual/types): ${safeAccrualError(e)}`);
     }
 
     // 2. Начисления по дням.
@@ -69,9 +77,13 @@ export async function syncAccrualsStage(ctx: StageContext): Promise<StageResult>
     const failedDays: string[] = [];
 
     for (const [i, day] of plan.days.entries()) {
+      if (ctx.deadlineAt !== undefined && Date.now() >= ctx.deadlineAt) {
+        errors.push('Время загрузки истекло. Осталось дней для сверки — ' + (plan.days.length - i) + '.');
+        break;
+      }
       try {
         const fetched = await getFinanceAccrualsByDay(ctx.client, { date: day });
-        fetched.warnings.forEach(warn);
+        if (fetched.warnings.length) warn(`${day} — проверьте полноту загрузки начислений.`);
         const mapped = mapAccrualDay({
           tenantId: ctx.tenantId,
           accountId: ctx.accountId,
@@ -79,7 +91,14 @@ export async function syncAccrualsStage(ctx: StageContext): Promise<StageResult>
           accruals: fetched.accruals,
           offerBySku,
         });
-        mapped.problems.forEach(warn);
+        // The mapper diagnostics include raw category names, identifiers and money values.
+        // Keep actionable categories in job history without copying report contents.
+        if (mapped.problems.length) {
+          const mismatch = mapped.problems.some((p) => p.includes('не сходится'));
+          warn(mismatch
+            ? `${day} — детализация начислений расходится с итогом Ozon.`
+            : `${day} — есть замечания к составу начислений Ozon. Проверьте сверку.`);
+        }
         const decision = decideAccrualDayWrite({
           complete: fetched.complete,
           shapeOk: fetched.shapeOk,
@@ -88,25 +107,24 @@ export async function syncAccrualsStage(ctx: StageContext): Promise<StageResult>
         if (!decision.replace) {
           failedDays.push(day);
           if (errors.length < MAX_DAY_ERRORS) {
-            errors.push(`${day}: ${decision.reason} — день не перезаписан, прежние строки сохранены`);
+            const reason = mapped.fatal.length ? 'не удалось разобрать обязательные поля начислений' : decision.reason;
+            errors.push(`${day}: ${reason} — день не перезаписан, прежние строки сохранены`);
           }
         } else {
-          const { inserted, deleted } = await replaceAccrualDay({
+          const { inserted } = await replaceAccrualDay({
+            jobId: ctx.jobId,
             tenantId: ctx.tenantId,
             accountId: ctx.accountId,
             day,
             rows: mapped.rows,
           });
-          if (deleted > 0 && mapped.rows.length === 0) {
-            warn(`${day}: день очищен — удалено ${deleted} строк, а Ozon вернул пустой набор начислений`);
-          }
           written += inserted;
           accrualsTotal += mapped.accrualCount;
           daysOk += 1;
         }
       } catch (e) {
         failedDays.push(day);
-        if (errors.length < MAX_DAY_ERRORS) errors.push(`${day}: ${(e as Error).message}`);
+        if (errors.length < MAX_DAY_ERRORS) errors.push(`${day}: ${safeAccrualError(e)}`);
       }
       ctx.onProgress?.(i + 1, plan.days.length);
     }

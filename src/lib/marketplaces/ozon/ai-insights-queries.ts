@@ -1,98 +1,75 @@
-// PURPOSE: CRUD для ИИ-отчётов блока unit.ozon-ai-insights.
-// История скоупится на блок (tenant + user + block_id), лимит 10.
-// При достижении лимита saveReport требует overwriteOldest=true (UI спрашивает
-// подтверждение перезаписи самого старого отчёта).
-import { and, asc, desc, eq } from 'drizzle-orm';
+// PURPOSE: Restrict Ozon AI reports to the active tenant, user, block and shop.
+import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import {
-  ozonAiInsightReports,
-  type OzonAiInsightReport,
-} from '@/lib/db/schema/ozon-ai-insights';
+import { marketplaceAccounts } from '@/lib/db/schema/marketplaces';
+import { ozonAiInsightReports as reports } from '@/lib/db/schema/ozon-ai-insights';
 import {
   OZON_AI_INSIGHTS_MAX_REPORTS,
   type Insight,
 } from '@/lib/blocks/catalog/unit-ozon-ai-insights-types';
 
+type Scope = { tenantId: string; userId: string; blockId: string; accountId: string };
+type Oldest = { id: string; createdAt: Date; periodKey: string | null };
 export type SaveReportResult =
-  | { ok: true; report: OzonAiInsightReport }
-  | { ok: false; needsOverwrite: true; oldest: { id: string; createdAt: Date } };
+  | { ok: true; id: string }
+  | { ok: false; needsOverwrite: true; oldest: Oldest }
+  | { ok: false; needsOverwrite: false };
 
-/** Все отчёты блока, новые сверху. */
-export async function listReports(args: {
-  tenantId: string;
-  userId: string;
-  blockId: string;
-}): Promise<OzonAiInsightReport[]> {
-  return db
-    .select()
-    .from(ozonAiInsightReports)
-    .where(
-      and(
-        eq(ozonAiInsightReports.tenantId, args.tenantId),
-        eq(ozonAiInsightReports.userId, args.userId),
-        eq(ozonAiInsightReports.blockId, args.blockId),
-      ),
-    )
-    .orderBy(desc(ozonAiInsightReports.createdAt));
+function inBlock(scope: Scope) {
+  return and(
+    eq(reports.tenantId, scope.tenantId),
+    eq(reports.userId, scope.userId),
+    eq(reports.blockId, scope.blockId),
+  );
 }
 
-/**
- * Сохранить новый отчёт. Если уже 10 отчётов на блок:
- *  - overwriteOldest=true → удалить самый старый и вставить новый;
- *  - иначе → вернуть { needsOverwrite } без вставки (UI спросит подтверждение).
- */
-export async function saveReport(args: {
-  tenantId: string;
-  userId: string;
-  blockId: string;
-  accountId: string | null;
-  periodKey: string | null;
+function inShop(scope: Scope) {
+  return and(inBlock(scope), eq(reports.accountId, scope.accountId));
+}
+
+export async function hasOzonAccount(tenantId: string, accountId: string): Promise<boolean> {
+  const [shop] = await db.select({ id: marketplaceAccounts.id }).from(marketplaceAccounts).where(and(
+    eq(marketplaceAccounts.tenantId, tenantId),
+    eq(marketplaceAccounts.id, accountId),
+    eq(marketplaceAccounts.marketplace, 'ozon'),
+  )).limit(1);
+  return !!shop;
+}
+
+export async function listReports(scope: Scope) {
+  return db.select({
+    id: reports.id, createdAt: reports.createdAt, periodKey: reports.periodKey,
+    model: reports.model, summary: reports.summary, insights: reports.insights,
+  }).from(reports)
+    .where(inShop(scope))
+    .orderBy(desc(reports.createdAt), desc(reports.id))
+    .limit(OZON_AI_INSIGHTS_MAX_REPORTS);
+}
+
+export async function saveReport(args: Scope & {
+  periodKey: string;
   model: string | null;
   summary: string;
   insights: Insight[];
-  overwriteOldest?: boolean;
+  overwriteId?: string;
 }): Promise<SaveReportResult> {
-  const existing = await db
-    .select({
-      id: ozonAiInsightReports.id,
-      createdAt: ozonAiInsightReports.createdAt,
-    })
-    .from(ozonAiInsightReports)
-    .where(
-      and(
-        eq(ozonAiInsightReports.tenantId, args.tenantId),
-        eq(ozonAiInsightReports.userId, args.userId),
-        eq(ozonAiInsightReports.blockId, args.blockId),
-      ),
-    )
-    .orderBy(asc(ozonAiInsightReports.createdAt));
-
-  if (existing.length >= OZON_AI_INSIGHTS_MAX_REPORTS) {
-    const oldest = existing[0];
-    if (!args.overwriteOldest) {
-      return { ok: false, needsOverwrite: true, oldest };
+  return db.transaction(async (tx): Promise<SaveReportResult> => {
+    // Serialize the cap across all shops using this block, including concurrent first saves.
+    const lock = ['ozon-ai', args.tenantId, args.userId, args.blockId].join(':');
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lock}))`);
+    const existing = await tx.select({ id: reports.id }).from(reports)
+      .where(inBlock(args)).limit(OZON_AI_INSIGHTS_MAX_REPORTS);
+    if (existing.length >= OZON_AI_INSIGHTS_MAX_REPORTS) {
+      const [oldest] = await tx.select({
+        id: reports.id, createdAt: reports.createdAt, periodKey: reports.periodKey,
+      }).from(reports).where(inShop(args))
+        .orderBy(asc(reports.createdAt), asc(reports.id)).limit(1).for('update');
+      if (!oldest) return { ok: false, needsOverwrite: false };
+      // A stale confirmation cannot silently overwrite another report or a different shop.
+      if (args.overwriteId !== oldest.id) return { ok: false, needsOverwrite: true, oldest };
+      await tx.delete(reports).where(and(inShop(args), eq(reports.id, oldest.id)));
     }
-    // Удаляем самый старый (а также любой «излишек» сверх лимита-1, на случай
-    // ручных вставок), чтобы после вставки осталось ровно ≤ лимита.
-    const toDelete = existing.slice(0, existing.length - (OZON_AI_INSIGHTS_MAX_REPORTS - 1));
-    await Promise.all(
-      toDelete.map((r) =>
-        db
-          .delete(ozonAiInsightReports)
-          .where(
-            and(
-              eq(ozonAiInsightReports.id, r.id),
-              eq(ozonAiInsightReports.tenantId, args.tenantId),
-              eq(ozonAiInsightReports.userId, args.userId),
-            ),
-          ),
-      ),
-    );
-  }
-
-  const [report] = await db
-    .insert(ozonAiInsightReports)
-    .values({
+    const [report] = await tx.insert(reports).values({
       tenantId: args.tenantId,
       userId: args.userId,
       blockId: args.blockId,
@@ -101,26 +78,14 @@ export async function saveReport(args: {
       model: args.model,
       summary: args.summary,
       insights: args.insights,
-    })
-    .returning();
-  return { ok: true, report };
+    }).returning({ id: reports.id });
+    return { ok: true, id: report.id };
+  });
 }
 
-/** Удалить один отчёт (scoped tenant + user). */
-export async function deleteReport(args: {
-  tenantId: string;
-  userId: string;
-  reportId: string;
-}): Promise<boolean> {
-  const result = await db
-    .delete(ozonAiInsightReports)
-    .where(
-      and(
-        eq(ozonAiInsightReports.id, args.reportId),
-        eq(ozonAiInsightReports.tenantId, args.tenantId),
-        eq(ozonAiInsightReports.userId, args.userId),
-      ),
-    )
-    .returning({ id: ozonAiInsightReports.id });
-  return result.length > 0;
+export async function deleteReport(args: Scope & { reportId: string }): Promise<boolean> {
+  const result = await db.delete(reports)
+    .where(and(inShop(args), eq(reports.id, args.reportId)))
+    .returning({ id: reports.id });
+  return result.length === 1;
 }

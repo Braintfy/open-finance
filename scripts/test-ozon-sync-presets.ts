@@ -24,6 +24,10 @@ import {
   shiftIsoDate,
 } from '../src/components/marketplaces/ozon-sync-presets';
 
+import { validSyncScopeId } from '../src/lib/marketplaces/ozon/sync/job-scope';
+import { ALL_STAGES, stageLabel } from '../src/components/marketplaces/ozon-sync-stages';
+import { OZON_FULL_STAGES } from '../src/lib/marketplaces/types';
+
 let passed = 0;
 let failed = 0;
 
@@ -36,6 +40,15 @@ function ok(name: string, cond: boolean, details?: string) {
     failed++;
   }
 }
+
+ok('Указанный фильтр ограничивает загрузку', validSyncScopeId('00000000-0000-4000-a000-000000000001') &&
+  ['', ' ', 'id', 'null', 'not-a-uuid', '00000000-0000-4000-a000-000000000001 '].every((x) => !validSyncScopeId(x)));
+
+ok('Каждый этап подписан ровно один раз', ALL_STAGES.length === OZON_FULL_STAGES.length &&
+  OZON_FULL_STAGES.every((key) => ALL_STAGES.filter((s) => s.key === key && s.hint && s.label === stageLabel(key)).length === 1));
+ok('Расход кабинета и реализация подписаны', stageLabel('realization') === 'Реализация и баланс' &&
+  stageLabel('perfExpenseDaily') === 'Дневной расход');
+ok('Неизвестный этап не раскрывает внутренний ключ', stageLabel('other') === 'Дополнительный этап');
 
 // Фиксированное «сейчас» для детерминированных тестов.
 // 2026-05-23 12:00 UTC → MSC 15:00 → today = 2026-05-23.
@@ -62,6 +75,10 @@ console.log('\n=== Простые пресеты ===');
   ok('last7 → {2026-05-16, 2026-05-22}', r?.from === '2026-05-16' && r?.to === '2026-05-22');
 }
 {
+  const november = resolvePresetRange('previousMonth', null, new Date('2026-11-30T21:00:00Z'));
+  ok('Закрытый месяц с границей в Москве', november?.from === '2026-11-01' && november?.to === '2026-11-30');
+  const february = resolvePresetRange('previousMonth', null, new Date('2024-03-09T06:00:00Z'));
+  ok('Високосный февраль', february?.from === '2024-02-01' && february?.to === '2024-02-29');
   const r = resolvePresetRange('last30', null, NOW);
   ok('last30 → {2026-04-23, 2026-05-22}', r?.from === '2026-04-23' && r?.to === '2026-05-22');
 }
@@ -198,8 +215,8 @@ console.log('\n=== describePreset ===');
 {
   const hint = describePreset('auto', null, NOW);
   ok(
-    'describePreset(auto, null) показывает "Без истории sync"',
-    hint.includes('Без истории') && hint.includes('30 дней'),
+    'describePreset(auto, null) показывает "Первая загрузка"',
+    hint.includes('Первая загрузка') && hint.includes('30 дн.'),
     hint,
   );
 }
@@ -227,7 +244,7 @@ console.log('\n=== describePreset ===');
     'describePreset(auto, дыра) сообщает про дыру и реальное окно',
     hint.includes('Догрузим 22 дн.') &&
       hint.includes('2026-05-01') &&
-      hint.includes('дыра в данных'),
+      hint.includes('только по'),
     hint,
   );
 }
@@ -235,7 +252,7 @@ console.log('\n=== describePreset ===');
   const hint = describePreset('auto', '2026-05-22T10:00:00Z', NOW, '2026-01-01');
   ok(
     'describePreset(auto, clamp) честно говорит про урезанное окно',
-    hint.includes('урезано') && hint.includes(String(MAX_AUTO_WINDOW_DAYS)),
+    hint.includes('ограничено') && hint.includes(String(MAX_AUTO_WINDOW_DAYS)),
     hint,
   );
 }
@@ -243,12 +260,12 @@ console.log('\n=== describePreset ===');
   const hint = describePreset('auto', '2026-05-22T10:00:00Z', NOW, '2026-05-22');
   ok(
     'describePreset(auto, без дыры) не пугает пользователя лишним текстом',
-    hint === 'Догрузим 1 дн.: 2026-05-22 → 2026-05-22',
+    hint === 'Догрузим 1 дн. · 2026-05-22 → 2026-05-22',
     hint,
   );
 }
 ok('describePreset(yesterday) === "Вчера"', describePreset('yesterday', null, NOW) === 'Вчера');
-ok('describePreset(window) === "Полное окно (настройки)"', describePreset('window', null, NOW) === 'Полное окно (настройки)');
+ok('describePreset(window) === "По настройкам магазина"', describePreset('window', null, NOW) === 'По настройкам магазина');
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed > 0 ? 1 : 0);

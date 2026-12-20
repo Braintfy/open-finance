@@ -8,9 +8,17 @@
 
 'use client';
 
-import { useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import { Calendar, ChevronDown } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { usePagePeriod } from '@/lib/blocks/page-period-context';
+import {
+  customPeriodError,
+  formatPeriodDates,
+  parsePeriodValue,
+  PERIOD_PRESETS,
+} from '@/lib/blocks/analytics-period';
+import { resolveOzonPeriod } from '@/lib/blocks/period-resolver';
+import { addDays } from '@/lib/metrics/period';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 
@@ -44,6 +52,10 @@ export type PeriodPickerProps = {
   presets?: PeriodPreset[];
   /** Компактный режим для маленьких блоков. */
   compact?: boolean;
+  /** Включая обе даты. Наследуется от страницы, если здесь не указан. */
+  maxDays?: number;
+  /** Позволяет панели отключить массовое применение, пока даты редактируются. */
+  onEditingChange?: (editing: boolean) => void;
   /**
    * Свёрнутый режим: одна кнопка-триггер с label текущего пресета, все
    * chips и custom-dates рендерятся в Popover. Применяется в in-block
@@ -52,146 +64,167 @@ export type PeriodPickerProps = {
   collapsed?: boolean;
 };
 
-function describePresetLabel(value: PeriodValue): string {
-  if (value.preset === 'custom') {
-    if (value.customFrom && value.customTo)
-      return `${value.customFrom} → ${value.customTo}`;
-    return 'Произвольный';
-  }
-  return PRESET_LABELS[value.preset];
+type DateDraft = { from: string; to: string };
+
+function draftFor(value: PeriodValue): DateDraft {
+  const selected = parsePeriodValue(value);
+  if (!selected) return { from: '', to: '' };
+  const { fromDate, toDateExclusive } = resolveOzonPeriod(
+    selected.preset,
+    selected.customFrom,
+    selected.customTo,
+  );
+  return { from: fromDate, to: addDays(toDateExclusive, -1) };
 }
 
-const DEFAULT_PRESETS: PeriodPreset[] = [
-  'today',
-  'yesterday',
-  '7d',
-  '14d',
-  '30d',
-  'mtd',
-  'custom',
-];
+const control = 'inline-flex min-h-8 items-center justify-center gap-1 rounded-md border px-2.5 py-1 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+const activeControl = ' border-primary bg-primary/10 text-primary';
+const inactiveControl = ' border-border/70 bg-background text-muted-foreground hover:bg-accent hover:text-foreground';
 
 export function PeriodPicker({
   value,
   onChange,
-  presets = DEFAULT_PRESETS,
+  presets = PERIOD_PRESETS,
   compact = false,
   collapsed = false,
+  maxDays,
+  onEditingChange,
 }: PeriodPickerProps) {
-  const [showCustom, setShowCustom] = useState(value.preset === 'custom');
+  const page = usePagePeriod();
+  const limit = maxDays ?? page.maxDays;
+  const id = useId();
+  const customButton = useRef<HTMLButtonElement>(null);
+  const [draft, setDraft] = useState<DateDraft | null>(null);
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const dates = formatPeriodDates(value);
+  const custom = value.preset === 'custom';
+  const label = value.preset === 'custom' ? dates || 'Свои даты' : PRESET_LABELS[value.preset];
+  const error = draft && customPeriodError(draft.from, draft.to, limit);
+
+  function closeEditor(restoreFocus = false) {
+    setDraft(null);
+    onEditingChange?.(false);
+    if (collapsed) setPopoverOpen(false);
+    else if (restoreFocus) customButton.current?.focus({ preventScroll: true });
+  }
 
   function selectPreset(preset: PeriodPreset) {
     if (preset === 'custom') {
-      setShowCustom(true);
-      onChange({ ...value, preset });
+      setDraft(draftFor(value));
+      onEditingChange?.(true);
       return;
     }
-    setShowCustom(false);
     onChange({ preset });
-    // В collapsed-режиме закрываем popover после выбора пресета.
-    if (collapsed) setPopoverOpen(false);
+    closeEditor();
   }
 
-  const size = compact ? 'sm' : 'sm';
+  function applyDates() {
+    if (!draft || error) return;
+    onChange({ preset: 'custom', customFrom: draft.from, customTo: draft.to });
+    closeEditor(true);
+  }
 
   const chipsAndCustom = (
-    <div className="flex flex-wrap items-center gap-1.5">
-      <div className="flex flex-wrap items-center gap-1">
+    <div
+      className={`flex min-w-0 max-w-full flex-wrap items-center gap-1.5 ${compact ? 'text-[11px]' : 'text-xs'}`}
+      onKeyDown={(e) => {
+        if (!draft) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeEditor(true);
+        } else if (e.key === 'Enter' && e.target instanceof HTMLInputElement) {
+          e.preventDefault();
+          applyDates();
+        }
+      }}
+    >
+      <div role="group" aria-label="Период" className="flex min-w-0 flex-wrap items-center gap-1">
         {presets.map((preset) => {
-          if (preset === 'custom') return null;
           const active = value.preset === preset;
+          const ownDates = preset === 'custom';
           return (
             <button
               key={preset}
+              ref={ownDates ? customButton : undefined}
               type="button"
+              aria-pressed={active}
+              aria-controls={ownDates && draft ? id : undefined}
+              aria-expanded={ownDates ? !!draft : undefined}
               onClick={() => selectPreset(preset)}
-              className={
-                'inline-flex items-center rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ' +
-                (active
-                  ? 'border-primary bg-primary/10 text-primary'
-                  : 'border-border/60 bg-background text-muted-foreground hover:text-foreground')
-              }
+              className={control + (active ? activeControl : inactiveControl)}
             >
-              {PRESET_LABELS[preset]}
+              {ownDates && <Calendar aria-hidden className="h-3.5 w-3.5" />}
+              {preset === 'custom' ? (custom && dates && !collapsed ? dates : 'Свои даты') : PRESET_LABELS[preset]}
             </button>
           );
         })}
-        {presets.includes('custom') && (
-          <Button
-            variant="outline"
-            size={size}
-            className={
-              'h-7 gap-1 text-[11px] ' +
-              (value.preset === 'custom' ? 'border-primary text-primary' : '')
-            }
-            onClick={() => selectPreset('custom')}
-          >
-            <Calendar className="h-3 w-3" />
-            Произвольный
-          </Button>
-        )}
       </div>
-      {showCustom && value.preset === 'custom' && (
-        <div className="flex items-center gap-1.5">
-          <Input
-            type="date"
-            value={value.customFrom ?? ''}
-            onChange={(e) =>
-              onChange({
-                preset: 'custom',
-                customFrom: e.target.value,
-                customTo: value.customTo,
-              })
-            }
-            className="h-7 w-[140px] text-[11px]"
-          />
-          <span className="text-[11px] text-muted-foreground">—</span>
-          <Input
-            type="date"
-            value={value.customTo ?? ''}
-            onChange={(e) =>
-              onChange({
-                preset: 'custom',
-                customFrom: value.customFrom,
-                customTo: e.target.value,
-              })
-            }
-            className="h-7 w-[140px] text-[11px]"
-          />
+      {draft && (
+        <div id={id} className="flex w-full min-w-0 flex-wrap items-end gap-2">
+          <label className="min-w-0 basis-[8.5rem] text-muted-foreground">
+            С
+            <Input
+              type="date"
+              aria-label="Начало периода"
+              aria-invalid={!!error}
+              aria-describedby={error ? id + '-error' : undefined}
+              value={draft.from}
+              onChange={(e) => setDraft({ ...draft, from: e.target.value })}
+              className="mt-1 h-8 min-w-0 px-1.5 text-xs text-foreground"
+            />
+          </label>
+          <label className="min-w-0 basis-[8.5rem] text-muted-foreground">
+            По
+            <Input
+              type="date"
+              aria-label="Конец периода включительно"
+              aria-invalid={!!error}
+              aria-describedby={error ? id + '-error' : undefined}
+              value={draft.to}
+              onChange={(e) => setDraft({ ...draft, to: e.target.value })}
+              className="mt-1 h-8 min-w-0 px-1.5 text-xs text-foreground"
+            />
+          </label>
+          <div className="flex flex-wrap gap-1">
+            <button type="button" disabled={!!error} onClick={applyDates}
+              className={control + ' border-primary bg-primary text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50'}>
+              Выбрать
+            </button>
+            <button type="button" onClick={() => closeEditor(true)} className={control + inactiveControl}>
+              Отмена
+            </button>
+          </div>
+          {error && <span id={id + '-error'} role="status" className="w-full text-xs text-destructive">{error}</span>}
         </div>
       )}
     </div>
   );
 
-  if (collapsed) {
-    const triggerLabel = describePresetLabel(value);
-    const triggerTitle =
-      value.preset === 'custom' && value.customFrom && value.customTo
-        ? `Период: ${value.customFrom} → ${value.customTo}`
-        : `Период: ${PRESET_LABELS[value.preset as Exclude<PeriodPreset, 'custom'>] ?? triggerLabel}`;
-    return (
-      <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
-        <PopoverTrigger asChild>
-          <button
-            type="button"
-            title={triggerTitle}
-            className="inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-md border border-border/60 bg-background px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
-          >
-            <Calendar className="h-3 w-3 shrink-0 text-muted-foreground" />
-            <span className="min-w-0 flex-1 truncate text-left">{triggerLabel}</span>
-            <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
-          </button>
-        </PopoverTrigger>
-        <PopoverContent align="start" sideOffset={6} className="w-[340px] p-2">
-          <div className="mb-1 px-1 text-[10px] uppercase tracking-wider text-muted-foreground">
-            Период
-          </div>
-          {chipsAndCustom}
-        </PopoverContent>
-      </Popover>
-    );
-  }
+  if (!collapsed) return chipsAndCustom;
 
-  return chipsAndCustom;
+  return (
+    <Popover open={popoverOpen} onOpenChange={(open) => {
+      if (open) setPopoverOpen(true);
+      else closeEditor();
+    }}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          title={custom ? label : `${label} · ${dates}`}
+          aria-label={`Период · ${label}`}
+          className="inline-flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-md border border-border/60 bg-background px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <Calendar aria-hidden className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 truncate tabular-nums">{label}</span>
+          <ChevronDown aria-hidden className="h-3 w-3 shrink-0 text-muted-foreground" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="start" sideOffset={6} collisionPadding={8}
+        className="max-h-[var(--radix-popover-content-available-height)] w-[22rem] max-w-[calc(100vw_-_1rem)] overflow-y-auto p-2.5">
+        <div className="mb-2 text-xs font-medium tabular-nums">{dates || 'Период'}</div>
+        {chipsAndCustom}
+      </PopoverContent>
+    </Popover>
+  );
 }

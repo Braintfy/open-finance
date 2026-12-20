@@ -5,8 +5,10 @@
 
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { auth } from '@/lib/auth';
-import { createSyncJob, getAccount } from '@/lib/marketplaces/queries';
+import { requireTenantRoute } from '@/lib/auth/guards';
+import { canTransfer } from '@/lib/product-transfer/queries';
+import { diffDays, isIsoDate } from '@/lib/metrics/period';
+import { createSyncJob, getAccount, SyncInProgressError } from '@/lib/marketplaces/queries';
 import { resolveStagesToRun, runFullSync } from '@/lib/marketplaces/ozon/sync/full';
 import {
   isTransferOnly,
@@ -21,7 +23,7 @@ export const maxDuration = 300; // запас на Vercel-deploy
 
 type RouteCtx = { params: Promise<{ id: string }> };
 
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const syncDay = z.string().refine(isIsoDate, 'Неверная календарная дата.');
 
 const BodySchema = z
   .object({
@@ -41,10 +43,10 @@ const BodySchema = z
      * (оба поля) — стейдж analyticsData/orders/transactions/perf-* загружает
      * только этот диапазон, а не settings.*WindowDays. Формат YYYY-MM-DD MSC.
      * Для catalog/snapshot-стейджей (products/prices/stocks/turnover/clusters/
-     * warehouseStocks/realization) — игнорируется.
+     * warehouseStocks) — игнорируется. Реализация берёт календарные месяцы целиком.
      */
-    fromDate: z.string().regex(ISO_DATE_RE).optional(),
-    toDate: z.string().regex(ISO_DATE_RE).optional(),
+    fromDate: syncDay.optional(),
+    toDate: syncDay.optional(),
     /**
      * v0.22.1: Принудительная перезапись существующих rows в окне (DELETE+INSERT).
      * Сейчас daily-таблицы и так перезаписывают окно — флаг зарезервирован под
@@ -60,9 +62,14 @@ const BodySchema = z
 export async function POST(req: Request, ctx: RouteCtx) {
   try {
     const { id } = await ctx.params;
-    const session = await auth();
-    if (!session?.tenantId || !session.userId) {
-      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+    const tenant = await requireTenantRoute();
+    if (!tenant.ok) return tenant.response;
+    const session = tenant.ctx;
+    if (!z.string().uuid().safeParse(id).success) {
+      return NextResponse.json({ ok: false, error: 'Некорректный магазин.' }, { status: 400 });
+    }
+    if (!await canTransfer(session)) {
+      return NextResponse.json({ ok: false, error: 'Синхронизацию запускает владелец или администратор.' }, { status: 403 });
     }
     const account = await getAccount({ tenantId: session.tenantId, id });
     if (!account || account.marketplace !== 'ozon') {
@@ -75,6 +82,7 @@ export async function POST(req: Request, ctx: RouteCtx) {
     let body: z.infer<typeof BodySchema> = undefined;
     try {
       const raw = await req.text();
+      if (raw.length > 4096) return NextResponse.json({ ok: false, error: 'Invalid body' }, { status: 413 });
       body = raw ? BodySchema.parse(JSON.parse(raw)) : undefined;
     } catch (e) {
       const msg = e instanceof z.ZodError ? e.issues[0]?.message : 'Invalid body';
@@ -89,6 +97,9 @@ export async function POST(req: Request, ctx: RouteCtx) {
     const overrideToDate = body?.toDate;
     const force = body?.force === true;
 
+    if (onlyStage && stagesOverride) {
+      return NextResponse.json({ ok: false, error: 'Укажите один этап или список этапов.' }, { status: 400 });
+    }
     // Если задано одно из date-полей — нужны оба.
     if ((overrideFromDate && !overrideToDate) || (!overrideFromDate && overrideToDate)) {
       return NextResponse.json(
@@ -96,11 +107,9 @@ export async function POST(req: Request, ctx: RouteCtx) {
         { status: 400 },
       );
     }
-    if (overrideFromDate && overrideToDate && overrideFromDate > overrideToDate) {
-      return NextResponse.json(
-        { ok: false, error: 'fromDate должно быть <= toDate' },
-        { status: 400 },
-      );
+    if (overrideFromDate && overrideToDate &&
+        (overrideFromDate > overrideToDate || diffDays(overrideFromDate, overrideToDate) >= 400)) {
+      return NextResponse.json({ ok: false, error: 'Выберите от 1 до 400 дней.' }, { status: 400 });
     }
 
     const initStages = resolveStagesToRun({ onlyStage, stagesOverride }).reduce<
@@ -112,7 +121,7 @@ export async function POST(req: Request, ctx: RouteCtx) {
 
     const job = await createSyncJob({
       tenantId: session.tenantId,
-      accountId: id,
+      accountId: account.id,
       kind: onlyStage ?? 'full',
       stages: initStages,
     });
@@ -122,20 +131,21 @@ export async function POST(req: Request, ctx: RouteCtx) {
     runFullSync({
       tenantId: session.tenantId,
       userId: session.userId,
-      accountId: id,
+      accountId: account.id,
       jobId: job.id,
       onlyStage,
       stagesOverride,
       overrideFromDate,
       overrideToDate,
       force,
-    }).catch((e) => {
-      console.error('[marketplaces] runFullSync background error:', e);
+    }).catch(() => {
+      console.error('[marketplaces] runFullSync background error');
     });
 
     return NextResponse.json({ ok: true, jobId: job.id });
   } catch (e) {
-    console.error('[marketplaces] POST /accounts/[id]/sync failed:', e);
+    if (e instanceof SyncInProgressError) return NextResponse.json({ ok: false, error: e.message }, { status: 409 });
+    console.error('[marketplaces] POST /accounts/[id]/sync failed');
     return NextResponse.json(
       { ok: false, error: 'Internal error' },
       { status: 500 },

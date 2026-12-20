@@ -26,11 +26,10 @@ export function MarketplacesOzonClient({
           <BarChart3 className="h-5 w-5 text-muted-foreground" />
           <div className="min-w-0">
             <h1 className="truncate text-lg font-semibold tracking-tight">
-              Аналитика
+              Аналитика Ozon
             </h1>
             <p className="hidden text-xs text-muted-foreground lg:block">
-              KPI, динамика, рекламная аналитика и инсайты по магазинам Ozon.
-              Настройки магазинов — в Настройках → Интеграции.
+              Оплаты покупателей, возвраты, реклама и остатки. Удержания и выплаты за месяц — в «Сверке Ozon».
             </p>
           </div>
         </div>

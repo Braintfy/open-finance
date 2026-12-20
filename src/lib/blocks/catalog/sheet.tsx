@@ -23,9 +23,6 @@ import {
 import { z } from 'zod';
 import type { BlockDef, BlockRenderProps, BlockSettingsFormProps } from '../types';
 import { Card, CardContent } from '@/components/ui/card';
-import { Label } from '@/components/ui/label';
-import { Input } from '@/components/ui/input';
-import { Switch } from '@/components/ui/switch';
 import { cn } from '@/lib/utils';
 import {
   computeFillTargets,
@@ -51,13 +48,15 @@ import {
 import { useBlockValuePublisher, BlockValuesContext } from '../values';
 import { useBlockDensity } from '@/components/blocks/block-size';
 import { useFormatSettings, formatRublesWithSettings } from '@/lib/format-settings';
-import {
-  SourceBlockPicker,
-  _sourceBlockPickerCache,
-} from '@/components/blocks/settings/source-block-picker';
-import type { SourceField, SourceBlock, SourcePage } from '@/components/blocks/settings/types';
+import { SourceBlockPicker } from '@/components/blocks/settings/source-block-picker';
+import type { SourceField, SourceBlock } from '@/components/blocks/settings/types';
+import { useBlockSources } from '../use-block-sources';
+import { usePagePeriod } from '../page-period-context';
+import { formulaValues, linkSnapshot, needsSourcePage } from '../source-values';
+import { evaluateSheet } from '../sheet-formulas';
+import { formulaSheet } from '../import-export/adapters/sheet';
+import { buildWorkbook } from '../import-export/xlsx-utils';
 import { KopecksRow, SettingsToggleRow, SettingsSliderRow } from '@/components/blocks/settings/primitives';
-import FormulaParser, { MAX_ROW, MAX_COLUMN } from 'fast-formula-parser';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   DndContext,
@@ -81,7 +80,6 @@ import {
   parseCsv,
   parseXlsx,
   exportCsv,
-  exportXlsx,
   downloadBlob,
   SHEET_IMPORT_CELL_LIMIT,
 } from './sheet-import';
@@ -183,10 +181,6 @@ type HeaderCell = z.infer<typeof HeaderCellSchema>;
 /** Legacy aliases — use shared types from settings everywhere else. */
 type BlockSourceField = SourceField;
 type BlockSourceBlock = SourceBlock;
-type BlockSourcePage = SourcePage;
-
-/** Shared cache alias */
-const _sheetSourcePagesCache = _sourceBlockPickerCache;
 
 // ============================================================================
 // Helpers
@@ -226,14 +220,6 @@ function colLabel(i: number): string {
   return s;
 }
 
-function colIndex(label: string): number {
-  let n = 0;
-  for (let i = 0; i < label.length; i++) {
-    n = n * 26 + (label.charCodeAt(i) - 64);
-  }
-  return n - 1;
-}
-
 function cellAddress(row: number, col: number): string {
   return `${colLabel(col)}${row + 1}`;
 }
@@ -242,13 +228,6 @@ function makeHeaderId(): string {
   return typeof crypto !== 'undefined' && 'randomUUID' in crypto
     ? crypto.randomUUID().slice(0, 8)
     : `h_${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function parseSheetNumber(value: string): number | null {
-  const normalized = value.trim().replace(/\s/g, '').replace(',', '.');
-  if (!normalized) return null;
-  const parsed = Number.parseFloat(normalized);
-  return Number.isFinite(parsed) ? parsed : null;
 }
 
 function formatPlainNumber(value: number): string {
@@ -261,7 +240,8 @@ function formatKopecksValue(value: number, showKopecks: boolean): string {
   return formatRublesWithSettings(value, showKopecks).replace(/\s?₽$/, '');
 }
 
-function formatComputedValue(value: number | string, money: boolean, showKopecks: boolean): string {
+function formatComputedValue(value: number | string | null, money: boolean, showKopecks: boolean): string {
+  if (value === null) return '—';
   if (typeof value !== 'number') return String(value);
   return money ? formatKopecksValue(value, showKopecks) : formatPlainNumber(value);
 }
@@ -349,189 +329,6 @@ function sourceFieldIsMoney(block: BlockSourceBlock, field: BlockSourceField): b
   return field.name === 'value';
 }
 
-function formulaReferencesMoneyRefs(raw: string, moneyRefs?: Record<string, boolean>): boolean {
-  const refs = raw.matchAll(/@([A-Za-z0-9_.:-]+)/g);
-  for (const match of refs) {
-    const ref = match[1];
-    if (moneyRefs && ref in moneyRefs) {
-      if (moneyRefs[ref]) return true;
-      continue;
-    }
-    if (!refIsPlainNumber(ref)) return true;
-  }
-  return false;
-}
-
-type CellComputation = {
-  display: string;
-  value: number | string;
-  money: boolean;
-};
-
-function formulaReferencesMoneyCells(raw: string, moneyCells: Set<string>): boolean {
-  const ranges = /([A-Z]+)(\d+):([A-Z]+)(\d+)/g;
-  let range: RegExpExecArray | null;
-  while ((range = ranges.exec(raw)) !== null) {
-    const c1 = colIndex(range[1]);
-    const r1 = Number(range[2]) - 1;
-    const c2 = colIndex(range[3]);
-    const r2 = Number(range[4]) - 1;
-    const minR = Math.min(r1, r2);
-    const maxR = Math.max(r1, r2);
-    const minC = Math.min(c1, c2);
-    const maxC = Math.max(c1, c2);
-    for (let r = minR; r <= maxR; r++) {
-      for (let c = minC; c <= maxC; c++) {
-        if (moneyCells.has(cellAddress(r, c))) return true;
-      }
-    }
-  }
-  const refs = /\b([A-Z]+)(\d+)\b/g;
-  let ref: RegExpExecArray | null;
-  while ((ref = refs.exec(raw)) !== null) {
-    if (moneyCells.has(`${ref[1]}${ref[2]}`)) return true;
-  }
-  return false;
-}
-
-// ============================================================================
-// Formula Engine (lightweight, using fast-formula-parser)
-// ============================================================================
-
-/** Fallback: evaluate simple math expressions (handles =77, =21+22, etc.) */
-function simpleMathEval(expr: string): number | null {
-  if (!/^[\d\s+\-*/().,%]+$/.test(expr)) return null;
-  try {
-    const fn = new Function('return (' + expr + ')');
-    const result = fn();
-    return typeof result === 'number' && Number.isFinite(result) ? result : null;
-  } catch {
-    return null;
-  }
-}
-
-function evaluateFormula(
-  formula: string,
-  cells: string[][],
-  evaluated: Map<string, number | string>,
-  blockValues: Record<string, number | string | null>,
-  visiting?: Set<string>,
-): number | string {
-  try {
-    // Заменяем @blockRef на значения из блоков
-    let expr = formula;
-    const blockRefPattern = /@([A-Za-z0-9_.:-]+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = blockRefPattern.exec(formula)) !== null) {
-      const refName = m[1];
-      const val = blockValues[refName];
-      if (val !== null && val !== undefined) {
-        expr = expr.replace(m[0], String(val));
-      } else {
-        expr = expr.replace(m[0], '0');
-      }
-    }
-
-    // Fallback for simple numeric or pure-math expressions
-    const simple = simpleMathEval(expr);
-    if (simple !== null) return simple;
-
-    // MAX_ROW / MAX_COLUMN from named exports (also available as FormulaParser.MAX_ROW)
-    const maxRowConst = MAX_ROW ?? FormulaParser.MAX_ROW ?? 1048576;
-    const maxColConst = MAX_COLUMN ?? FormulaParser.MAX_COLUMN ?? 16384;
-
-    const parser = new FormulaParser({
-      onCell: ({ row, col }: { sheet: string; row: number; col: number }) => {
-        const addr = cellAddress(row - 1, col - 1);
-        if (visiting?.has(addr)) return 0;
-        if (evaluated.has(addr)) {
-          const cached = evaluated.get(addr)!;
-          return typeof cached === 'number' ? cached : parseFloat(cached) || 0;
-        }
-        const rawValue = cells[row - 1]?.[col - 1] ?? '';
-        if (rawValue.startsWith('=')) {
-          const newVisiting = new Set(visiting ?? []);
-          newVisiting.add(addr);
-          const result = evaluateFormula(rawValue.slice(1), cells, evaluated, blockValues, newVisiting);
-          evaluated.set(addr, result);
-          return typeof result === 'number' ? result : parseFloat(String(result)) || 0;
-        }
-        const num = parseSheetNumber(rawValue);
-        return num ?? 0;
-      },
-      onRange: (ref: { from: { row: number; col: number }; to: { row: number; col: number } }) => {
-        const maxRow = ref.to.row >= maxRowConst ? cells.length : ref.to.row;
-        const maxCol = ref.to.col >= maxColConst
-          ? (cells[0]?.length ?? 0)
-          : ref.to.col;
-        const arr: number[][] = [];
-        for (let row = ref.from.row; row <= maxRow; row++) {
-          const innerArr: number[] = [];
-          for (let col = ref.from.col; col <= maxCol; col++) {
-            const rawValue = cells[row - 1]?.[col - 1] ?? '';
-            if (rawValue.startsWith('=')) {
-              const addr = cellAddress(row - 1, col - 1);
-              if (evaluated.has(addr)) {
-                const cached = evaluated.get(addr)!;
-                innerArr.push(typeof cached === 'number' ? cached : parseFloat(String(cached)) || 0);
-              } else {
-                const newVisiting = new Set(visiting ?? []);
-                newVisiting.add(addr);
-                const result = evaluateFormula(rawValue.slice(1), cells, evaluated, blockValues, newVisiting);
-                evaluated.set(addr, result);
-                innerArr.push(typeof result === 'number' ? result : parseFloat(String(result)) || 0);
-              }
-            } else {
-              const num = parseSheetNumber(rawValue);
-              innerArr.push(num ?? 0);
-            }
-          }
-          arr.push(innerArr);
-        }
-        return arr;
-      },
-    });
-
-    const position = { row: 1, col: 1, sheet: 'Sheet1' };
-    const result = parser.parse(expr, position);
-    if (typeof result === 'number') return result;
-    if (typeof result === 'string') return result;
-    if (typeof result === 'boolean') return result ? 1 : 0;
-    if (result === null || result === undefined) return 0;
-    if (result instanceof Error) return '#ERR';
-    // FormulaError objects
-    if (typeof result === 'object' && 'message' in (result as object)) return '#ERR';
-    return String(result);
-  } catch {
-    // Last-resort fallback: try simple math
-    const fallback = simpleMathEval(formula);
-    if (fallback !== null) return fallback;
-    return '#ERR';
-  }
-}
-
-function computeCell(
-  raw: string,
-  cells: string[][],
-  evaluated: Map<string, number | string>,
-  blockValues: Record<string, number | string | null>,
-  showKopecks: boolean,
-  moneyCells: Set<string>,
-  moneyRefs?: Record<string, boolean>,
-): CellComputation {
-  if (!raw.startsWith('=')) {
-    const n = parseSheetNumber(raw);
-    return { display: raw, value: n ?? raw, money: false };
-  }
-  const result = evaluateFormula(raw.slice(1), cells, evaluated, blockValues);
-  const money = formulaReferencesMoneyRefs(raw, moneyRefs) || formulaReferencesMoneyCells(raw, moneyCells);
-  return { display: formatComputedValue(result, money, showKopecks), value: result, money };
-}
-
-// ============================================================================
-// Render
-// ============================================================================
-
 function RenderSheet({ instance, onConfigChange }: BlockRenderProps) {
   const cfg = useMemo(() => SheetConfig.parse(instance.config ?? {}), [instance.config]);
   const density = useBlockDensity();
@@ -553,7 +350,7 @@ function RenderSheet({ instance, onConfigChange }: BlockRenderProps) {
   const [editingHeaderId, setEditingHeaderId] = useState<string | null>(null);
   /** Inline picker для @block mentions */
   const [blockPickerOpen, setBlockPickerOpen] = useState(false);
-  const [sourcePages, setSourcePages] = useState<BlockSourcePage[]>(() => _sheetSourcePagesCache.data ?? []);
+  const { pageKey } = usePagePeriod();
   const [colWidths, setColWidths] = useState<number[]>(
     () => cfg.colWidths ?? Array(cfg.cols).fill(DEFAULT_COL_WIDTH)
   );
@@ -608,101 +405,36 @@ function RenderSheet({ instance, onConfigChange }: BlockRenderProps) {
   const title = instance.appearance?.title ?? cfg.title;
   const accent = instance.appearance?.accentColor;
 
-  // Собираем blockValues: сначала cfg.blockRefs (статические), затем live values из reactive store
+  const linkedPages = useMemo(() => cells.some((row) => row.some((raw) => needsSourcePage(raw, pageKey)))
+    || headerCells.some((header) => needsSourcePage(header.value, pageKey)), [cells, headerCells, pageKey]);
+  const { pages, loading } = useBlockSources(blockPickerOpen || linkedPages);
   const liveValues = useAllBlockValues();
-  const blockValues: Record<string, number | string | null> = useMemo(() => {
-    const result: Record<string, number | string | null> = { ...liveValues };
-    sourcePages.forEach((page) => {
-      page.blocks.forEach((block) => {
-        block.fields.forEach((field) => {
-          const scopedKey = `${block.pageKey}:${block.blockId}.${field.name}`;
-          const localKey = field.name === 'value' ? block.blockId : `${block.blockId}.${field.name}`;
-          result[scopedKey] = liveValues[scopedKey] ?? field.value;
-          if (result[localKey] === undefined) result[localKey] = liveValues[localKey] ?? field.value;
-        });
-      });
-    });
-    const refs = cfg.blockRefs ?? {};
-    Object.entries(refs).forEach(([name, val]) => {
-      // Live store always wins — snapshot is fallback for when source block isn't mounted yet
-      result[name] = liveValues[name] ?? val ?? null;
-    });
-    return result;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveValues, cfg.blockRefs, sourcePages]);
+  const blockValues = useMemo(
+    () => formulaValues(liveValues, loading ? [] : pages, cfg.blockRefs ?? {}, pageKey, true),
+    [liveValues, cfg.blockRefs, pages, loading, pageKey],
+  );
 
-  // Fetch cross-page sources into shared cache when picker opens (for formula eval too)
-  useEffect(() => {
-    if (!blockPickerOpen) return;
-    if (_sheetSourcePagesCache.data) {
-      setSourcePages(_sheetSourcePagesCache.data);
-      return;
-    }
-    let cancelled = false;
-    fetch('/api/blocks/sources')
-      .then((r) => r.json())
-      .then((data) => {
-        if (!cancelled && data.ok && Array.isArray(data.pages)) {
-          _sheetSourcePagesCache.data = data.pages as BlockSourcePage[];
-          setSourcePages(data.pages as BlockSourcePage[]);
-        }
-      })
-      .catch(() => {})
-      .finally(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [blockPickerOpen]);
-
-  // Вычисляем все ячейки
   const evaluatedCells = useMemo(() => {
-    const evaluated = new Map<string, number | string>();
-    const moneyCells = new Set<string>();
-    const result: string[][] = [];
-    for (let r = 0; r < cells.length; r++) {
-      const row: string[] = [];
-      for (let c = 0; c < (cells[r]?.length ?? 0); c++) {
-        const raw = cells[r][c];
-        const addr = cellAddress(r, c);
-        if (evaluated.has(addr)) {
-          const cached = evaluated.get(addr)!;
-          row.push(typeof cached === 'number'
-            ? formatComputedValue(cached, moneyCells.has(addr), showKopecks)
-            : String(cached));
-        } else {
-          const computed = computeCell(raw, cells, evaluated, blockValues, showKopecks, moneyCells, cfg.moneyRefs);
-          evaluated.set(addr, computed.value);
-          if (computed.money) moneyCells.add(addr);
-          row.push(computed.display);
-        }
-      }
-      result.push(row);
-    }
-    return { result, evaluated, moneyCells };
+    const sheet = evaluateSheet(cells, blockValues, cfg.moneyRefs);
+    const result = cells.map((row, r) => row.map((raw, c) => {
+      if (!raw.startsWith('=')) return raw;
+      const addr = cellAddress(r, c);
+      return formatComputedValue(sheet.values.get(addr) ?? null, sheet.moneyCells.has(addr), showKopecks);
+    }));
+    return { ...sheet, result };
   }, [cells, blockValues, showKopecks, cfg.moneyRefs]);
 
-  // Вычисляем header cells (используем общий evaluated cache из основной таблицы)
-  const evaluatedHeaders = useMemo(() => {
-    return headerCells.map((hc) => {
-      if (!hc.value.startsWith('=')) return { ...hc, computed: hc.value };
-      const computed = computeCell(hc.value, cells, evaluatedCells.evaluated, blockValues, showKopecks, evaluatedCells.moneyCells, cfg.moneyRefs);
-      return { ...hc, computed: computed.display };
-    });
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [headerCells, cells, blockValues, evaluatedCells.evaluated, evaluatedCells.moneyCells, showKopecks, cfg.moneyRefs]);
+  const evaluatedHeaders = useMemo(() => headerCells.map((hc) => {
+    if (!hc.value.startsWith('=')) return { ...hc, computed: hc.value };
+    const { value, money } = evaluatedCells.evaluate(hc.value);
+    return { ...hc, computed: formatComputedValue(value, money, showKopecks) };
+  }), [headerCells, evaluatedCells, showKopecks]);
 
-  // Публикуем значения для других блоков
   const publishOutput = useMemo(() => {
-    const output: Record<string, number | string | null> = {};
-    const numericCells: number[] = [];
-    evaluatedCells.evaluated.forEach((value, addr) => {
-      output[addr] = value;
-      const n = typeof value === 'number' ? value : parseSheetNumber(String(value));
-      if (n !== null) numericCells.push(n);
-    });
-    const sum = numericCells.reduce((s, n) => s + n, 0);
-    return { value: sum, sum, count: numericCells.length, label: title, __money: Array.from(evaluatedCells.moneyCells).join(','), ...output };
-  }, [evaluatedCells.evaluated, title]);
+    const { values, sum, count, moneyCells } = evaluatedCells;
+    const money = moneyCells.size ? ['value', 'sum', ...moneyCells].join(',') : '';
+    return { value: sum, sum, count, label: title, __money: money, ...Object.fromEntries(values) };
+  }, [evaluatedCells, title]);
   useBlockValuePublisher(instance.id, publishOutput);
 
   // Синхронизация при внешнем изменении размеров
@@ -983,25 +715,9 @@ function RenderSheet({ instance, onConfigChange }: BlockRenderProps) {
     setTimeout(() => editInputRef.current?.focus(), 0);
   }
 
-  /** Вставляет произвольный текст в текущую позицию курсора */
-  function insertTextAtCursor(text: string) {
-    const input = editInputRef.current;
-    const pos = caretPos ?? input?.selectionStart ?? editValue.length;
-    const before = editValue.slice(0, pos);
-    const after = editValue.slice(pos);
-    const newValue = before + text + after;
-    setEditValue(newValue);
-    setCaretPos(pos + text.length);
-    setTimeout(() => {
-      input?.focus();
-      const newPos = pos + text.length;
-      input?.setSelectionRange(newPos, newPos);
-    }, 0);
-  }
-
   function insertBlockField(block: BlockSourceBlock, field: BlockSourceField) {
     const ref =
-      block.pageKey === 'current'
+      block.pageKey === 'current' || block.pageKey === '__virtual'
         ? field.name === 'value'
           ? block.blockId
           : `${block.blockId}.${field.name}`
@@ -1017,7 +733,7 @@ function RenderSheet({ instance, onConfigChange }: BlockRenderProps) {
     pos = Math.max(1, Math.min(pos, base.length));
     const nextValue = base.slice(0, pos) + token + base.slice(pos);
     const newPos = pos + token.length;
-    const nextRefs = { ...(cfg.blockRefs ?? {}), [ref]: field.value };
+    const nextRefs = { ...(cfg.blockRefs ?? {}), [ref]: linkSnapshot(ref, block, field, pageKey) };
     const nextMoneyRefs = { ...(cfg.moneyRefs ?? {}), [ref]: sourceFieldIsMoney(block, field) };
 
     setEditValue(nextValue);
@@ -1285,7 +1001,7 @@ function RenderSheet({ instance, onConfigChange }: BlockRenderProps) {
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
       downloadBlob(`${safeTitle}.csv`, blob);
     } else {
-      const bytes = exportXlsx(cells, safeTitle.slice(0, 31));
+      const bytes = buildWorkbook([{ name: safeTitle, ws: formulaSheet(cells, blockValues) }]);
       const arrCopy = bytes.slice().buffer;
       const blob = new Blob([arrCopy], {
         type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',

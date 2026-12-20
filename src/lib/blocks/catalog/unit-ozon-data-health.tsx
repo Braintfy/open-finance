@@ -1,243 +1,191 @@
-// PURPOSE: Блок «Ozon · Состояние данных» — показывает статус последнего
-// sync (по аккаунту), наличие perf-кредов, и CTA при проблемах.
+// PURPOSE: Last sync status and real per-store Ozon report coverage. No raw API errors.
 
 'use client';
 
 import { useMemo } from 'react';
 import Link from 'next/link';
+import { Activity, AlertTriangle, CheckCircle2, ChevronDown } from 'lucide-react';
 import { z } from 'zod';
-import {
-  Activity,
-  CheckCircle2,
-  AlertTriangle,
-  Clock,
-  RefreshCw,
-} from 'lucide-react';
 import { Card } from '@/components/ui/card';
-import { OzonAccountSelector } from '@/components/marketplaces/ozon-account-selector';
-import { useMarketplaceAccounts } from '@/lib/marketplaces/use-accounts';
-import { useReportBlockLoading } from '@/components/blocks/use-block-loading';
 import { useBlockValuePublisher } from '@/lib/blocks/values';
-import type {
-  BlockDef,
-  BlockRenderProps,
-  BlockSettingsFormProps,
-} from '../types';
+import { sellerState, perfState, healthComplete, healthLabels, healthValues } from '@/lib/marketplaces/ozon/health-values';
+import { isStale, moscowTime, periodLabel } from '@/lib/marketplaces/ozon/stock-analytics';
+import type { OzonDataHealthResponse } from '@/app/api/marketplaces/ozon/data-health/route';
+import { StockAccountSetting, StockNotice, StockReload, useStockData } from './unit-ozon-stock-clusters';
+import type { BlockDef, BlockRenderProps, BlockSettingsFormProps } from '../types';
 
 export const OzonDataHealthBlockConfigSchema = z.object({
   accountId: z.string().nullable().default(null),
 });
-function parseConfig(raw: unknown) {
-  return OzonDataHealthBlockConfigSchema.parse(raw ?? {});
+
+type Account = OzonDataHealthResponse['accounts'][number];
+
+const warning = 'text-amber-700 dark:text-amber-300';
+const ok = 'text-emerald-700 dark:text-emerald-300';
+const shortDate = (s: string) => s.slice(5).split('-').reverse().join('.');
+
+function Coverage({ label, report }: { label: string; report: Account['accruals'] }) {
+  const summary = (
+    <>
+      <span className="min-w-0">{label}</span>
+      <span className="ml-auto whitespace-nowrap font-medium tabular-nums">{report.days} из {report.expected}</span>
+    </>
+  );
+  if (!report.gaps.length) {
+    return <div className="flex items-center gap-1 py-1 pr-4">{summary}</div>;
+  }
+  return (
+    <details className={`group ${warning}`}>
+      <summary className="flex cursor-pointer items-center gap-1 rounded py-1 hover:underline">
+        {summary}<ChevronDown size={12} aria-hidden className="shrink-0 group-open:rotate-180" />
+      </summary>
+      <p className="pb-1 text-[11px] text-muted-foreground">
+        Нет данных за {report.gaps.map(({ from, to }) =>
+          from === to ? shortDate(from) : `${shortDate(from)}–${shortDate(to)}`).join(', ')}
+      </p>
+    </details>
+  );
 }
 
-function formatRelativeTime(iso: string | null): string {
-  if (!iso) return 'никогда';
-  const date = new Date(iso);
-  if (!Number.isFinite(date.getTime())) return 'неизвестно';
-  const ms = Date.now() - date.getTime();
-  const hours = ms / 1000 / 60 / 60;
-  if (hours < 1) return `${Math.round(ms / 1000 / 60)} мин назад`;
-  if (hours < 24) return `${Math.round(hours)} ч назад`;
-  return `${Math.round(hours / 24)} д назад`;
+function MonthReports({ month }: { month: Account['realization'] }) {
+  if (!month) return <p className={warning}>Нет сведений о документах за прошлый месяц.</p>;
+  const label = new Date(month.period.fromDate + 'T00:00:00Z').toLocaleDateString('ru-RU', {
+    month: 'long', year: 'numeric', timeZone: month.period.timezone,
+  });
+  const issue = month.invalid ? 'Не удалось подтвердить состав отчётов' :
+    month.refreshFailed ? 'Не удалось обновить документы' :
+    month.stale ? 'Пора обновить документы' : null;
+  return (
+    <div className="min-w-0 rounded-md bg-muted/40 px-2 py-1.5">
+      <h4 className="font-medium">Документы · {label}</h4>
+      <Coverage label="Реализация, оба отчёта" report={month.paired} />
+      <Coverage label="Баланс Ozon" report={month.balance} />
+      {issue && <p className={warning}>{issue}</p>}
+      {month.checkedAt && (
+        <p className="text-[11px] text-muted-foreground">Данные от {moscowTime(month.checkedAt)}</p>
+      )}
+    </div>
+  );
+}
+
+function SyncDetails({ account: a, checkedAt }: { account: Account; checkedAt: string }) {
+  const scope = a.runScope === 'full' ? 'Все включённые этапы' :
+    a.runScope === 'single' ? 'Один этап' : a.runScope === 'selection' ? 'Выборочные этапы' :
+      a.runScope === 'none' ? 'Нет завершённых этапов' : 'Синхронизация';
+  const problem = a.lastSyncStatus === 'partial' ? 'Частичная загрузка' :
+    a.lastSyncStatus === 'error' ? 'Ошибка загрузки' : !a.sellerOk || !a.perfOk ? 'Проверить API' :
+      a.stockStale ? 'Проверить остатки' : null;
+  const api = [
+    { name: 'Seller', ok: a.sellerOk, label: sellerState(a), when: a.hasSellerStage && a.lastSyncStatus !== 'error' ? a.lastSyncAt : null },
+    { name: 'Performance', ok: a.perfOk, label: perfState(a), when: a.perfLastSyncAt },
+  ];
+  return (
+    <details className="group text-[11px]">
+      <summary className="flex cursor-pointer items-center gap-2 rounded py-1 hover:underline">
+        <span className="min-w-0">
+          {scope}{problem && <span className={warning}> · {problem}</span>} · API и остатки
+        </span>
+        <ChevronDown size={14} aria-hidden className="ml-auto shrink-0 group-open:rotate-180" />
+      </summary>
+      {a.latestJobAt && <p className="text-muted-foreground">Последний запуск завершён {moscowTime(a.latestJobAt)}</p>}
+      {api.map((item) => (
+        <div key={item.name} className="flex flex-wrap items-center gap-x-1 py-0.5">
+          <strong className="font-medium">{item.name}</strong>
+          <span className={item.ok ? ok : warning}>{item.label}</span>
+          {item.when && <span className="text-muted-foreground">· {moscowTime(item.when)}</span>}
+        </div>
+      ))}
+      {a.warnings.length > 0 && <p className={warning}>Этапов с замечаниями · {a.warnings.length}</p>}
+      <div className="flex flex-wrap gap-x-3 text-muted-foreground">
+        {(['fbo', 'fbs'] as const).map((key) => {
+          const when = a[key];
+          const old = when && isStale(when, new Date(checkedAt));
+          return (
+            <span key={key} className={old || (!when && a.stockStale) ? warning : ''}>
+              Остатки {key.toUpperCase()} · {when ? moscowTime(when) : 'нет строк'}{old && ' · старше суток'}
+            </span>
+          );
+        })}
+      </div>
+    </details>
+  );
+}
+
+function AccountHealth({ account: a, data }: { account: Account; data: OzonDataHealthResponse }) {
+  const complete = healthComplete(a);
+  return (
+    <section className="space-y-1 px-2.5 py-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+        <h3 className="min-w-0 font-semibold">{a.name}</h3>
+        <span className={`inline-flex items-center gap-1 text-[11px] ${complete ? ok : warning}`}>
+          {complete ? <CheckCircle2 size={13} aria-hidden /> : <AlertTriangle size={13} aria-hidden />}
+          {complete ? 'Без пропусков' : 'Стоит проверить'}
+        </span>
+      </div>
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] gap-1.5">
+        <MonthReports month={a.realization} />
+        <div className="min-w-0 rounded-md bg-muted/40 px-2 py-1.5">
+          <h4 className="font-medium tabular-nums">Последние {a.accruals.expected} дн. · {periodLabel(data.period)}</h4>
+          <Coverage label="Начисления в рублях" report={a.accruals} />
+          <Coverage label="Расходы Performance" report={a.expense} />
+          {!!a.invalidCurrency?.length && (
+            <p className={`text-[11px] ${warning}`}>Другая валюта или без валюты · {a.invalidCurrency.map(shortDate).join(', ')}</p>
+          )}
+          {a.ads.days > a.expense.days && (
+            <p className="text-[11px] text-muted-foreground">
+              Ещё {a.ads.days - a.expense.days} дн. только с данными CPC или CPO.
+            </p>
+          )}
+        </div>
+      </div>
+      <SyncDetails account={a} checkedAt={data.checkedAt} />
+    </section>
+  );
 }
 
 function RenderOzonDataHealth({ instance }: BlockRenderProps) {
-  const config = useMemo(() => parseConfig(instance.config), [instance.config]);
-  const { accounts, loading, error, reload } = useMarketplaceAccounts({ marketplace: 'ozon' });
-  useReportBlockLoading(loading);
-  const account = accounts.find((a) => a.id === config.accountId);
-
-  // Hook должен вызываться безусловно — поэтому считаем диагностику здесь,
-  // даже если account ещё не выбран. При отсутствии account публикуем 0/-1.
-  const sellerOk = !!account && account.status === 'active' && account.lastSyncStatus !== 'error';
-  const perfOk = !!account && account.perfConnected && account.perfStatus !== 'error';
-  const hoursSinceSync = account?.lastSyncAt
-    ? (Date.now() - new Date(account.lastSyncAt).getTime()) / 1000 / 60 / 60
-    : Infinity;
-  const stale = hoursSinceSync > 24;
-  // Primary value — общий «zdorov'ye» (1 = всё ок, 0 = есть проблемы).
-  // __labels для русских названий в модалке «Связать ячейку».
-  useBlockValuePublisher(instance.id, {
-    value: sellerOk && perfOk && !stale ? 1 : 0,
-    sellerOk: sellerOk ? 1 : 0,
-    perfOk: perfOk ? 1 : 0,
-    perfConnected: account?.perfConnected ? 1 : 0,
-    sellerHoursSinceSync: Number.isFinite(hoursSinceSync) ? hoursSinceSync : -1,
-    stale: stale ? 1 : 0,
-    sellerLastSyncStatus: account?.lastSyncStatus ?? '',
-    perfStatus: account?.perfStatus ?? '',
-    sellerErrorMessage: account?.lastSyncError ?? '',
-    perfErrorMessage: account?.perfLastSyncError ?? '',
-    __labels:
-      'value=Состояние API (1=ok),sellerOk=Seller API OK,perfOk=Performance API OK,' +
-      'perfConnected=Performance API подключён,perfStatus=Статус Performance sync,' +
-      'sellerLastSyncStatus=Статус Seller sync,sellerErrorMessage=Ошибка Seller API,' +
-      'perfErrorMessage=Ошибка Performance API,stale=Данные устарели (>24ч),' +
-      'sellerHoursSinceSync=Часов с последней синхронизации',
-  });
-
-  if (loading) {
-    return (
-      <Card className="flex h-full items-center justify-center text-[12px] text-muted-foreground">
-        Загрузка…
-      </Card>
-    );
-  }
-
-  if (error) {
-    return (
-      <Card className="flex h-full flex-col items-center justify-center gap-2 p-3 text-center text-[12px] text-rose-700 dark:text-rose-300">
-        <AlertTriangle className="h-5 w-5" />
-        Не удалось загрузить статус интеграций
-        <span className="text-[11px] opacity-80">{error}</span>
-        <button
-          type="button"
-          onClick={() => reload()}
-          className="mt-1 inline-flex items-center gap-1 text-[11px] text-primary hover:underline"
-        >
-          <RefreshCw className="h-3 w-3" /> Повторить
-        </button>
-      </Card>
-    );
-  }
-
-  if (accounts.length === 0) {
-    return (
-      <Card className="flex h-full flex-col items-center justify-center gap-2 p-3 text-center text-[12px] text-muted-foreground">
-        <AlertTriangle className="h-5 w-5" />
-        Ни один Ozon-магазин не подключён
-        <Link
-          href="/app/settings/integrations"
-          className="text-[11px] text-primary hover:underline"
-        >
-          Подключить в Настройках → Интеграции →
-        </Link>
-      </Card>
-    );
-  }
-
-  if (!account) {
-    return (
-      <Card className="flex h-full flex-col items-center justify-center gap-2 p-3 text-center text-[12px] text-muted-foreground">
-        <AlertTriangle className="h-5 w-5" />
-        Выберите магазин в настройках блока.
-      </Card>
-    );
-  }
-
+  const config = useMemo(() => OzonDataHealthBlockConfigSchema.parse(instance.config ?? {}), [instance.config]);
+  const params = new URLSearchParams();
+  if (config.accountId !== null) params.set('accountId', config.accountId);
+  const request = useStockData<OzonDataHealthResponse>(`/api/marketplaces/ozon/data-health?${params}`);
+  const data = request.loading ? undefined : request.data;
+  const accounts = data?.accounts ?? [];
+  useBlockValuePublisher(instance.id, { ...healthValues(accounts), __labels: healthLabels });
   return (
-    <Card className="flex h-full flex-col overflow-hidden p-3">
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <div className="text-[11px] font-medium text-muted-foreground">
-          Состояние данных · {account.name || account.clientId}
-        </div>
-        <Link
-          href="/app/settings/integrations"
-          className="text-[10px] text-primary hover:underline"
-        >
-          Открыть Интеграции →
-        </Link>
+    <Card className="h-full min-w-0 overflow-auto text-xs [overflow-wrap:anywhere]">
+      <div className="flex items-center justify-between gap-1 border-b border-border/60 px-2.5 py-1">
+        <h3 className="font-medium">Дней с данными · МСК</h3>
+        <StockReload {...request} />
       </div>
-      <div className="space-y-2">
-        <HealthRow
-          icon={sellerOk ? CheckCircle2 : AlertTriangle}
-          tone={sellerOk ? 'ok' : 'error'}
-          label="Seller API"
-          value={
-            account.lastSyncStatus === 'error'
-              ? `Ошибка: ${account.lastSyncError ?? 'неизвестная'}`
-              : sellerOk
-                ? 'OK'
-                : 'Не синхронизирован'
-          }
-        />
-        <HealthRow
-          icon={Clock}
-          tone={stale ? 'warning' : 'ok'}
-          label="Последний sync"
-          value={formatRelativeTime(account.lastSyncAt)}
-        />
-        <HealthRow
-          icon={perfOk ? CheckCircle2 : AlertTriangle}
-          tone={perfOk ? 'ok' : account.perfConnected ? 'error' : 'warning'}
-          label="Performance API"
-          value={
-            !account.perfConnected
-              ? 'Не подключён'
-              : account.perfStatus === 'error'
-                ? `Ошибка: ${account.perfLastSyncError ?? 'неизвестная'}`
-                : 'OK'
-          }
-        />
-        {account.perfConnected && (
-          <HealthRow
-            icon={Clock}
-            tone="muted"
-            label="Последний perf-sync"
-            value={formatRelativeTime(account.perfLastSyncAt)}
-          />
-        )}
-      </div>
-      {!account.perfConnected && (
-        <Link
-          href="/app/settings/integrations"
-          className="mt-3 inline-flex w-full items-center justify-center gap-1 rounded-md border border-primary/40 bg-primary/5 px-2 py-1.5 text-[11px] font-medium text-primary hover:bg-primary/10"
-        >
-          <RefreshCw className="h-3 w-3" />
-          Подключить Performance API
-        </Link>
+      {!data || !accounts.length ? <StockNotice {...request} /> : (
+        <>
+          <div className="divide-y divide-border/60">
+            {accounts.map((account) => <AccountHealth key={account.id} account={account} data={data} />)}
+          </div>
+          <div className="space-y-1 border-t border-border/60 px-3 py-2 text-[11px] text-muted-foreground">
+            <p>Суммы проверяются в сверке с Ozon. В день без данных могло не быть операций или загрузки.</p>
+            <div className="flex flex-wrap justify-between gap-2">
+              <span>Запрос к базе · {moscowTime(data.checkedAt)} МСК</span>
+              <Link href="/app/settings/integrations" className="font-medium text-blue-700 hover:underline dark:text-blue-300">
+                Интеграции
+              </Link>
+            </div>
+          </div>
+        </>
       )}
     </Card>
   );
 }
 
-function HealthRow({
-  icon: Icon,
-  tone,
-  label,
-  value,
-}: {
-  icon: typeof Activity;
-  tone: 'ok' | 'warning' | 'error' | 'muted';
-  label: string;
-  value: string;
-}) {
-  const cls =
-    tone === 'ok'
-      ? 'text-emerald-700 dark:text-emerald-400'
-      : tone === 'warning'
-        ? 'text-amber-700 dark:text-amber-400'
-        : tone === 'error'
-          ? 'text-rose-700 dark:text-rose-400'
-          : 'text-muted-foreground';
-  return (
-    <div className="flex items-center gap-2 rounded-md border border-border/60 bg-card px-2 py-1.5">
-      <Icon className={'h-3.5 w-3.5 ' + cls} />
-      <span className="text-[11px] font-medium">{label}</span>
-      <span className={'ml-auto text-[11px] ' + cls}>{value}</span>
-    </div>
-  );
-}
-
 function SettingsForm({ config, onChange }: BlockSettingsFormProps) {
-  const parsed = parseConfig(config);
-  return (
-    <OzonAccountSelector
-      value={parsed.accountId}
-      onChange={(id) =>
-        onChange({ ...parsed, accountId: id } as unknown as Record<string, unknown>)
-      }
-      showPerfStatus
-    />
-  );
+  const parsed = OzonDataHealthBlockConfigSchema.parse(config ?? {});
+  return <StockAccountSetting value={parsed.accountId} onChange={(accountId) => onChange({ ...parsed, accountId })} />;
 }
 
 export const UnitOzonDataHealthBlock: BlockDef = {
   type: 'unit.ozon-data-health',
   displayName: 'Ozon · Состояние данных',
-  description:
-    'Статус подключения, последняя синхронизация Seller API и Performance API, CTA при проблемах.',
+  description: 'Документы прошлого месяца, начисления и расходы за 30 полных дней, синхронизация и остатки по магазинам.',
   category: 'stats',
   icon: Activity,
   defaultSize: { w: 6, h: 4 },

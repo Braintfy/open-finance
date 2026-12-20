@@ -12,6 +12,8 @@ import { looksLikeWbToken } from '@/lib/marketplaces/types';
 const BASE_URL = 'https://api-performance.ozon.ru';
 const TOKEN_PATH = '/api/client/token';
 const DEFAULT_TIMEOUT_MS = 60_000; // некоторые отчётные endpoints отдают долго
+const MAX_PERF_BYTES = 32 * 1024 * 1024;
+const MAX_TOKEN_BYTES = 64 * 1024;
 const MAX_RETRIES = 3;
 const TOKEN_TTL_SAFETY_SEC = 60; // выписываем за минуту до истечения
 
@@ -22,7 +24,23 @@ const TOKEN_MEMORY = new Map<string, { value: string; expiresAt: number }>();
 const RATE_LIMITERS = new Map<string, PerfRateLimiter>();
 const LIMITER_TTL_MS = 60 * 60 * 1000;
 
+// Retry-After may be an HTTP date or an integer number of seconds. A bad header
+// must not stall unrelated shops or block this account forever.
+export function retryAfterMs(header: string | null, now = Date.now()) {
+  const raw = header?.trim() ?? '';
+  const delay = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - now;
+  return Number.isFinite(delay) && delay >= 0 ? Math.min(86_400_000, Math.max(1000, delay)) : 60_000;
+}
+
 class PerfRateLimiter {
+  cooldown = 0;
+  defer(response: Response) {
+    this.cooldown = Math.max(this.cooldown, Date.now() + retryAfterMs(response.headers.get('retry-after')));
+  }
+
+  checkCooldown() {
+    if (Date.now() < this.cooldown) throw new OzonPerfApiError('Ozon Performance ограничил частоту запросов.', 429, '');
+  }
   private readonly capacity: number;
   private readonly refillPerMs: number;
   private tokens: number;
@@ -37,16 +55,18 @@ class PerfRateLimiter {
     this.lastUsedAt = Date.now();
   }
 
-  async acquire(): Promise<void> {
+  async acquire(deadlineAt?: number): Promise<void> {
     this.lastUsedAt = Date.now();
     while (true) {
+      timeLeft(deadlineAt);
+      this.checkCooldown();
       this.refill();
       if (this.tokens >= 1) {
         this.tokens -= 1;
         return;
       }
       const waitMs = Math.max(10, Math.ceil((1 - this.tokens) / this.refillPerMs));
-      await sleep(waitMs);
+      await sleep(waitMs, deadlineAt);
     }
   }
 
@@ -63,7 +83,7 @@ class PerfRateLimiter {
 function cleanupLimiters() {
   const now = Date.now();
   for (const [key, limiter] of RATE_LIMITERS) {
-    if (now - limiter.lastUsedAt > LIMITER_TTL_MS) RATE_LIMITERS.delete(key);
+    if (now > limiter.cooldown && now - limiter.lastUsedAt > LIMITER_TTL_MS) RATE_LIMITERS.delete(key);
   }
 }
 
@@ -76,8 +96,32 @@ function getLimiter(clientId: string): PerfRateLimiter {
   return limiter;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export class OzonPerfDeadlineError extends Error {
+  constructor() {
+    super('Истекло время синхронизации Ozon Performance. Незавершённые отчёты требуют повторной загрузки.');
+  }
+}
+
+function timeLeft(deadlineAt?: number, signal?: AbortSignal) {
+  if (signal?.reason instanceof OzonPerfDeadlineError) throw signal.reason;
+  if (deadlineAt === undefined) return Infinity;
+  const ms = deadlineAt - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) throw new OzonPerfDeadlineError();
+  return ms;
+}
+
+async function sleep(ms: number, deadlineAt?: number) {
+  if (ms >= timeLeft(deadlineAt)) throw new OzonPerfDeadlineError();
+  await new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+function requestTimer(deadlineAt?: number, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  const left = timeLeft(deadlineAt);
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(left <= timeoutMs ? new OzonPerfDeadlineError() : undefined);
+  }, Math.min(left, timeoutMs));
+  return { signal: controller.signal, stop: () => clearTimeout(timer) };
 }
 
 export type OzonPerfCredentials = {
@@ -95,6 +139,53 @@ export class OzonPerfApiError extends Error {
     this.name = 'OzonPerfApiError';
     this.status = status;
     this.path = path;
+  }
+}
+
+/** Count bytes after fetch decompression, before creating a CSV string or a JSON tree. */
+async function readText(res: Response, endpoint: string, signal: AbortSignal, maxBytes = MAX_PERF_BYTES) {
+  const length = res.headers.get('content-length');
+  const encoding = res.headers.get('content-encoding')?.toLowerCase();
+  const invalid = () => new OzonPerfApiError('Неполный или слишком большой ответ Ozon Performance.', res.status, endpoint);
+  if (!res.body || res.headers.has('content-range') ||
+      (length !== null && (!/^\d+$/.test(length) || Number(length) > maxBytes))) {
+    void res.body?.cancel().catch(() => {});
+    throw invalid();
+  }
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const decode = (chunk?: Uint8Array) => {
+    try { return decoder.decode(chunk, { stream: chunk !== undefined }); } catch { throw invalid(); }
+  };
+  const reader = res.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    let size = 0;
+    let text = '';
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) throw invalid();
+      text += decode(value);
+    }
+    if (!size || (length !== null && (!encoding || encoding === 'identity') && size !== Number(length))) throw invalid();
+    return text + decode();
+  } catch (error) {
+    cancel();
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
+}
+
+function readJson(text: string, endpoint: string, status: number): unknown {
+  try { return JSON.parse(text); } catch {
+    throw new OzonPerfApiError('Неверный формат ответа Ozon Performance.', status, endpoint);
   }
 }
 
@@ -139,11 +230,15 @@ export class OzonPerformanceClient {
   readonly #cacheKey: string;
   readonly #prefix: string;
 
-  constructor(creds: OzonPerfCredentials) {
+  /** Absolute job deadline in Unix milliseconds. Never part of the token cache key. */
+  readonly deadlineAt?: number;
+
+  constructor(creds: OzonPerfCredentials & { deadlineAt?: number }) {
     if (looksLikeWbToken(creds.clientSecret) || looksLikeWbToken(creds.clientId)) {
       throw new Error('Проверьте данные Ozon Performance.');
     }
     this.#creds = { ...creds };
+    this.deadlineAt = creds.deadlineAt;
     this.#cacheKey = `perf:token:${creds.accountId}`;
     // One entry per connection. A saved token is invalid immediately after a credential change.
     this.#prefix = createHash('sha256')
@@ -156,6 +251,8 @@ export class OzonPerformanceClient {
    * Redis — основной кэш; in-memory — fallback.
    */
   async getAccessToken(): Promise<string> {
+    timeLeft(this.deadlineAt);
+    getLimiter(this.#creds.clientId).checkCooldown();
     const cacheKey = this.#cacheKey;
     const now = Date.now();
 
@@ -199,8 +296,7 @@ export class OzonPerformanceClient {
   }
 
   private async issueToken() {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
+    const timer = requestTimer(this.deadlineAt);
     try {
       const res = await fetch(`${BASE_URL}${TOKEN_PATH}`, {
         method: 'POST',
@@ -215,10 +311,11 @@ export class OzonPerformanceClient {
           client_secret: this.#creds.clientSecret,
           grant_type: 'client_credentials',
         }),
-        signal: controller.signal,
+        signal: timer.signal,
       });
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => {});
+      if (res.status !== 200) {
+        void res.body?.cancel().catch(() => {});
+        if (res.status === 429) getLimiter(this.#creds.clientId).defer(res);
         if ([400, 401, 403].includes(res.status)) await this.invalidateToken();
         throw new OzonPerfApiError(
           `Performance API token: HTTP ${res.status}`,
@@ -226,7 +323,9 @@ export class OzonPerformanceClient {
           TOKEN_PATH,
         );
       }
-      const { token, expiresInSec } = parseTokenResponse(await res.json().catch(() => null));
+      const text = await readText(res, TOKEN_PATH, timer.signal, MAX_TOKEN_BYTES);
+      timeLeft(this.deadlineAt, timer.signal);
+      const { token, expiresInSec } = parseTokenResponse(readJson(text, TOKEN_PATH, res.status));
       const ttl = calcTokenTtl(expiresInSec);
 
       const value = this.#prefix + token;
@@ -243,10 +342,11 @@ export class OzonPerformanceClient {
       TOKEN_MEMORY.set(cacheKey, { value, expiresAt: Date.now() + ttl * 1000 });
       return { token, expiresInSec };
     } catch (error) {
+      timeLeft(this.deadlineAt, timer.signal);
       if (error instanceof OzonPerfApiError) throw error;
       throw new OzonPerfApiError('Не удалось получить токен Ozon Performance.', 0, TOKEN_PATH);
     } finally {
-      clearTimeout(timeout);
+      timer.stop();
     }
   }
 
@@ -291,7 +391,11 @@ export class OzonPerformanceClient {
     const limiter = getLimiter(this.#creds.clientId);
     let attempt = 0;
     let lastError: unknown = null;
-    const maxRetry = options?.retry ?? MAX_RETRIES;
+    // A timeout can occur after Ozon queued the job. Its CPO generator also creates a job despite using GET.
+    const createsReport = method === 'POST'
+      ? endpoint === '/api/client/statistics' || endpoint === '/api/client/statistics/phrases'
+      : endpoint === '/api/client/statistics/all_sku_promo/products/generate';
+    const maxRetry = createsReport ? 0 : options?.retry ?? MAX_RETRIES;
 
     let url = `${BASE_URL}${path}`;
     if (query) {
@@ -305,13 +409,9 @@ export class OzonPerformanceClient {
     }
 
     while (attempt <= maxRetry) {
-      await limiter.acquire();
+      await limiter.acquire(this.deadlineAt);
       const token = await this.getAccessToken();
-      const controller = new AbortController();
-      const timeout = setTimeout(
-        () => controller.abort(),
-        options?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      );
+      const timer = requestTimer(this.deadlineAt, options?.timeoutMs);
       try {
         const headers: Record<string, string> = {
           Authorization: `Bearer ${token}`,
@@ -326,22 +426,25 @@ export class OzonPerformanceClient {
           cache: 'no-store',
           headers,
           body: method === 'POST' && body !== undefined ? JSON.stringify(body) : undefined,
-          signal: controller.signal,
+          signal: timer.signal,
         });
 
         if (!res.ok) {
           // The catch block handles temporary failures. Never expose an echoed credential.
-          await res.body?.cancel().catch(() => {});
+          void res.body?.cancel().catch(() => {});
+          if (res.status === 429) limiter.defer(res);
           if (res.status === 401) await this.invalidateToken();
           throw new OzonPerfApiError(`Ozon Performance: HTTP ${res.status}`, res.status, endpoint);
         }
 
-        if (options?.binary) {
-          // CSV / отчёты: возвращаем текст как есть.
-          return (await res.text()) as T;
+        if (res.status !== 200 && !(createsReport && [201, 202].includes(res.status))) {
+          void res.body?.cancel().catch(() => {});
+          throw new OzonPerfApiError('Ozon Performance вернул неполный ответ.', res.status, endpoint);
         }
-
-        const json = (await res.json().catch(() => null)) as unknown;
+        const text = await readText(res, endpoint, timer.signal);
+        timeLeft(this.deadlineAt, timer.signal);
+        if (options?.binary) return text as T;
+        const json = readJson(text, endpoint, res.status);
         if (!schema) return json as T;
         const parsed = schema.safeParse(json);
         if (!parsed.success) {
@@ -357,6 +460,7 @@ export class OzonPerformanceClient {
         }
         return parsed.data;
       } catch (e) {
+        timeLeft(this.deadlineAt, timer.signal);
         lastError = e instanceof OzonPerfApiError
           ? e
           : new OzonPerfApiError('Нет ответа от Ozon Performance.', 0, endpoint);
@@ -365,17 +469,17 @@ export class OzonPerformanceClient {
           !(
             e instanceof OzonPerfApiError &&
             e.status !== 0 &&
-            e.status < 500 &&
-            e.status !== 429
+            e.status < 500
           )
         ) {
-          await sleep(backoffMs(attempt));
+          timer.stop();
+          await sleep(backoffMs(attempt), this.deadlineAt);
           attempt += 1;
           continue;
         }
         throw lastError;
       } finally {
-        clearTimeout(timeout);
+        timer.stop();
       }
     }
     throw lastError ?? new Error('Ozon Performance: попытки исчерпаны');

@@ -3,6 +3,17 @@
 // cellFieldSet / mergeLiveFields — imported by SourceBlockPicker, BlockReferencePicker,
 // excel-cell.tsx, sheet.tsx instead of each duplicating the logic.
 import type { SourceField, SourceBlock } from './types';
+import { formatPeriodDates, parsePeriodValue } from '@/lib/blocks/analytics-period';
+
+const numberPreview = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
+
+export function sourcePeriodLabel(key: string): string {
+  if (key === 'all_time') return 'Всё время';
+  const [preset, customFrom, customTo] = key.split(':');
+  const value = parsePeriodValue({ preset, customFrom, customTo });
+  if (value) return formatPeriodDates(value);
+  return preset === 'custom' ? 'Период не задан' : key;
+}
 
 /** Human-readable fallback labels for common published field keys. */
 export function sourceFieldLabel(field: string): string {
@@ -27,9 +38,11 @@ function formatKopecksValue(kopecks: number, showKopecks: boolean): string {
 /** Format a source field value for display in pickers. */
 export function previewSourceValue(field: SourceField, showKopecks: boolean): string {
   if (field.value === null || field.value === undefined) return '—';
-  if (field.format === 'money' && typeof field.value === 'number')
-    return formatKopecksValue(field.value, showKopecks);
-  return String(field.value).slice(0, 16);
+  if (typeof field.value === 'number') {
+    if (!Number.isFinite(field.value)) return '—';
+    return field.format === 'money' ? formatKopecksValue(field.value, showKopecks) : numberPreview.format(field.value);
+  }
+  return field.value.length > 32 ? field.value.slice(0, 31) + '…' : field.value;
 }
 
 /** Read __money marker from live values to get the set of money field names. */
@@ -81,8 +94,9 @@ export function mergeLiveFields(
     byName.set(name, {
       name,
       label: liveLabels?.[name] ?? current?.label ?? sourceFieldLabel(name),
-      value: liveValues[key] ?? current?.value ?? null,
-      format: moneyFields.has(name) ? ('money' as const) : current?.format,
+      value: Object.hasOwn(liveValues, key) ? liveValues[key] : current?.value ?? null,
+      format: moneyFields.has(name) ? 'money'
+        : typeof liveValues[`${block.blockId}.__money`] === 'string' && current?.format === 'money' ? 'number' : current?.format,
       group: current?.group ?? (cellFields.has(name) ? 'Ячейки' : undefined),
     });
   });

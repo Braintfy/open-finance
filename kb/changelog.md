@@ -22,3 +22,10 @@ Mac main advanced 7ff737a → f995f68 after approval. Migration 0018 added produ
 
 - Checked two protected local archives, all four payload digests and full pg_restore decode, unchanged old business row counts, migration tip and constraints, health, HTTPS, authenticated catalog read and analytics, no WB writes.
 - Recovery · Return to the prior application build after stopping writes. Preserve additive tables. Restore a database only with separate consent and a fresh backup. See the release runbook.
+
+## 2026-12-20 · Ozon settlements and analytics · 0.63.0
+
+Schedule numbered monthly reports and reconcile sales, returns, fees, advertising, payouts and balances. Unify buyer payments across analytics. Keep explicit periods and unrelated cash-flow links. No migration.
+
+- Checked Baseline 72 offline scripts, 83 after changes, 53 harness tests. Typecheck, lint, production build, isolated Postgres tenancy, job admission, stale ownership, replay, failed refresh, synthetic browser controls at 375/768/1400. Verified host archive hashes and full decode, read real reports and checked closed-month postings, all service groups and balance. Profit still requires stock history. No marketplace sales mutations.
+- Recovery · Wait for sync and exports, review a forward revert to 0.62.1 using the Mac runbook. Keep enhanced monthly rows and backups, pause the old realization writer or retain the new reader and writer together to avoid losing report metadata. Recheck host and job statuses.

@@ -1,51 +1,21 @@
-// PURPOSE: Компактный inline-контрол страничного периода и источника.
-// Рендерится прямо в тулбаре BlockGrid (в одну строку с «Связи»/«Настроить»).
-// PeriodPicker — в режиме collapsed (одна кнопка + Popover).
-// SourceFilter — один кнопка + Popover с чипами, если showSourceFilter=true.
-// «N свой» — кнопка сброса локальных override'ов блоков.
-//
-// v0.23.10: переработан из sticky-полосы в компактный inline вид.
-// Backward-compat: принимает старые пропы (description, collapsed,
-// onToggleCollapsed) но игнорирует их — layout теперь управляет BlockGrid.
-
+// PURPOSE: Выбор периода страницы и явное применение ко всем блокам текущей раскладки.
 'use client';
 
-import { useEffect, useState, useSyncExternalStore } from 'react';
-import { ChevronDown, Info, Layers3, Unlock } from 'lucide-react';
+import { useState, useSyncExternalStore } from 'react';
+import { ChevronDown, Layers3, Unlock } from 'lucide-react';
+import { closedMonthSelection, formatPeriodDates } from '@/lib/blocks/analytics-period';
+import { OZON_DASHBOARD } from '@/lib/blocks/analytics-layout';
 import { PeriodPicker, type PeriodValue } from '@/components/blocks/period-picker';
 import { usePagePeriod } from '@/lib/blocks/page-period-context';
 import { usePageSource } from '@/lib/blocks/page-source-context';
 import { SourceFilterChips, SOURCE_LABELS } from '@/components/blocks/source-filter-chips';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 
-const WARNING_STORAGE_KEY = 'page-period-header:warning-dismissed:v1';
-
-function readWarningDismissed(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.localStorage.getItem(WARNING_STORAGE_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function writeWarningDismissed(value: boolean): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (value) window.localStorage.setItem(WARNING_STORAGE_KEY, '1');
-    else window.localStorage.removeItem(WARNING_STORAGE_KEY);
-  } catch {
-    // ignore quota errors
-  }
-}
-
 export function PagePeriodHeader({
   showSourceFilter = false,
-  // Backward-compat — accepted but unused in the new inline layout
-  description: _description,
-  collapsed: _collapsed,
-  onToggleCollapsed: _onToggleCollapsed,
+  onApplyToAll,
 }: {
+  onApplyToAll: () => void;
   description?: string;
   showSourceFilter?: boolean;
   /** @deprecated Ignored — layout is now always inline. */
@@ -55,6 +25,8 @@ export function PagePeriodHeader({
 }) {
   const {
     value,
+    pageKey,
+    ready,
     setValue,
     countOverridden,
     subscribeRegistry,
@@ -69,10 +41,8 @@ export function PagePeriodHeader({
     () => 0,
   );
 
-  const [warningHidden, setWarningHidden] = useState(true);
-  useEffect(() => {
-    setWarningHidden(readWarningDismissed());
-  }, []);
+  const analytics = pageKey === OZON_DASHBOARD;
+  const [editing, setEditing] = useState(false);
 
   function onChange(v: PeriodValue) {
     setValue({
@@ -87,10 +57,67 @@ export function PagePeriodHeader({
       ? (SOURCE_LABELS[sourceCtx.value]?.label ?? sourceCtx.value)
       : 'Все источники';
 
+  const resetControl = (
+    <div className="flex flex-wrap items-center gap-2 text-xs" aria-live="polite">
+      {overriddenCount > 0 ? (
+        <>
+          <span className="text-amber-800 dark:text-amber-300">
+            Свой период · {overriddenCount}
+          </span>
+          <button
+            type="button"
+            disabled={editing || !ready}
+            onClick={() => {
+              resetAllOverrides();
+              onApplyToAll();
+            }}
+            className="inline-flex min-h-8 items-center justify-center gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 font-medium text-amber-900 transition hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200 dark:hover:bg-amber-900"
+            title={editing ? 'Сначала выберите даты или отмените ввод' : 'Все блоки этой страницы будут следовать общему периоду'}
+          >
+            <Unlock aria-hidden className="h-3.5 w-3.5" />
+            Применить ко всем
+          </button>
+        </>
+      ) : analytics && ready ? (
+        <span className="text-muted-foreground">Общий период для всех блоков с датами</span>
+      ) : null}
+    </div>
+  );
+
+  if (analytics) {
+    return (
+      <section aria-label="Период страницы" className="flex min-w-0 flex-1 basis-[48rem] flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-card px-3 py-2.5">
+        <div className="flex min-w-0 flex-1 basis-[32rem] flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+            <span className="font-semibold">Период страницы</span>
+            <span className="tabular-nums text-muted-foreground">
+              {ready && `${formatPeriodDates(value)} · МСК`}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-start gap-1">
+            <PeriodPicker value={value} onChange={onChange} onEditingChange={setEditing} maxDays={400} />
+            {(['previous', 'throughYesterday'] as const).map((key) => {
+              const range = closedMonthSelection(key);
+              if (key === 'throughYesterday' && range.customFrom === closedMonthSelection('previous').customFrom) return null;
+              return (
+                <button type="button" key={key} disabled={editing || !ready}
+                  onClick={() => setValue(closedMonthSelection(key))}
+                  className="inline-flex min-h-8 items-center rounded-md border border-border/70 bg-background px-2.5 py-1 text-xs font-medium hover:bg-accent disabled:opacity-50"
+                  title={formatPeriodDates(range) + ' · МСК'}>
+                  {key === 'previous' ? 'Прошлый месяц' : 'С начала месяца по вчера'}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        {resetControl}
+      </section>
+    );
+  }
+
   return (
-    <div className="flex items-center gap-1.5">
-      {/* Период — collapsed: одна кнопка [📅 30 дней ↓] + Popover */}
-      <PeriodPicker value={value} onChange={onChange} compact collapsed />
+    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+      <PeriodPicker value={value} onChange={onChange} onEditingChange={setEditing} compact collapsed />
 
       {/* Источник — только для cashflow-страниц */}
       {showSourceFilter && sourceCtx.pageKey && (
@@ -121,33 +148,7 @@ export function PagePeriodHeader({
         </Popover>
       )}
 
-      {/* N-свой: сброс override'ов блоков на страничный период */}
-      {overriddenCount > 0 && (
-        <button
-          type="button"
-          onClick={() => resetAllOverrides()}
-          className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 text-[11px] font-medium text-amber-700 transition hover:bg-amber-100 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-300 dark:hover:bg-amber-900/30"
-          title={`Сбросить локальные периоды у ${overriddenCount} ${overriddenCount === 1 ? 'блока' : 'блоков'} — все вернутся к периоду страницы.`}
-        >
-          <Unlock className="h-3 w-3" />
-          {overriddenCount} свой
-        </button>
-      )}
-
-      {/* Подсказка «Мастер-настройка» — компактная иконка, dismissable */}
-      {!warningHidden && (
-        <button
-          type="button"
-          onClick={() => {
-            setWarningHidden(true);
-            writeWarningDismissed(true);
-          }}
-          className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-sky-200 bg-sky-50 text-sky-700 transition hover:bg-sky-100 dark:border-sky-900 dark:bg-sky-950 dark:text-sky-300"
-          title="Мастер-настройка: переключает период всех блоков страницы. Нажмите чтобы скрыть эту подсказку."
-        >
-          <Info className="h-3 w-3" />
-        </button>
-      )}
+      {overriddenCount > 0 && resetControl}
     </div>
   );
 }

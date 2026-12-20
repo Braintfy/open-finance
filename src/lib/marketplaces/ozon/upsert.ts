@@ -3,8 +3,10 @@
 // ozon_accrual_types). Все upsert'ы идемпотентные — по уникальным ключам;
 // начисления — заменой окна «аккаунт × день» (устойчивого id у Ozon нет).
 
-import { and, eq, gte, lt, sql } from 'drizzle-orm';
+import { and, eq, gte, isNull, lt, or, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
+import { guardSyncWrite } from './sync/job-scope';
+import { SyncStageError } from './sync/types';
 import { unitProducts } from '@/lib/db/schema/unit-economics';
 import {
   ozonOrders,
@@ -14,22 +16,22 @@ import {
   ozonAccrualTypes,
   type NewOzonAccrualType,
   type NewOzonOrder,
-  type NewOzonRealizationRow,
   type NewOzonTransaction,
 } from '@/lib/db/schema/marketplaces';
 import { rublesToKopecks } from '@/lib/unit-economics/types';
 import type {
-  ProductInfo,
   FbsPosting,
   FboPosting,
-  RealizationHeader,
-  RealizationRow,
   TransactionOperation,
   TurnoverRow,
 } from './types';
-import { MISMATCH_TOLERANCE_RUB, mapRealizationRow } from './realization-map';
+import {
+  assertRealizationBatch, inspectRealization, planRealizationWrite, type prepareRealizationBatch, type RealizationEvidence,
+} from './realization-batch';
+import { realizationReplaySql } from './realization-replay';
+import { FinanceReportError } from './realization-csv';
 import type { MappedOrder } from './orders-map';
-import type { AccrualInsert, AccrualTypeRow } from './accruals-map';
+import { containsKnownAccruals, type AccrualInsert, type AccrualTypeRow } from './accruals-map';
 import {
   planUnitProductUpsertFromOzon,
   type CombinedProduct,
@@ -43,6 +45,7 @@ export {
 } from './upsert-plan';
 
 export type UpsertContext = {
+  jobId?: string;
   tenantId: string;
   userId: string;
   accountId: string;
@@ -76,7 +79,7 @@ export async function upsertUnitProductFromOzon(
   if (!plan) return false;
   const { info } = payload;
 
-  await db
+  const written = await db
     .insert(unitProducts)
     .values({
       tenantId: ctx.tenantId,
@@ -99,6 +102,12 @@ export async function upsertUnitProductFromOzon(
     })
     .onConflictDoUpdate({
       target: [unitProducts.tenantId, unitProducts.marketplace, unitProducts.article],
+      // The unique key predates multiple shops. Only claim unassigned legacy rows
+      // or refresh the same shop. PostgreSQL rechecks this while holding the row lock.
+      setWhere: and(
+        eq(unitProducts.tenantId, ctx.tenantId),
+        or(isNull(unitProducts.marketplaceAccountId), eq(unitProducts.marketplaceAccountId, ctx.accountId)),
+      ),
       set: {
         sku: plan.updates.sku === 'fresh' ? plan.insert.sku : sql`unit_products.sku`,
         barcode: info.barcode ?? info.barcodes?.[0] ?? sql`unit_products.barcode`,
@@ -130,7 +139,10 @@ export async function upsertUnitProductFromOzon(
         metadata: sql`unit_products.metadata || ${JSON.stringify(plan.metadataDelta)}::jsonb`,
         updatedAt: new Date(),
       },
-    });
+    }).returning({ id: unitProducts.id });
+  if (!written.length) {
+    throw new SyncStageError('Артикул уже привязан к другому магазину Ozon. Проверьте совпадения артикулов. Привязка сохранена.');
+  }
   return true;
 }
 
@@ -186,88 +198,111 @@ export async function upsertMappedOrder(
 /** Сколько строк отчёта уходит в БД одним INSERT (у строки жирный `raw`). */
 const REALIZATION_INSERT_CHUNK = 500;
 
-/** День в миллисекундах — для запаса при чистке окна периода (см. ниже). */
-const DAY_MS = 24 * 60 * 60 * 1000;
+type ReportScope = Pick<UpsertContext, 'tenantId' | 'accountId'>;
 
-export type RealizationBatchResult = {
-  /** Сколько строк записано. */
-  inserted: number;
-  /**
-   * Сколько строк не сошлось: «итого к начислению + вознаграждение» разошлось
-   * с суммой компонентов выплат больше чем на `MISMATCH_TOLERANCE_RUB`.
-   * Стейдж выносит это в `warnings` — признак, что Ozon снова поменял форму.
-   */
-  mismatched: number;
-};
+// Older releases stored Moscow midnight as 21:00 UTC on the preceding day.
+function reportScope(ctx: ReportScope, month: Date) {
+  const next = Date.UTC(month.getUTCFullYear(), month.getUTCMonth() + 1, 1);
+  const msk = 3 * 60 * 60_000;
+  return and(
+    eq(ozonRealization.tenantId, ctx.tenantId),
+    eq(ozonRealization.accountId, ctx.accountId),
+    gte(ozonRealization.periodFrom, new Date(month.getTime() - msk)),
+    lt(ozonRealization.periodFrom, new Date(next - msk)),
+  );
+}
 
-/**
- * Записывает месячный отчёт о реализации. Идемпотентно: перед вставкой сносит
- * ВСЁ окно периода по (tenant, account) — повторный синк того же месяца строки
- * не задваивает. Тот же приём, что в стейдже аналитики (`analytics-data.ts`),
- * где DELETE идёт строго по окну дат.
- *
- * Окно чистки сдвинуто на сутки назад намеренно: `period_from` — `timestamp`
- * без таймзоны, и строка, записанная процессом с локальной полуночью МСК, лежит
- * как `<пред. месяц> 21:00`, а не как `1-е 00:00`. Сравнение на равенство (как
- * было раньше) такую строку не нашло бы и она бы задвоилась. Сдвиг ровно на
- * сутки не может зацепить соседний месяц: его строки стоят на своей границе,
- * а до неё в любом кодировании больше суток.
- */
-export async function insertRealizationBatch(
-  ctx: UpsertContext,
-  args: {
-    periodFrom: Date;
-    periodTo: Date;
-    rows: RealizationRow[];
-    /** Шапка документа — кладётся в `raw` каждой строки (контекст для пересчёта). */
-    header?: RealizationHeader | null;
-  },
-): Promise<RealizationBatchResult> {
-  await db
-    .delete(ozonRealization)
-    .where(
-      and(
-        eq(ozonRealization.tenantId, ctx.tenantId),
-        eq(ozonRealization.accountId, ctx.accountId),
-        gte(ozonRealization.periodFrom, new Date(args.periodFrom.getTime() - DAY_MS)),
-        lt(ozonRealization.periodFrom, new Date(args.periodTo.getTime() - DAY_MS)),
-      ),
-    );
+export async function existingRealization(ctx: ReportScope, month: Date, tx: Pick<typeof db, 'execute'> = db) {
+  const from = month.toISOString().slice(0, 10);
+  // The internal row numbers must cover 1..N exactly. External numbers can repeat in
+  // different documents. Inspect the full shop/month, including stray legacy rows.
+  const [evidence] = await tx.execute<RealizationEvidence>(sql`
+    WITH facts AS (
+      SELECT row_no, sku, period_from, period_to, created_at, xmin::text AS revision,
+        qty, gross_kopecks, commission_kopecks,
+        raw->'report' AS report, raw->'header' AS header, raw->'postingsBySku' AS items,
+        raw->>'rowNumber' AS line, raw#>>'{item,sku}' AS source_sku
+      FROM ${ozonRealization} WHERE ${reportScope(ctx, month)}
+    ), attachments AS (
+      SELECT count(*)::int AS "postingCount",
+        count(DISTINCT (header->>'number', p->>'rowNumber')) = count(*)
+          AND bool_and((p->>'rowNumber' ~ '^[1-9][0-9]*$' AND p#>>'{item,sku}' = sku
+            AND p->>'postingNumber' <> '') IS TRUE) AS "postingsValid"
+      FROM facts CROSS JOIN LATERAL jsonb_array_elements(
+        CASE WHEN jsonb_typeof(items) = 'array' THEN items ELSE '[]'::jsonb END) p
+    )
+    SELECT summary.*, attachments.* FROM (
+      SELECT count(*)::int AS count,
+        count(report)::int AS reports, sum(qty)::text AS units,
+        sum(gross_kopecks)::text AS gross, sum(commission_kopecks)::text AS commission,
+        (max(report::text) FILTER (WHERE row_no = 1))::jsonb AS report,
+        jsonb_agg(DISTINCT header) AS headers,
+        min(row_no) = 1 AND max(row_no) = count(*) AND count(DISTINCT row_no) = count(*)
+          AND count(DISTINCT (header->>'number', line)) = count(*)
+          AND count(DISTINCT period_to) = 1
+          AND bool_and((period_from = ${from}::timestamp AND period_to::time = '00:00:00'::time
+            AND jsonb_typeof(items) = 'array' AND line ~ '^[1-9][0-9]*$' AND source_sku = sku AND sku <> '') IS TRUE)
+          AS "summaryValid",
+        coalesce(bool_or(jsonb_typeof(report->'balance') = 'object'), false) AS verified,
+        to_char(max(period_to) + interval '3 hours' - interval '1 day', 'YYYY-MM-DD') AS last,
+        max(created_at)::text || ':' || coalesce(max(revision) FILTER (WHERE row_no = 1), '') AS revision
+      FROM facts
+    ) summary CROSS JOIN attachments
+  `);
+  return inspectRealization(from, evidence);
+}
 
-  if (args.rows.length === 0) return { inserted: 0, mismatched: 0 };
+async function lockRealizationMonth(tx: Pick<typeof db, 'execute'>, ctx: UpsertContext, from: string) {
+  await guardSyncWrite(tx, ctx);
+  const key = `ozon-realization:${ctx.tenantId}:${ctx.accountId}:${from}`;
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+}
 
-  let mismatched = 0;
-  const inserts: NewOzonRealizationRow[] = args.rows.map((r, idx) => {
-    const plan = mapRealizationRow(r);
-    if (plan.residualRub > MISMATCH_TOLERANCE_RUB) mismatched += 1;
-    return {
-      tenantId: ctx.tenantId,
-      accountId: ctx.accountId,
-      periodFrom: args.periodFrom,
-      periodTo: args.periodTo,
-      rowNo: idx + 1,
-      sku: plan.sku,
-      offerId: plan.offerId,
-      qty: plan.qty,
-      grossKopecks: plan.grossKopecks,
-      commissionKopecks: plan.commissionKopecks,
-      // Логистику и рекламу отчёт о реализации не содержит вовсе: это приложение
-      // к УПД по товарам, а услуги (доставка, обработка, продвижение) приходят
-      // отдельными операциями в `/v3/finance/transaction/list`. Пишем 0, чтобы
-      // не выдумывать числа; источник рекламы — `ozon_perf_*` / `getOzonAdsTotals`.
-      logisticsKopecks: 0,
-      adsKopecks: 0,
-      // Строка целиком + шапка документа: единственный способ пересчитать
-      // выручку/вознаграждение задним числом, если трактовка полей окажется
-      // неверной, — без повторного похода в API (Ozon отдаёт только закрытые месяцы).
-      raw: { ...(r as unknown as Record<string, unknown>), header: args.header ?? null },
-    };
+/** Record only a freshness flag. A failed or superseded attempt can never mark a newer snapshot. */
+export async function markRealizationRefreshFailed(ctx: UpsertContext, month: Date, expectedStamp: string) {
+  return db.transaction(async (tx) => {
+    await lockRealizationMonth(tx, ctx, month.toISOString().slice(0, 10));
+    const current = await existingRealization(ctx, month, tx);
+    if (current.stamp !== expectedStamp || !current.intact) return false;
+    if (current.refreshFailed) return true;
+    const affected = await tx.update(ozonRealization).set({
+      raw: sql`jsonb_set(raw, '{report,refreshFailed}', 'true'::jsonb)`,
+    }).where(and(reportScope(ctx, month), eq(ozonRealization.rowNo, 1))).returning({ id: ozonRealization.id });
+    if (affected.length !== 1) throw new FinanceReportError('Изменилась версия отчёта Ozon.');
+    return true;
   });
+}
 
-  for (let i = 0; i < inserts.length; i += REALIZATION_INSERT_CHUNK) {
-    await db.insert(ozonRealization).values(inserts.slice(i, i + REALIZATION_INSERT_CHUNK));
-  }
-  return { inserted: inserts.length, mismatched };
+export async function insertRealizationBatch(
+  ctx: UpsertContext, data: ReturnType<typeof prepareRealizationBatch>, expectedStamp: string | null,
+) {
+  const { rows, periodFrom, report } = data;
+  assertRealizationBatch(ctx, data);
+  return db.transaction(async (tx) => {
+    await lockRealizationMonth(tx, ctx, report.from);
+    const current = await existingRealization(ctx, periodFrom, tx);
+    if (planRealizationWrite(current, report, expectedStamp) === 'replay') {
+      let repaired = 0;
+      let firstRepaired = false;
+      for (let i = 0; i < rows.length; i += REALIZATION_INSERT_CHUNK) {
+        const chunk = rows.slice(i, i + REALIZATION_INSERT_CHUNK);
+        const changed = await tx.execute<{ rowNo: number }>(realizationReplaySql(ctx, report.from, chunk));
+        repaired += changed.length;
+        if (i === 0) firstRepaired = changed.some((r) => r.rowNo === 1);
+      }
+      if (!firstRepaired) {
+        const affected = await tx.update(ozonRealization).set({ raw: rows[0].raw })
+          .where(and(reportScope(ctx, periodFrom), eq(ozonRealization.rowNo, 1))).returning({ id: ozonRealization.id });
+        if (affected.length !== 1) throw new FinanceReportError('Изменилась версия отчёта Ozon.');
+      }
+      return { inserted: 0, unchanged: repaired === 0 };
+    }
+    await tx.delete(ozonRealization).where(reportScope(ctx, periodFrom));
+    for (let i = 0; i < rows.length; i += REALIZATION_INSERT_CHUNK) {
+      await tx.insert(ozonRealization).values(rows.slice(i, i + REALIZATION_INSERT_CHUNK));
+    }
+    return { inserted: rows.length, unchanged: false };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -314,10 +349,10 @@ const ACCRUALS_INSERT_BATCH = 500;
 /**
  * Заменяет окно «аккаунт × день» строками начислений одной транзакцией.
  * Вызывать ТОЛЬКО после `decideAccrualDayWrite(...).replace === true`:
- * неполная выборка не должна стирать уже записанный день. Пустой `rows` при
- * полной выборке — легитимный «день без начислений» (окно очищается).
+ * пустая или неполная выдача не должна стирать уже записанный день.
  */
 export async function replaceAccrualDay(args: {
+  jobId?: string;
   tenantId: string;
   accountId: string;
   day: string;
@@ -325,11 +360,22 @@ export async function replaceAccrualDay(args: {
 }): Promise<{ inserted: number; deleted: number }> {
   for (const r of args.rows) {
     if (r.tenantId !== args.tenantId || r.accountId !== args.accountId || r.accrualDate !== args.day) {
-      throw new Error(`replaceAccrualDay: строка вне окна ${args.accountId} × ${args.day}`);
+      throw new FinanceReportError('Получены начисления за другую дату или магазин.');
     }
   }
   let deleted = 0;
   await db.transaction(async (tx) => {
+    await guardSyncWrite(tx, args);
+    const key = `ozon-accrual:${args.tenantId}:${args.accountId}:${args.day}`;
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+    const prior = await tx.select({ accrualId: ozonAccruals.accrualId }).from(ozonAccruals).where(and(
+      eq(ozonAccruals.tenantId, args.tenantId), eq(ozonAccruals.accountId, args.accountId),
+      eq(ozonAccruals.accrualDate, args.day), eq(ozonAccruals.lineKind, 'total'),
+    ));
+    if (!containsKnownAccruals(prior, args.rows)) {
+      throw new FinanceReportError('Ozon вернул неполный день. Прежние начисления сохранены.');
+    }
+    if (!args.rows.length) return;
     const gone = await tx
       .delete(ozonAccruals)
       .where(
@@ -383,7 +429,7 @@ export async function upsertAccrualTypes(
 
 /**
  * sku → offer_id (артикул) по каталогу unit_products арендатора. Строки этого
- * аккаунта приоритетнее строк без аккаунта/чужого аккаунта арендатора.
+ * аккаунта приоритетнее строк без аккаунта. Чужие магазины исключены.
  */
 export async function loadOzonOfferIdBySku(ctx: UpsertContext): Promise<Map<string, string>> {
   const rows = await db
@@ -393,7 +439,10 @@ export async function loadOzonOfferIdBySku(ctx: UpsertContext): Promise<Map<stri
       accountId: unitProducts.marketplaceAccountId,
     })
     .from(unitProducts)
-    .where(and(eq(unitProducts.tenantId, ctx.tenantId), eq(unitProducts.marketplace, 'ozon')));
+    .where(and(
+      eq(unitProducts.tenantId, ctx.tenantId), eq(unitProducts.marketplace, 'ozon'),
+      or(eq(unitProducts.marketplaceAccountId, ctx.accountId), isNull(unitProducts.marketplaceAccountId)),
+    ));
   const out = new Map<string, string>();
   const fromThisAccount = new Set<string>();
   for (const r of rows) {
@@ -435,6 +484,7 @@ export async function updateTurnoverForProduct(
       and(
         eq(unitProducts.tenantId, ctx.tenantId),
         eq(unitProducts.marketplace, 'ozon'),
+        eq(unitProducts.marketplaceAccountId, ctx.accountId),
         eq(unitProducts.article, row.item_code),
       ),
     );

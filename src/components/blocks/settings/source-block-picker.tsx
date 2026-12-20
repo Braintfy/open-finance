@@ -11,6 +11,7 @@ import { useAvailableBlockSources, BlockValuesContext } from '@/lib/blocks/value
 import { useFormatSettings } from '@/lib/format-settings';
 import {
   sourceFieldLabel,
+  sourcePeriodLabel,
   previewSourceValue,
   cellFieldSet,
   moneyFieldSet,
@@ -20,13 +21,9 @@ import type { SourceField, SourceBlock, SourcePage } from './types';
 
 export type { SourceField, SourceBlock, SourcePage };
 
-/** Module-level cache for /api/blocks/sources responses — shared across all picker instances. */
-export const _sourceBlockPickerCache: { data: SourcePage[] | null; fetchedAt: number } = {
-  data: null,
-  fetchedAt: 0,
-};
-/** Cross-page source values are time-sensitive (rolling windows). Refetch after 30s. */
-const SOURCES_CACHE_TTL_MS = 30_000;
+import { useBlockSources } from '@/lib/blocks/use-block-sources';
+import { usePagePeriod } from '@/lib/blocks/page-period-context';
+import { sourcePage } from '@/lib/blocks/computed-values';
 
 /**
  * Returns a flat map of all currently published block values from the reactive store.
@@ -60,7 +57,7 @@ type Props = {
    * { blockId, field } pairs already added — field chip rendered as disabled/checked.
    * Useful for BlockReferencePicker to prevent duplicates.
    */
-  alreadyAdded?: Array<{ blockId: string; field: string }>;
+  alreadyAdded?: Array<{ blockId: string; field: string; pageKey?: string }>;
   /**
    * Block IDs that would create dependency cycles — shown with warning badge,
    * their field chips are disabled.
@@ -94,14 +91,12 @@ export function SourceBlockPicker({
   fetchCrossPage = true,
 }: Props) {
   const availableBlocks = useAvailableBlockSources();
+  const { pageKey } = usePagePeriod();
   const liveValues = useAllBlockValues();
   const { settings: globalSettings } = useFormatSettings();
   const effectiveShowKopecks = showKopecks ?? globalSettings.showKopecks;
 
-  const [sourcePages, setSourcePages] = useState<SourcePage[]>(
-    () => _sourceBlockPickerCache.data ?? [],
-  );
-  const [sourceLoading, setSourceLoading] = useState(false);
+  const { pages: sourcePages, loading: sourceLoading } = useBlockSources(open && fetchCrossPage);
   const [blockSearch, setBlockSearch] = useState('');
   const [selectedGroup, setSelectedGroup] = useState('all');
   const [expandedBlocks, setExpandedBlocks] = useState<Set<string>>(new Set());
@@ -109,41 +104,11 @@ export function SourceBlockPicker({
   const toggleExpand = useCallback((blockId: string) => {
     setExpandedBlocks((prev) => {
       const next = new Set(prev);
-      next.has(blockId) ? next.delete(blockId) : next.add(blockId);
+      if (next.has(blockId)) next.delete(blockId);
+      else next.add(blockId);
       return next;
     });
   }, []);
-
-  // Fetch cross-page sources when picker opens (lazy, with TTL-aware shared cache)
-  useEffect(() => {
-    if (!open || !fetchCrossPage) return;
-    const cacheAge = Date.now() - _sourceBlockPickerCache.fetchedAt;
-    const isFresh = _sourceBlockPickerCache.data !== null && cacheAge < SOURCES_CACHE_TTL_MS;
-    if (isFresh) {
-      setSourcePages(_sourceBlockPickerCache.data!);
-      return;
-    }
-    let cancelled = false;
-    setSourceLoading(true);
-    fetch('/api/blocks/sources')
-      .then((r) => r.json())
-      .then((data) => {
-        if (!cancelled && data.ok && Array.isArray(data.pages)) {
-          _sourceBlockPickerCache.data = data.pages as SourcePage[];
-          _sourceBlockPickerCache.fetchedAt = Date.now();
-          setSourcePages(data.pages as SourcePage[]);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setSourcePages(_sourceBlockPickerCache.data ?? []);
-      })
-      .finally(() => {
-        if (!cancelled) setSourceLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, fetchCrossPage]);
 
   // Merge live blocks (current page) with API-fetched pages (cross-page)
   const blockSourcePages = useMemo<SourcePage[]>(() => {
@@ -169,7 +134,8 @@ export function SourceBlockPicker({
             value:
               liveValues[field === 'value' ? b.blockId : `${b.blockId}.${field}`] ??
               null,
-            format: moneyFields.has(field) ? ('money' as const) : undefined,
+            format: moneyFields.has(field) ? ('money' as const)
+              : typeof liveValues[`${b.blockId}.__money`] === 'string' ? ('number' as const) : undefined,
             group: cellFields.has(field) ? 'Ячейки' : undefined,
           })),
         };
@@ -178,11 +144,11 @@ export function SourceBlockPicker({
       .map((page) => ({
         ...page,
         blocks: page.blocks
-          .filter((block) => !excludeBlockIds?.has(block.blockId))
+          .filter((block) => sourcePage(block.pageKey, pageKey) || !excludeBlockIds?.has(block.blockId))
           .map((block) =>
             mergeLiveFields(
               block,
-              liveById.get(block.blockId),
+              sourcePage(block.pageKey, pageKey) ? undefined : liveById.get(block.blockId),
               liveValues,
               labelsById.get(block.blockId),
             ),
@@ -192,7 +158,7 @@ export function SourceBlockPicker({
     return liveBlocks.length > 0
       ? [{ pageKey: 'current', pageLabel: 'Текущая страница', blocks: liveBlocks }, ...pages]
       : pages;
-  }, [availableBlocks, excludeBlockIds, liveValues, sourcePages]);
+  }, [availableBlocks, excludeBlockIds, liveValues, sourcePages, pageKey]);
 
   const sourceGroups = useMemo(() => {
     const total = blockSourcePages.reduce((acc, p) => acc + p.blocks.length, 0);
@@ -213,54 +179,45 @@ export function SourceBlockPicker({
     return blockSourcePages
       .map((page) => ({
         ...page,
-        blocks: page.blocks.filter((block) => {
-          if (
-            selectedGroup.startsWith('page:') &&
-            selectedGroup.slice(5) !== page.pageKey
-          )
-            return false;
-          if (!q) return true;
-          const blockText = [
-            page.pageLabel,
-            block.category,
-            block.typeLabel,
-            block.label,
-          ]
-            .join(' ')
-            .toLowerCase();
-          if (blockText.includes(q)) return true;
-          return block.fields.some((f) => f.label.toLowerCase().includes(q));
+        blocks: page.blocks.flatMap((block) => {
+          if (selectedGroup.startsWith('page:') && selectedGroup.slice(5) !== page.pageKey) return [];
+          const blockText = [page.pageLabel, block.category, block.typeLabel, block.label].join(' ').toLowerCase();
+          if (!q || blockText.includes(q)) return [block];
+          const fields = block.fields.filter((f) => f.label.toLowerCase().includes(q));
+          return fields.length ? [{ ...block, fields }] : [];
         }),
       }))
       .filter((p) => p.blocks.length > 0);
   }, [blockSearch, blockSourcePages, selectedGroup]);
 
   return (
-    <div className="grid min-h-[280px] grid-cols-[168px_minmax(0,1fr)]">
+    <div className="grid min-h-[280px] min-w-0 grid-cols-1 content-start md:grid-cols-[148px_minmax(0,1fr)]">
       {/* Sidebar — page/group filter */}
-      <aside className="border-r border-border/60 bg-muted/20">
+      <aside className="min-w-0 border-b border-border/60 bg-muted/20 md:border-b-0 md:border-r">
         <div className="border-b border-border/40 px-3 py-2">
           <Input
+            aria-label="Поиск источников"
             placeholder="Поиск..."
             value={blockSearch}
             onChange={(e) => setBlockSearch(e.target.value)}
             className="h-7 text-xs"
           />
         </div>
-        <div className="space-y-0.5 p-2">
+        <div className="flex gap-1 overflow-x-auto p-2 md:max-h-[368px] md:flex-col md:overflow-y-auto">
           {sourceGroups.map((group) => (
             <button
               key={group.id}
               type="button"
+              aria-pressed={selectedGroup === group.id}
               onClick={() => setSelectedGroup(group.id)}
               className={
-                'flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs transition ' +
+                'flex min-h-8 shrink-0 items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs transition md:w-full ' +
                 (selectedGroup === group.id
                   ? 'bg-background font-medium text-foreground shadow-sm ring-1 ring-border/70'
                   : 'text-muted-foreground hover:bg-background/60 hover:text-foreground')
               }
             >
-              <span className="truncate">{group.label}</span>
+              <span className="whitespace-nowrap md:whitespace-normal md:[overflow-wrap:anywhere]">{group.label}</span>
               <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">
                 {group.count}
               </span>
@@ -270,7 +227,7 @@ export function SourceBlockPicker({
       </aside>
 
       {/* Main area — block cards */}
-      <div className="max-h-[420px] overflow-y-auto">
+      <div className="max-h-[420px] min-w-0 overflow-y-auto">
         {filteredPages.length === 0 ? (
           <p className="py-12 text-center text-xs text-muted-foreground">
             {sourceLoading ? 'Загружаю источники…' : 'Нет доступных блоков.'}
@@ -278,7 +235,7 @@ export function SourceBlockPicker({
         ) : (
           filteredPages.map((page) => (
             <section key={page.pageKey}>
-              <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-border/40 bg-muted/30 px-3 py-1.5">
+              <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-border/40 bg-muted px-3 py-1.5">
                 <span className="text-[11px] font-semibold text-muted-foreground">
                   {page.pageLabel}
                 </span>
@@ -287,8 +244,9 @@ export function SourceBlockPicker({
                 )}
               </div>
               {page.blocks.map((block) => {
+                const remote = sourcePage(block.pageKey, pageKey);
                 const periodKey =
-                  typeof liveValues[`${block.blockId}.__periodKey`] === 'string'
+                  !remote && typeof liveValues[`${block.blockId}.__periodKey`] === 'string'
                     ? (liveValues[`${block.blockId}.__periodKey`] as string)
                     : block.periodKey ?? null;
                 const mainFields = block.fields.filter(
@@ -297,8 +255,11 @@ export function SourceBlockPicker({
                 );
                 const cellFieldsList = block.fields.filter((f) => f.group === 'Ячейки');
                 const hasCells = cellFieldsList.length > 0;
-                const isExpanded = expandedBlocks.has(block.blockId);
-                const createsCycle = cycleBlockIds?.has(block.blockId) ?? false;
+                const instance = block.pageKey + ':' + block.blockId;
+                const isExpanded = expandedBlocks.has(instance);
+                const createsCycle = !remote && !!cycleBlockIds?.has(block.blockId);
+                const addedField = (field: SourceField) => alreadyAdded?.some((a) =>
+                  a.pageKey === remote && a.blockId === block.blockId && a.field === field.name);
 
                 return (
                   <div
@@ -308,14 +269,14 @@ export function SourceBlockPicker({
                     {/* Block header */}
                     <div className="mb-1.5 flex items-start gap-1">
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-xs font-medium text-foreground">
+                        <div className="text-xs font-medium text-foreground [overflow-wrap:anywhere]">
                           {block.label}
                         </div>
                         <div className="flex flex-wrap items-center gap-1 text-[10px] text-muted-foreground">
-                          <span className="truncate">{block.typeLabel}</span>
+                          {block.typeLabel !== block.label && <span>{page.pageKey === 'current' ? page.pageLabel : block.typeLabel}</span>}
                           {periodKey && (
-                            <span className="shrink-0 rounded bg-sky-50 px-1 py-0.5 font-medium text-sky-600 dark:bg-sky-950/50 dark:text-sky-400">
-                              {periodKey}
+                            <span className="max-w-full rounded bg-sky-50 px-1 py-0.5 font-medium text-sky-700 [overflow-wrap:anywhere] dark:bg-sky-950/50 dark:text-sky-400">
+                              {sourcePeriodLabel(periodKey)}
                             </span>
                           )}
                           {createsCycle && (
@@ -329,13 +290,10 @@ export function SourceBlockPicker({
 
                     {/* Main fields */}
                     {mainFields.length > 0 && (
-                      <div className="flex flex-wrap gap-1">
+                      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,17rem),1fr))] gap-1.5">
                         {mainFields.map((field) => {
                           const preview = previewSourceValue(field, effectiveShowKopecks);
-                          const added = alreadyAdded?.some(
-                            (a) =>
-                              a.blockId === block.blockId && a.field === field.name,
-                          );
+                          const added = addedField(field);
                           return (
                             <button
                               key={field.name}
@@ -344,16 +302,16 @@ export function SourceBlockPicker({
                               onClick={() => onPick(block, field)}
                               title={`${field.label} = ${preview}`}
                               className={
-                                'inline-flex max-w-[190px] items-center gap-1 rounded px-1.5 py-0.5 text-[11px] ring-1 ring-border/60 transition ' +
+                                'flex min-h-8 min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 rounded text-left [overflow-wrap:anywhere] px-1.5 py-0.5 text-[11px] ring-1 ring-border/60 transition ' +
                                 (createsCycle || added
                                   ? 'cursor-not-allowed bg-muted/40 text-muted-foreground opacity-60'
                                   : 'bg-background hover:bg-primary/10 hover:ring-primary/40')
                               }
                             >
-                              <span className="shrink-0 font-medium text-primary">
+                              <span className="min-w-0 font-medium text-primary">
                                 {field.label}
                               </span>
-                              <span className="min-w-0 truncate text-muted-foreground">
+                              <span className="min-w-0 text-xs tabular-nums text-muted-foreground">
                                 {preview}
                               </span>
                             </button>
@@ -367,7 +325,7 @@ export function SourceBlockPicker({
                       <div className="mt-1.5">
                         <button
                           type="button"
-                          onClick={() => toggleExpand(block.blockId)}
+                          onClick={() => toggleExpand(instance)}
                           className="flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] text-muted-foreground transition hover:bg-muted/60 hover:text-foreground"
                         >
                           {isExpanded ? (
@@ -378,17 +336,13 @@ export function SourceBlockPicker({
                           <span>Ячейки ({cellFieldsList.length})</span>
                         </button>
                         {isExpanded && (
-                          <div className="mt-1 flex flex-wrap gap-1">
+                          <div className="mt-1 grid grid-cols-[repeat(auto-fit,minmax(min(100%,17rem),1fr))] gap-1.5">
                             {cellFieldsList.map((field) => {
                               const preview = previewSourceValue(
                                 field,
                                 effectiveShowKopecks,
                               );
-                              const added = alreadyAdded?.some(
-                                (a) =>
-                                  a.blockId === block.blockId &&
-                                  a.field === field.name,
-                              );
+                              const added = addedField(field);
                               return (
                                 <button
                                   key={field.name}
@@ -397,16 +351,16 @@ export function SourceBlockPicker({
                                   onClick={() => onPick(block, field)}
                                   title={`${field.label} = ${preview}`}
                                   className={
-                                    'inline-flex max-w-[200px] items-center gap-1 rounded bg-muted/40 px-1.5 py-0.5 text-[11px] ring-1 ring-border/50 transition ' +
+                                    'flex min-h-8 min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 rounded text-left [overflow-wrap:anywhere] bg-muted/40 px-1.5 py-0.5 text-[11px] ring-1 ring-border/50 transition ' +
                                     (createsCycle || added
                                       ? 'cursor-not-allowed opacity-60'
                                       : 'hover:bg-primary/10 hover:ring-primary/40')
                                   }
                                 >
-                                  <span className="shrink-0 font-medium text-primary/80">
+                                  <span className="min-w-0 font-medium text-primary/80">
                                     {field.label}
                                   </span>
-                                  <span className="min-w-0 truncate text-muted-foreground">
+                                  <span className="min-w-0 text-xs tabular-nums text-muted-foreground">
                                     {preview}
                                   </span>
                                 </button>

@@ -11,7 +11,6 @@
 
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -20,7 +19,8 @@ import {
   type ReactNode,
 } from 'react';
 import type { BlockDependencies, BlockRef } from './types';
-import { evalFormulaVars } from './custom-data-formulas';
+import type { SourcePage } from '@/components/blocks/settings/types';
+import { dependencyValues, sourcePage } from './computed-values';
 
 /** Опубликованные значения одного блока. Ключ — field name, значение — number/string/null */
 export type BlockOutput = Record<string, number | string | null>;
@@ -166,8 +166,8 @@ export function useBlockOutput(blockId: string): BlockOutput | undefined {
  * Реактивно пересчитывается при изменении любого источника.
  */
 export function useBlockDependencyResult(
-  deps: BlockDependencies | undefined
-): { value: number | null; sourceValues: Array<number | null>; missing: number } {
+  deps: BlockDependencies | undefined, current: string | null, pages: SourcePage[],
+) {
   const api = useContext(BlockValuesContext);
   const [tick, setTick] = useState(0);
 
@@ -177,99 +177,24 @@ export function useBlockDependencyResult(
   }, [api]);
 
   return useMemo(() => {
-    if (!deps || deps.sources.length === 0 || !api) {
-      return { value: null, sourceValues: [], missing: 0 };
-    }
-    const store = api.get();
-    const sourceValues: Array<number | null> = deps.sources.map((src) => {
-      const output = store.values.get(src.blockId);
-      if (!output) return null;
-      const field = src.field ?? 'value';
-      const v = output[field];
-      if (typeof v === 'number') return v;
-      if (typeof v === 'string') {
-        const parsed = parseFloat(v);
-        return Number.isFinite(parsed) ? parsed : null;
+    void tick;
+    return dependencyValues(deps, (ref) => {
+      const name = ref.field ?? 'value';
+      const page = sourcePage(ref.pageKey, current);
+      if (page) {
+        // A remote block can share its ID with a local one. Never fall back to the latter.
+        const blocks = pages.find((p) => p.pageKey === page)?.blocks.filter((b) => b.blockId === ref.blockId);
+        const field = blocks?.length === 1 ? blocks[0].fields.find((f) => f.name === name) : undefined;
+        return field && { value: field.value, money: field.format ? field.format === 'money' : undefined };
       }
-      return null;
+      const output = api?.get().values.get(ref.blockId);
+      if (!output || !Object.hasOwn(output, name)) return;
+      return {
+        value: output[name],
+        money: typeof output.__money === 'string' ? parseMoneyString(output.__money).has(name) : undefined,
+      };
     });
-    const numeric = sourceValues.filter((v): v is number => v !== null);
-    const missing = sourceValues.length - numeric.length;
-    let value: number | null = null;
-    switch (deps.aggregation) {
-      case 'sum':
-        value = numeric.reduce((s, n) => s + n, 0);
-        break;
-      case 'avg':
-        value = numeric.length > 0 ? numeric.reduce((s, n) => s + n, 0) / numeric.length : null;
-        break;
-      case 'min':
-        value = numeric.length > 0 ? Math.min(...numeric) : null;
-        break;
-      case 'max':
-        value = numeric.length > 0 ? Math.max(...numeric) : null;
-        break;
-      case 'count':
-        value = numeric.length;
-        break;
-      case 'median': {
-        if (numeric.length === 0) {
-          value = null;
-        } else {
-          const sorted = [...numeric].sort((a, b) => a - b);
-          const mid = Math.floor(sorted.length / 2);
-          value = sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
-        }
-        break;
-      }
-      case 'variance': {
-        if (numeric.length === 0) {
-          value = null;
-        } else {
-          const mean = numeric.reduce((s, n) => s + n, 0) / numeric.length;
-          value = numeric.reduce((s, n) => s + (n - mean) ** 2, 0) / numeric.length;
-        }
-        break;
-      }
-      case 'first': {
-        const first = sourceValues.find((v): v is number => v !== null);
-        value = first ?? null;
-        break;
-      }
-      case 'last': {
-        for (let i = sourceValues.length - 1; i >= 0; i -= 1) {
-          const v = sourceValues[i];
-          if (v !== null) {
-            value = v;
-            break;
-          }
-        }
-        break;
-      }
-      case 'formula': {
-        // a → sources[0], b → sources[1], c → sources[2], ...
-        const vars: Record<string, number> = {};
-        sourceValues.forEach((v, i) => {
-          const name = String.fromCharCode('a'.charCodeAt(0) + i);
-          if (v !== null) vars[name] = v;
-        });
-        const expr = deps.formulaExpression?.trim();
-        if (!expr) {
-          value = numeric.reduce((s, n) => s + n, 0);
-        } else {
-          value = evalFormulaVars(expr, vars);
-        }
-        break;
-      }
-      case 'ai':
-        // TODO: AI-aggregation — будет реализован в фазе AI Orchestrator
-        value = numeric.reduce((s, n) => s + n, 0);
-        break;
-    }
-    return { value, sourceValues, missing };
-    // FIX: tick — реактивный trigger, обязателен для пересчёта на store-changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, deps, JSON.stringify(deps), tick]);
+  }, [api, deps, current, pages, tick]);
 }
 
 /**

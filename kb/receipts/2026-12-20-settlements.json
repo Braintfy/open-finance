@@ -1,0 +1,7 @@
+{
+  "date": "2026-12-20",
+  "release": "Ozon settlements and analytics · 0.63.0",
+  "summary": "Schedule numbered monthly reports and reconcile sales, returns, fees, advertising, payouts and balances. Unify buyer payments across analytics. Keep explicit periods and unrelated cash-flow links. No migration.",
+  "checks": "Baseline 72 offline scripts, 83 after changes, 53 harness tests. Typecheck, lint, production build, isolated Postgres tenancy, job admission, stale ownership, replay, failed refresh, synthetic browser controls at 375/768/1400. Verified host archive hashes and full decode, read real reports and checked closed-month postings, all service groups and balance. Profit still requires stock history. No marketplace sales mutations.",
+  "rollback": "Wait for sync and exports, review a forward revert to 0.62.1 using the Mac runbook. Keep enhanced monthly rows and backups, pause the old realization writer or retain the new reader and writer together to avoid losing report metadata. Recheck host and job statuses."
+}

@@ -64,10 +64,23 @@ check_health() {
 
 sync_guard() {
   [ "$DURING_SYNC" -eq 0 ] || return 0
-  local active
-  # Graceful shutdown у приложения нет: рестарт посреди синка рвёт job.
-  active="$(of_psql -d "$OF_PG_DB" -tAc "select count(*) from ozon_sync_jobs where status in ('pending','running')" 2>/dev/null | tr -d '[:space:]' || true)"
-  [ "${active:-0}" = 0 ] || of_die "идёт синк Ozon ($active job) — дождаться или запустить с --during-sync"
+  local active state
+  # A timer process may have passed its due check but not yet inserted its job.
+  if [ -f "$(of_launchd_plist ozon-sync)" ]; then
+    state="$(launchctl print "$(of_launchd_domain)/$OF_LABEL_PREFIX.ozon-sync" 2>/dev/null |
+      awk -F " = " '/^[[:space:]]+state = / && !s {s=$2} END {print s}')" ||
+      of_die "не удалось проверить таймер Ozon"
+    case "$state" in
+      "not running"|waiting) ;;
+      *) of_die "таймер Ozon занят или его состояние неизвестно" ;;
+    esac
+  fi
+  # Never interpret an unavailable database as an empty queue.
+  active="$(of_psql -X -w -d "$OF_PG_DB" -v ON_ERROR_STOP=1 -qAt -c "
+    BEGIN READ ONLY; SET LOCAL statement_timeout='10s';
+    select count(*) from ozon_sync_jobs where status in ('pending','running');
+    COMMIT;" 2>/dev/null)" || of_die "не удалось проверить очередь Ozon"
+  [ "$active" = 0 ] || of_die "очередь Ozon занята или не удалось определить её состояние"
 }
 
 if [ "$RESTART_ONLY" -eq 1 ]; then
@@ -112,6 +125,8 @@ git pull --ff-only --quiet
 # NODE_ENV=production в окружении выкинул бы devDependencies, без них сборка не пройдёт.
 (unset NODE_ENV; pnpm install --frozen-lockfile)
 
+# A manual job can start while the app is still serving the previous release.
+sync_guard
 # --- 3. Сборка. Приложение остановлено: next build перезаписывает .next под живым процессом.
 of_service_stop app
 APP_STOPPED=1

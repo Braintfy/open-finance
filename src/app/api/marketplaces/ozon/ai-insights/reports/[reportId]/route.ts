@@ -1,30 +1,36 @@
-// PURPOSE: DELETE /api/marketplaces/ozon/ai-insights/reports/[reportId] —
-// удалить один сохранённый ИИ-отчёт (scoped tenant + user).
+// PURPOSE: Remove one explicitly selected Ozon AI report in the active shop and block.
 import { NextResponse } from 'next/server';
-import { auth } from '@/lib/auth';
-import { deleteReport } from '@/lib/marketplaces/ozon/ai-insights-queries';
+import { z } from 'zod';
+import { requireTenantRoute } from '@/lib/auth/guards';
+import { deleteReport, hasOzonAccount } from '@/lib/marketplaces/ozon/ai-insights-queries';
 
 export const runtime = 'nodejs';
 
+const ScopeSchema = z.object({
+  blockId: z.string().trim().min(1).max(64),
+  accountId: z.string().uuid(),
+  reportId: z.string().uuid(),
+});
+
 export async function DELETE(
-  _req: Request,
+  req: Request,
   { params }: { params: Promise<{ reportId: string }> },
 ) {
-  const session = await auth();
-  if (!session?.tenantId || !session.userId) {
-    return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-  }
-  const { reportId } = await params;
-  if (!reportId) {
-    return NextResponse.json({ ok: false, error: 'reportId required' }, { status: 400 });
-  }
-  const deleted = await deleteReport({
-    tenantId: session.tenantId,
-    userId: session.userId,
-    reportId,
+  const auth = await requireTenantRoute();
+  if (!auth.ok) return auth.response;
+  const { tenantId, userId } = auth.ctx;
+  const search = new URL(req.url).searchParams;
+  const scope = ScopeSchema.safeParse({
+    reportId: (await params).reportId, blockId: search.get('blockId'), accountId: search.get('accountId'),
   });
-  if (!deleted) {
-    return NextResponse.json({ ok: false, error: 'Not found' }, { status: 404 });
+  if (!scope.success) return NextResponse.json({ ok: false }, { status: 400 });
+  try {
+    if (!await hasOzonAccount(tenantId, scope.data.accountId)) {
+      return NextResponse.json({ ok: false }, { status: 404 });
+    }
+    const deleted = await deleteReport({ tenantId, userId, ...scope.data });
+    return NextResponse.json({ ok: deleted }, { status: deleted ? 200 : 404 });
+  } catch {
+    return NextResponse.json({ ok: false }, { status: 500 });
   }
-  return NextResponse.json({ ok: true });
 }

@@ -2,7 +2,7 @@
 // формулами) на лист `Data`, header-ячейки на лист `Header`, а служебные
 // настройки — на `_meta`. Импорт читает все три листа.
 
-import * as XLSX from 'xlsx';
+import { utils, type WorkBook, type WorkSheet } from 'xlsx';
 import type { BlockDef, BlockInstance } from '../../types';
 import {
   buildWorkbook,
@@ -15,7 +15,8 @@ import {
 } from '../xlsx-utils';
 import { buildJsonPayload, buildJsonPreview } from '../json-adapter';
 import { scrubCrossRefs, blockHasUserData } from '../refs-scrubber';
-import { containsAtRef, isFormulaString, substituteAtRefs } from '../formula-utils';
+import { bindFormula, formulaValues, visibleSheetCells, type FormulaValues } from '../../source-values';
+import { evaluateSheet } from '../../sheet-formulas';
 import type {
   BlockImportExportAdapter,
   ExportXlsxOptions,
@@ -26,29 +27,23 @@ function readSheetConfig(instance: BlockInstance): Record<string, unknown> {
   return (instance.config ?? {}) as Record<string, unknown>;
 }
 
-/**
- * Подставляет @-refs в формулах внутри cells 2D-матрицы. Возвращает копию
- * матрицы с заменёнными формулами. Источник значений — `cfg.blockRefs`
- * (snapshot из конфига) + `opts.liveValues` (runtime).
- *
- * Sheet-A1 = Excel-A1, поэтому shiftA1Addresses не вызываем.
- */
-function preprocessCellsForExport(
-  cells: string[][],
-  cfg: Record<string, unknown>,
-  liveValues: Record<string, number | string | null> | undefined,
-): string[][] {
-  const snapshot = (cfg.blockRefs ?? {}) as Record<string, number | string | null>;
-  // Объединяем: live > snapshot (live store актуальнее, как и в render-path).
-  const merged: Record<string, number | string | null> = { ...snapshot, ...(liveValues ?? {}) };
-  return cells.map((row) =>
-    row.map((cell) => {
-      if (!isFormulaString(cell)) return cell;
-      if (!containsAtRef(cell)) return cell;
-      const sub = substituteAtRefs(cell.slice(1), merged);
-      return `=${sub.result}`;
-    }),
-  );
+/** Preserve spreadsheet expressions and the real cached result, including #N/A on missing links. */
+export function formulaSheet(cells: string[][], values: FormulaValues): WorkSheet {
+  const ws = cellsMatrixToSheet(cells);
+  if (!cells.some((row) => row.some((raw) => raw.startsWith('=') && raw.includes('@')))) return ws;
+  const computed = evaluateSheet(cells, values);
+  for (const [address, value] of computed.values) {
+    const cell = ws[address];
+    if (!cell?.f) continue;
+    cell.f = bindFormula(cell.f, values).expression;
+    if (value === null) {
+      cell.t = 'e';
+      cell.v = 0x2a; // Excel #N/A also propagates through A1 references and SUM ranges.
+    } else if (typeof value === 'number') {
+      cell.v = value;
+    }
+  }
+  return ws;
 }
 
 function exportXlsx(
@@ -57,27 +52,28 @@ function exportXlsx(
   opts?: ExportXlsxOptions,
 ): Uint8Array {
   const cfg = readSheetConfig(instance);
-  const rawCells = Array.isArray(cfg.cells) ? (cfg.cells as string[][]) : [];
-  const cells = preprocessCellsForExport(rawCells, cfg, opts?.liveValues);
-  const dataSheet = cellsMatrixToSheet(cells);
+  const rawCells = visibleSheetCells(cfg);
+  const values = formulaValues(opts?.liveValues ?? {}, [], (cfg.blockRefs ?? {}) as FormulaValues);
+  const dataSheet = formulaSheet(rawCells, values);
 
   const headerCells = Array.isArray(cfg.headerCells)
     ? (cfg.headerCells as Array<Record<string, unknown>>)
     : [];
   const headerRows: Array<[string, string, number | string]> = [['label', 'value', 'width']];
   for (const hc of headerCells) {
+    const raw = String(hc.value ?? '');
     headerRows.push([
       String(hc.label ?? ''),
-      String(hc.value ?? ''),
+      raw.startsWith('=') ? bindFormula(raw, values).expression : raw,
       typeof hc.width === 'number' ? hc.width : '',
     ]);
   }
-  const headerSheet = XLSX.utils.aoa_to_sheet(headerRows);
+  const headerSheet = utils.aoa_to_sheet(headerRows);
 
   const meta: Record<string, unknown> = {
     title: cfg.title ?? 'Таблица',
-    rows: cfg.rows ?? cells.length,
-    cols: cfg.cols ?? (cells[0]?.length ?? 0),
+    rows: cfg.rows ?? rawCells.length,
+    cols: cfg.cols ?? (rawCells[0]?.length ?? 0),
     colWidths: cfg.colWidths ?? [],
     rowHeights: cfg.rowHeights ?? [],
     showHeader: cfg.showHeader ?? true,
@@ -95,7 +91,7 @@ function exportXlsx(
 }
 
 function importXlsx(buffer: ArrayBuffer, current: BlockInstance): ImportPreview {
-  let wb: XLSX.WorkBook;
+  let wb: WorkBook;
   try {
     wb = readWorkbook(buffer);
   } catch (err) {
@@ -116,7 +112,7 @@ function importXlsx(buffer: ArrayBuffer, current: BlockInstance): ImportPreview 
   const headerSheet = wb.Sheets['Header'];
   const headerCells: Array<Record<string, unknown>> = [];
   if (headerSheet) {
-    const rows = XLSX.utils.sheet_to_json<{ label?: string; value?: string; width?: string | number }>(headerSheet, { defval: '' });
+    const rows = utils.sheet_to_json<{ label?: string; value?: string; width?: string | number }>(headerSheet, { defval: '' });
     for (const row of rows) {
       const widthRaw = row.width;
       let width: number | undefined;

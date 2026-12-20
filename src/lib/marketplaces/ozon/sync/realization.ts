@@ -1,109 +1,112 @@
-// PURPOSE: Стейдж синхронизации помесячного отчёта о реализации (приложение к УПД).
-// Source: Seller API `POST /v2/finance/realization` — тело `{ year, month }` ЧИСЛАМИ.
-// Sink: `ozon_realization` (нетто-реализация на (account, period, sku)).
-//
-// Тянем 2 последних ЗАКРЫТЫХ месяца: текущий месяц Ozon не отдаёт вовсе, а
-// предпоследний ещё догружается корректировками.
-//
-// Грабли:
-// 1. Тело `{ date: 'YYYY-MM' }` (форма v1) даёт 400 «invalid
-//    GetRealizationReportRequestV2.Year» — до v0.51.1 стейдж молча ел эту ошибку
-//    в console.warn и рапортовал успех, поэтому таблица месяцами стояла пустой.
-//    Отсюда правило: провал ВСЕХ месяцев = ошибка стейджа (её видит
-//    `lastSyncStatus` и UI), провал части месяцев = warning в StageResult.
-// 2. Схема ответа держит денежные поля обязательными + запрос идёт
-//    `{ strict: true }`: смена формы обязана падать громко, а не писать нули.
-
-import { financeRealization } from '../endpoints';
-import { insertRealizationBatch } from '../upsert';
+// PURPOSE: Reconcile current and two recent closed Ozon months by document number in the daily sync.
+import { addDays, addMonths, isIsoDate, lastDayOfMonth, monthOf, monthsInPeriod, mskDayOf } from '@/lib/metrics/period';
+import { OZON_API_VERSION_MAP as api } from '../endpoints';
+import { OzonApiError } from '../client';
+import { parseFinanceBalance } from '../finance-balance';
+import { FinanceReportError, MAX_REPORT_ROWS } from '../realization-csv';
+import { getNumberedReports, parseDocumentList, retryCachedMismatch, type ReportPair } from '../realization-reports';
+import { prepareRealizationBatch, realizationRefreshSince } from '../realization-batch';
+import { existingRealization, insertRealizationBatch, markRealizationRefreshFailed } from '../upsert';
 import { runStageWithTiming, type StageContext, type StageResult } from './types';
 
-/** Сколько закрытых месяцев тянем за один прогон. */
-const MONTHS_BACK = 2;
+const STAGE_WAIT_MS = 15 * 60_000;
 
-type MonthWindow = {
-  key: string;
-  year: number;
-  month: number;
-  /** Границы периода в UTC-полночь: `timestamp` в БД без таймзоны, и границы
-   *  месяца не должны зависеть от таймзоны процесса (иначе повторный синк
-   *  с другого хоста запишет тот же месяц под другим `period_from`). */
-  from: Date;
-  to: Date;
-};
-
-function lastClosedMonths(count: number): MonthWindow[] {
-  const out: MonthWindow[] = [];
-  const now = new Date();
-  // Отсчёт от первого дня текущего месяца по МСК: под UTC-полночь 1-го числа
-  // «сейчас» в Москве уже следующий месяц, и без сдвига мы бы на несколько
-  // часов в месяц запрашивали лишний период.
-  const msc = new Date(now.getTime() + 3 * 60 * 60 * 1000);
-  let year = msc.getUTCFullYear();
-  let monthIdx = msc.getUTCMonth();
-  for (let i = 0; i < count; i += 1) {
-    monthIdx -= 1;
-    if (monthIdx < 0) {
-      monthIdx = 11;
-      year -= 1;
-    }
-    out.push({
-      key: `${year}-${String(monthIdx + 1).padStart(2, '0')}`,
-      year,
-      month: monthIdx + 1,
-      from: new Date(Date.UTC(year, monthIdx, 1)),
-      to: new Date(Date.UTC(year, monthIdx + 1, 1)),
-    });
+function syncMonths(ctx: StageContext, today: string) {
+  const { overrideFromDate: from, overrideToDate: to } = ctx;
+  const current = monthOf(today);
+  if (from == null && to == null) return [addMonths(current, -1), addMonths(current, -2), current];
+  if (!isIsoDate(from) || !isIsoDate(to) || from > to || from > today || from < addMonths(current, -13)) {
+    throw new FinanceReportError('Для реализации выберите даты за последние 14 месяцев.');
   }
-  return out;
+  return monthsInPeriod({ fromDate: from, toDateExclusive: addDays(to < today ? to : today, 1) }).reverse();
+}
+
+function safeReason(e: unknown) {
+  if (e instanceof FinanceReportError) return e.message;
+  if (e instanceof OzonApiError) return `Ответ Seller API, HTTP ${e.status}.`;
+  // Upstream errors may contain report codes, signed links or a failed SQL statement.
+  return 'Не удалось загрузить или сохранить документы.';
 }
 
 export async function syncRealizationStage(ctx: StageContext): Promise<StageResult> {
   return runStageWithTiming(async () => {
-    const months = lastClosedMonths(MONTHS_BACK);
+    const today = mskDayOf(ctx.jobStartedAt ?? new Date());
+    const deadline = Math.min(ctx.deadlineAt ?? Infinity, Date.now() + STAGE_WAIT_MS);
+    const signal = AbortSignal.timeout(Math.max(0, deadline - Date.now()));
     const warnings: string[] = [];
     const failures: string[] = [];
     let processed = 0;
-    let fetched = 0;
-
-    for (const m of months) {
+    let total = 0;
+    for (const from of syncMonths(ctx, today)) {
+      if (Date.now() >= deadline) {
+        failures.push('Остальные месяцы будут проверены при следующей синхронизации.');
+        break;
+      }
+      const key = from.slice(0, 7);
+      const month = new Date(`${from}T00:00:00Z`);
+      let saved: Awaited<ReturnType<typeof existingRealization>> | undefined;
       try {
-        const res = await financeRealization(ctx.client, { year: m.year, month: m.month });
-        const rows = res.result?.rows ?? [];
-        const header = res.result?.header ?? null;
-        fetched += rows.length;
-        if (rows.length === 0) {
-          warnings.push(`Отчёт о реализации за ${m.key}: пустой ответ Ozon (0 строк).`);
+        const end = lastDayOfMonth(from);
+        const to = today < end ? today : end;
+        // Capture the revision before any network call. A concurrent write invalidates this attempt.
+        saved = await existingRealization(ctx, month);
+        const docs = parseDocumentList(await ctx.client.post(api.realizationNumbers, { from, to }, undefined, { signal }), from, to);
+        if (!docs.length) {
+          if (saved.count) throw new FinanceReportError('Список пуст. Сохранена предыдущая версия.');
+          if (to < today) warnings.push(`${key} · Ozon пока не выпустил отчёт.`);
           continue;
         }
-        const { inserted, mismatched } = await insertRealizationBatch(ctx, {
-          periodFrom: m.from,
-          periodTo: m.to,
-          rows,
-          header,
-        });
-        processed += inserted;
-        if (mismatched > 0) {
-          warnings.push(
-            `Отчёт о реализации за ${m.key}: у ${mismatched} из ${inserted} строк ` +
-              '«итого к начислению + вознаграждение» не сходится с суммой выплат — ' +
-              'вероятно, Ozon добавил новый вид выплат. Строки записаны, сверьте raw.',
-          );
+        const through = docs.reduce((last, d) => d.to > last ? d.to : last, from);
+        if (saved.last && through < saved.last) throw new FinanceReportError('Новый список документов неполный.');
+        if (through < end) warnings.push(`${key} · Документы по ${through} включительно. Месяц ещё не закрыт.`);
+        let balance: ReturnType<typeof parseFinanceBalance> | null = null;
+        try {
+          balance = parseFinanceBalance(await ctx.client.post(api.financeBalance, { date_from: from, date_to: through }, undefined, { signal }));
+        } catch (e) {
+          // The beta balance endpoint requires separate permissions. Do not downgrade verified data.
+          if (!(e instanceof OzonApiError) || e.status !== 403) throw e;
         }
-        ctx.onProgress?.(processed, fetched);
+        const earliest = realizationRefreshSince(docs, balance, saved, ctx.force);
+        if (!balance) warnings.push(`${key} · Нет доступа к балансу Ozon. Доступна только сверка двух отчётов.`);
+        if (earliest === null) {
+          processed += saved.count;
+          total += saved.count;
+          ctx.onProgress?.(processed, total);
+          continue;
+        }
+        // Transport failures reuse ready files next time. A proven mismatch gets one fresh pair.
+        const batch = await retryCachedMismatch(earliest, deadline, async (since) => {
+          const pairs: ReportPair[] = [];
+          let count = 0;
+          for (const doc of docs) {
+            const pair = await getNumberedReports(ctx.client, doc, deadline, since);
+            count += pair.summary.length + pair.posting.length;
+            if (count > MAX_REPORT_ROWS * 2) throw new FinanceReportError('Месяц превышает лимит строк.');
+            pairs.push(pair);
+          }
+          return prepareRealizationBatch(ctx, pairs, balance);
+        });
+        if (Date.now() >= deadline) throw new FinanceReportError('Время сверки истекло до записи документов.');
+        await insertRealizationBatch(ctx, batch, saved.stamp);
+        processed += batch.rows.length;
+        total += batch.rows.length;
+        ctx.onProgress?.(processed, total);
       } catch (e) {
-        failures.push(`${m.key}: ${(e as Error).message}`);
+        failures.push(`${key} · ${safeReason(e)}`);
+        if (saved?.intact && saved.stamp) {
+          try {
+            if (await markRealizationRefreshFailed(ctx, month, saved.stamp)) {
+              warnings.push(`${key} · Обновить отчёт не удалось. Прежние данные требуют повторной сверки.`);
+            }
+          } catch {
+            warnings.push(`${key} · Не удалось сохранить отметку о сбое сверки.`);
+          }
+        }
       }
     }
-
-    // Провал ВСЕХ месяцев — это ошибка стейджа, а не «успех с нулём строк».
-    if (failures.length === months.length) {
-      throw new Error(`Отчёт о реализации не загружен ни за один месяц — ${failures.join('; ')}`);
-    }
-    if (failures.length > 0) {
-      warnings.push(`Часть месяцев не загрузилась: ${failures.join('; ')}`);
-    }
-
-    return { itemsProcessed: processed, itemsTotal: fetched, warnings };
+    return {
+      ok: failures.length === 0, itemsProcessed: processed, itemsTotal: total,
+      error: failures.length ? failures.join(' ') : undefined, warnings,
+    };
   });
 }

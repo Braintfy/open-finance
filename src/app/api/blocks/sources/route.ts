@@ -1,7 +1,7 @@
 // PURPOSE: GET /api/blocks/sources — каталог доступных источников для cross-block формул.
 import { NextResponse } from 'next/server';
 import { and, eq, gte, ilike, inArray, sql } from 'drizzle-orm';
-import { auth } from '@/lib/auth';
+import { requireTenantRoute } from '@/lib/auth/guards';
 import { db } from '@/lib/db/client';
 import { getWorkspaceScope } from '@/lib/workspaces/active';
 import { workspaceScopeCondition } from '@/lib/workspaces/queries';
@@ -19,20 +19,21 @@ import { listInboxChannels, listInboxMessages } from '@/lib/inbox/queries';
 import { getCurrencyRates } from '@/lib/currency/queries';
 import type { CurrencyRate } from '@/lib/currency/types';
 import type { BlockInstance } from '@/lib/blocks/types';
-import { getOzonAnalyticsTotals } from '@/lib/blocks/catalog/unit-ozon-analytics-queries';
-import {
-  getOzonClusterStocksTotals,
-  getOzonCampaignsTotals,
-  getOzonSearchPhrasesTotals,
-} from '@/lib/blocks/catalog/unit-ozon-cluster-queries';
+import { getProductAnalytics } from '@/lib/marketplaces/ozon/product-analytics';
+import { productFields } from '@/lib/blocks/catalog/unit-ozon-analytics-queries';
+import { getOzonClusterStocksTotals, getOzonStockByTypeTotals } from '@/lib/blocks/catalog/unit-ozon-cluster-queries';
+import { dashboardPeriodSelector, effectiveOzonConfig, parsePeriodValue } from '@/lib/blocks/analytics-period';
+import { OZON_DASHBOARD } from '@/lib/blocks/analytics-layout';
+import { adFields, type AdKind } from '@/lib/marketplaces/ozon/ads-analytics';
+import { getOzonAdValues } from '@/lib/marketplaces/ozon/ads-queries';
+import { getOzonAbc, abcFields } from '@/lib/marketplaces/ozon/abc-analytics';
+import { comparisonPeriod, resolveOzonQueryPeriod, validSalesRequest } from '@/lib/marketplaces/ozon/query-period';
+import { dataHealth } from '@/lib/marketplaces/ozon/data-health';
+import { healthLabels, healthValues } from '@/lib/marketplaces/ozon/health-values';
+import { getAggregateForRange } from '@/lib/marketplaces/ozon/analytics-range';
+import { overviewFields } from '@/lib/marketplaces/ozon/analytics-values';
 import { OzonAnalyticsBlockConfigSchema } from '@/lib/blocks/catalog/unit-ozon-analytics-types';
-import FormulaParser, { MAX_COLUMN, MAX_ROW } from 'fast-formula-parser';
-import {
-  evaluateAllCells as evaluateCustomDataCells,
-  resultAsNumber as customDataResultAsNumber,
-  cellAddress as customDataCellAddress,
-  type FormulaEvalContext as CustomDataEvalContext,
-} from '@/lib/blocks/custom-data-formulas';
+import { formulaSourceFields } from '@/lib/blocks/formula-sources';
 
 type SourceField = {
   name: string;
@@ -363,330 +364,6 @@ async function aggregateCashflow(args: {
   return { value: totalCount, count: totalCount };
 }
 
-function parseSheetNumber(value: string): number | null {
-  const normalized = value.trim().replace(/\s/g, '').replace(',', '.');
-  if (!normalized) return null;
-  const parsed = Number.parseFloat(normalized);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-function colLabel(i: number): string {
-  let s = '';
-  let n = i;
-  while (n >= 0) {
-    s = String.fromCharCode(65 + (n % 26)) + s;
-    n = Math.floor(n / 26) - 1;
-  }
-  return s;
-}
-
-function cellAddress(row: number, col: number): string {
-  return `${colLabel(col)}${row + 1}`;
-}
-
-function colIndex(label: string): number {
-  let n = 0;
-  for (let i = 0; i < label.length; i++) {
-    n = n * 26 + (label.charCodeAt(i) - 64);
-  }
-  return n - 1;
-}
-
-function simpleMathEval(expr: string): number | null {
-  if (!/^[\d\s+\-*/().,%]+$/.test(expr)) return null;
-  try {
-    const normalized = expr.replace(/(\d),(\d)/g, '$1.$2');
-    const result = new Function('return (' + normalized + ')')();
-    return typeof result === 'number' && Number.isFinite(result) ? result : null;
-  } catch {
-    return null;
-  }
-}
-
-function refFieldName(ref: string): string {
-  const source = ref.includes(':') ? ref.slice(ref.lastIndexOf(':') + 1) : ref;
-  const dot = source.lastIndexOf('.');
-  return dot >= 0 ? source.slice(dot + 1) : 'value';
-}
-
-function refIsPlainNumber(ref: string): boolean {
-  const field = refFieldName(ref);
-  return /^[A-Z]+\d+$/.test(field) || ['count', 'raw', 'label'].includes(field);
-}
-
-function formulaReferencesMoneyRefs(raw: string, moneyRefs?: Record<string, boolean>): boolean {
-  const refs = raw.matchAll(/@([A-Za-z0-9_.:-]+)/g);
-  for (const match of refs) {
-    const ref = match[1];
-    if (moneyRefs && ref in moneyRefs) {
-      if (moneyRefs[ref]) return true;
-      continue;
-    }
-    if (!refIsPlainNumber(ref)) return true;
-  }
-  return false;
-}
-
-function formulaReferencesMoneyCells(raw: string, moneyCells: Set<string>): boolean {
-  const ranges = /([A-Z]+)(\d+):([A-Z]+)(\d+)/g;
-  let range: RegExpExecArray | null;
-  while ((range = ranges.exec(raw)) !== null) {
-    const c1 = colIndex(range[1]);
-    const r1 = Number(range[2]) - 1;
-    const c2 = colIndex(range[3]);
-    const r2 = Number(range[4]) - 1;
-    for (let r = Math.min(r1, r2); r <= Math.max(r1, r2); r++) {
-      for (let c = Math.min(c1, c2); c <= Math.max(c1, c2); c++) {
-        if (moneyCells.has(cellAddress(r, c))) return true;
-      }
-    }
-  }
-  const refs = /\b([A-Z]+)(\d+)\b/g;
-  let ref: RegExpExecArray | null;
-  while ((ref = refs.exec(raw)) !== null) {
-    if (moneyCells.has(`${ref[1]}${ref[2]}`)) return true;
-  }
-  return false;
-}
-
-function numericExpressionValue(value: unknown): string {
-  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
-  const parsed = parseSheetNumber(String(value ?? ''));
-  return parsed !== null ? String(parsed) : '0';
-}
-
-function evaluateSheetFormula(
-  formula: string,
-  cells: string[][],
-  evaluated: Map<string, number | string>,
-  blockRefs: Record<string, string | number | null>,
-  visiting?: Set<string>,
-): number | string {
-  try {
-    let expr = formula;
-    const blockRefPattern = /@([A-Za-z0-9_.:-]+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = blockRefPattern.exec(formula)) !== null) {
-      expr = expr.replace(m[0], numericExpressionValue(blockRefs[m[1]]));
-    }
-
-    const simple = simpleMathEval(expr);
-    if (simple !== null) return simple;
-
-    const maxRowConst = MAX_ROW ?? FormulaParser.MAX_ROW ?? 1048576;
-    const maxColConst = MAX_COLUMN ?? FormulaParser.MAX_COLUMN ?? 16384;
-    const parser = new FormulaParser({
-      onCell: ({ row, col }: { sheet: string; row: number; col: number }) => {
-        const addr = cellAddress(row - 1, col - 1);
-        if (visiting?.has(addr)) return 0;
-        if (evaluated.has(addr)) return Number(numericExpressionValue(evaluated.get(addr)));
-        const rawValue = cells[row - 1]?.[col - 1] ?? '';
-        if (rawValue.startsWith('=')) {
-          const nextVisiting = new Set(visiting ?? []);
-          nextVisiting.add(addr);
-          const result = evaluateSheetFormula(rawValue.slice(1), cells, evaluated, blockRefs, nextVisiting);
-          evaluated.set(addr, result);
-          return Number(numericExpressionValue(result));
-        }
-        return Number(numericExpressionValue(rawValue));
-      },
-      onRange: (ref: { from: { row: number; col: number }; to: { row: number; col: number } }) => {
-        const maxRow = ref.to.row >= maxRowConst ? cells.length : ref.to.row;
-        const maxCol = ref.to.col >= maxColConst ? (cells[0]?.length ?? 0) : ref.to.col;
-        const arr: number[][] = [];
-        for (let row = ref.from.row; row <= maxRow; row++) {
-          const innerArr: number[] = [];
-          for (let col = ref.from.col; col <= maxCol; col++) {
-            const addr = cellAddress(row - 1, col - 1);
-            const rawValue = cells[row - 1]?.[col - 1] ?? '';
-            if (rawValue.startsWith('=')) {
-              if (!evaluated.has(addr)) {
-                const nextVisiting = new Set(visiting ?? []);
-                nextVisiting.add(addr);
-                evaluated.set(addr, evaluateSheetFormula(rawValue.slice(1), cells, evaluated, blockRefs, nextVisiting));
-              }
-              innerArr.push(Number(numericExpressionValue(evaluated.get(addr))));
-            } else {
-              innerArr.push(Number(numericExpressionValue(rawValue)));
-            }
-          }
-          arr.push(innerArr);
-        }
-        return arr;
-      },
-    });
-    const result = parser.parse(expr, { row: 1, col: 1, sheet: 'Sheet1' });
-    if (typeof result === 'number') return result;
-    if (typeof result === 'string') return result;
-    if (typeof result === 'boolean') return result ? 1 : 0;
-    if (result === null || result === undefined) return 0;
-    return '#ERR';
-  } catch {
-    const fallback = simpleMathEval(formula);
-    return fallback ?? '#ERR';
-  }
-}
-
-function evaluateSheetCells(block: BlockInstance): { values: Map<string, number | string>; moneyCells: Set<string> } {
-  const rawCells = Array.isArray(block.config?.cells) ? block.config.cells : [];
-  const cells = rawCells.map((row) => Array.isArray(row) ? row.map((cell) => String(cell ?? '')) : []);
-  const blockRefs = typeof block.config?.blockRefs === 'object' && block.config.blockRefs !== null
-    ? block.config.blockRefs as Record<string, string | number | null>
-    : {};
-  const moneyRefs = typeof block.config?.moneyRefs === 'object' && block.config.moneyRefs !== null
-    ? block.config.moneyRefs as Record<string, boolean>
-    : undefined;
-  const values = new Map<string, number | string>();
-  const moneyCells = new Set<string>();
-  for (let r = 0; r < cells.length; r++) {
-    for (let c = 0; c < (cells[r]?.length ?? 0); c++) {
-      const raw = cells[r][c];
-      const addr = cellAddress(r, c);
-      if (!raw) continue;
-      if (raw.startsWith('=')) {
-        const value = evaluateSheetFormula(raw.slice(1), cells, values, blockRefs);
-        values.set(addr, value);
-        if (formulaReferencesMoneyRefs(raw, moneyRefs) || formulaReferencesMoneyCells(raw, moneyCells)) moneyCells.add(addr);
-      } else {
-        const parsed = parseSheetNumber(raw);
-        if (parsed !== null) values.set(addr, parsed);
-      }
-    }
-  }
-  return { values, moneyCells };
-}
-
-/**
- * v0.18.26: server-side evaluator для блока `custom.data` — использует
- * портативный formula engine из `src/lib/blocks/custom-data-formulas`.
- * Возвращает source fields для cross-block picker:
- *   - { name: 'value', value: aggregate(primaryColumn) }
- *   - { name: '<colId>', value: aggregate(col) } для каждой publish-колонки
- *   - { name: 'count', value: rows.length }
- * @blockId.field refs не резолвятся (нет live-context); они подставляются 0
- * через evaluator-fallback. Этого хватает для модалки связей — она показывает
- * фиксированные литералы. На клиенте те же поля досчитываются с live-values.
- */
-function computeCustomDataFields(block: BlockInstance): SourceField[] {
-  const cfg = (block.config ?? {}) as Record<string, unknown>;
-  const rawColumns = Array.isArray(cfg.columns) ? cfg.columns : [];
-  const rawRows = Array.isArray(cfg.rows) ? cfg.rows : [];
-  const publishMode = (typeof cfg.publishMode === 'string'
-    ? cfg.publishMode
-    : 'sum') as 'sum' | 'avg' | 'count' | 'last';
-
-  type Col = { id: string; label: string; format: 'rubles' | 'number' | 'percent' | 'text'; publish?: boolean };
-  const columns: Col[] = rawColumns
-    .filter((c): c is Record<string, unknown> => typeof c === 'object' && c !== null)
-    .map((c) => ({
-      id: String(c.id ?? ''),
-      label: typeof c.label === 'string' ? c.label : '',
-      format: (c.format === 'number' || c.format === 'percent' || c.format === 'text'
-        ? c.format
-        : 'rubles') as Col['format'],
-      publish: c.publish !== false,
-    }))
-    .filter((c) => c.id);
-
-  type Row = { id: string; label: string; cells: Record<string, { v: number | string | null; ref?: string; isMoney?: boolean } | undefined> };
-  const rows: Row[] = rawRows
-    .filter((r): r is Record<string, unknown> => typeof r === 'object' && r !== null)
-    .map((r) => {
-      const cells: Row['cells'] = {};
-      const rawCells = (r.cells ?? {}) as Record<string, unknown>;
-      for (const [k, v] of Object.entries(rawCells)) {
-        if (typeof v !== 'object' || v === null) continue;
-        const cv = v as Record<string, unknown>;
-        cells[k] = {
-          v: (typeof cv.v === 'number' || typeof cv.v === 'string' ? cv.v : null) as number | string | null,
-          ref: typeof cv.ref === 'string' ? cv.ref : undefined,
-          isMoney: typeof cv.isMoney === 'boolean' ? cv.isMoney : undefined,
-        };
-      }
-      return {
-        id: String(r.id ?? ''),
-        label: typeof r.label === 'string' ? r.label : '',
-        cells,
-      };
-    })
-    .filter((r) => r.id);
-
-  const ctx: CustomDataEvalContext = {
-    rows: rows.map((r) => ({ id: r.id, label: r.label, cells: r.cells })),
-    columns: columns.map((c) => ({ id: c.id, label: c.label, format: c.format })),
-    liveValues: {},
-    moneyRefs: {},
-  };
-  const cache = evaluateCustomDataCells(ctx);
-
-  function aggregate(colIdx: number, mode: typeof publishMode): number {
-    const nums: number[] = [];
-    for (let r = 0; r < rows.length; r++) {
-      const res = cache.get(customDataCellAddress(r, colIdx));
-      if (!res) continue;
-      const n = customDataResultAsNumber(res);
-      if (n !== null) nums.push(n);
-    }
-    if (nums.length === 0) return 0;
-    if (mode === 'sum') return nums.reduce((a, b) => a + b, 0);
-    if (mode === 'avg') return nums.reduce((a, b) => a + b, 0) / nums.length;
-    if (mode === 'count') return nums.length;
-    if (mode === 'last') return nums[nums.length - 1];
-    return 0;
-  }
-
-  const publishColIdx = columns.findIndex((c) => c.id === cfg.publishColumnId);
-  const primaryIdx = publishColIdx >= 0 ? publishColIdx : columns.findIndex((c) => c.publish);
-  const primaryColumn = primaryIdx >= 0 ? columns[primaryIdx] : columns[0];
-  const primaryValue = primaryColumn ? aggregate(primaryIdx >= 0 ? primaryIdx : 0, publishMode) : 0;
-  const primaryIsMoney = primaryColumn?.format === 'rubles';
-
-  const fields: SourceField[] = [
-    {
-      name: 'value',
-      label: primaryColumn?.label ? `Итог: ${primaryColumn.label}` : 'Значение',
-      value: primaryValue,
-      format: primaryIsMoney ? 'money' : primaryColumn?.format === 'percent' ? 'number' : 'number',
-    },
-    { name: 'count', label: 'Количество строк', value: rows.length, format: 'number' },
-  ];
-  const publishedCols: Array<{ col: (typeof columns)[0]; cIdx: number }> = [];
-  for (let cIdx = 0; cIdx < columns.length; cIdx++) {
-    const col = columns[cIdx];
-    if (!col.publish) continue;
-    const v = aggregate(cIdx, publishMode);
-    fields.push({
-      name: col.id,
-      label: col.label || col.id,
-      value: v,
-      format: col.format === 'rubles' ? 'money' : col.format === 'text' ? 'text' : 'number',
-    });
-    publishedCols.push({ col, cIdx });
-  }
-
-  // Per-cell fields exposed with group: 'Ячейки' for collapsible section in picker.
-  // Only for tables with <= 200 cells to avoid heavy payloads.
-  const totalCells = rows.length * publishedCols.length;
-  if (totalCells > 0 && totalCells <= 200) {
-    for (let rIdx = 0; rIdx < rows.length; rIdx++) {
-      const row = rows[rIdx];
-      for (const { col, cIdx } of publishedCols) {
-        const result = cache.get(customDataCellAddress(rIdx, cIdx));
-        const n = result !== undefined ? customDataResultAsNumber(result) : null;
-        fields.push({
-          name: `${row.id}.${col.id}`,
-          label: `${row.label} · ${col.label || col.id}`,
-          value: n,
-          format: col.format === 'rubles' ? 'money' : col.format === 'text' ? 'text' : 'number',
-          group: 'Ячейки',
-        });
-      }
-    }
-  }
-
-  return fields;
-}
-
 async function fieldsForBlock(
   block: BlockInstance,
   tenantId: string,
@@ -728,39 +405,6 @@ async function fieldsForBlock(
       { name: 'count', label: 'Количество операций', value: result.count },
     ];
   }
-  if (block.type === 'custom.data') {
-    // v0.18.26: server-side evaluator с поддержкой формул (A1 / [row].col).
-    // @blockId.field refs резолвить здесь нельзя (нет live-context), но
-    // литералы / cross-cell формулы / диапазоны / агрегаты считаются полно.
-    return computeCustomDataFields(block);
-  }
-  if (block.type === 'sheet') {
-    const evaluated = evaluateSheetCells(block);
-    const nums = Array.from(evaluated.values.values())
-      .map((value) => typeof value === 'number' ? value : parseSheetNumber(String(value)))
-      .filter((value): value is number => value !== null);
-    const sum = nums.reduce((acc, v) => acc + v, 0);
-    const cellFields = Array.from(evaluated.values.entries()).map(([addr, value]) => ({
-      name: addr,
-      label: addr,
-      value,
-      format: evaluated.moneyCells.has(addr) ? 'money' as const : 'number' as const,
-    }));
-    return [
-      { name: 'value', label: 'Сумма', value: sum, format: evaluated.moneyCells.size > 0 ? 'money' : 'number' },
-      { name: 'sum', label: 'Сумма', value: sum, format: evaluated.moneyCells.size > 0 ? 'money' : 'number' },
-      { name: 'count', label: 'Числовые ячейки', value: nums.length },
-      ...cellFields,
-    ];
-  }
-  if (block.type === 'excel.cell') {
-    const raw = typeof block.config?.value === 'string' ? block.config.value : '';
-    const value = parseSheetNumber(raw);
-    return [
-      { name: 'value', label: 'Значение', value },
-      { name: 'raw', label: 'Формула/текст', value: raw },
-    ];
-  }
   if (block.type === 'unit.ozon-calculator' || block.type === 'unit.yandex-calculator') {
     const inputs = (block.config?.inputs ?? {}) as Record<string, unknown>;
     const price = Number(inputs.price ?? inputs.sellerPrice ?? 0);
@@ -795,304 +439,81 @@ async function fieldsForBlock(
       { name: 'lossCount', label: 'Убыточных', value: null, format: 'number' },
     ];
   }
-  if (block.type === 'unit.ozon-analytics') {
-    // Серверный расчёт агрегатов аналитики — реальные значения для cross-block picker.
-    // Синхронизировано с useBlockValuePublisher в unit-ozon-analytics.tsx.
-    const cfg = OzonAnalyticsBlockConfigSchema.safeParse(block.config ?? {});
-    const parsed = cfg.success ? cfg.data : OzonAnalyticsBlockConfigSchema.parse({});
-    try {
-      const t = await getOzonAnalyticsTotals(
-        tenantId,
-        parsed.accountId,
-        parsed.periodPreset,
-        parsed.customFrom,
-        parsed.customTo,
-        { includePrevious: true },
-      );
+  if (block.type.startsWith('unit.ozon-')) {
+    const config = block.config ?? {};
+    const accountId = typeof config.accountId === 'string' ? config.accountId : null;
+    const selected = parsePeriodValue({
+      preset: config.periodPreset, customFrom: config.customFrom, customTo: config.customTo,
+    }, 400);
+    const range = selected ? resolveOzonQueryPeriod(selected.preset, selected.customFrom, selected.customTo) : null;
+    const period = validSalesRequest(range, accountId) ? range : null;
+    const kind = block.type.slice('unit.ozon-'.length);
+    if (kind === 'analytics') {
+      // Unlike the overview, an unconfigured product block never selects all shops.
+      const cfg = OzonAnalyticsBlockConfigSchema.safeParse(config);
+      const report = cfg.success && accountId && period
+        ? await getProductAnalytics(tenantId, accountId, period, true).catch(() => null) : null;
+      return productFields(report);
+    }
+    if (kind === 'kpi' || kind === 'chart') {
+      try {
+        if (!period) throw new Error('Invalid period');
+        const [current, previous] = await Promise.all([
+          getAggregateForRange({ tenantId, accountId, ...period }),
+          kind === 'kpi' ? getAggregateForRange({ tenantId, accountId,
+            ...comparisonPeriod(period, String(config.compareMode ?? 'previous')),
+          }) : undefined,
+        ]);
+        return overviewFields(current, previous);
+      } catch {
+        return overviewFields(null, kind === 'kpi' ? null : undefined);
+      }
+    }
+    if (kind === 'campaigns' || kind === 'top-ads' || kind === 'search-phrases') {
+      const type: AdKind = kind;
+      const values = period ? await getOzonAdValues(type, tenantId, accountId, period).catch(() => null) : null;
+      return adFields(type).map((field) => ({ ...field, value: values?.[field.name] ?? null }));
+    }
+    if (kind === 'abc') return abcFields(period ? await getOzonAbc(tenantId, accountId, period).catch(() => null) : null);
+    if (kind === 'stock-clusters') {
+      const t = await getOzonStockByTypeTotals(tenantId, accountId).catch(() => null);
       return [
-        { name: 'value', label: 'Оплаты покупателей', value: t.hasPaymentsData ? Math.round(t.revenueRub * 100) : null, format: 'money' },
-        { name: 'revenue', label: 'Оплаты покупателей', value: t.hasPaymentsData ? Math.round(t.revenueRub * 100) : null, format: 'money' },
-        { name: 'ads', label: 'Реклама / период', value: Math.round(t.adsRub * 100), format: 'money' },
-        { name: 'soldUnits', label: 'Продано, шт.', value: t.hasPaymentsData ? t.soldUnits : null, format: 'number' },
-        { name: 'refundsRub', label: 'Возвраты покупателям', value: t.hasPaymentsData ? Math.round(t.refundsRub * 100) : null, format: 'money' },
-        { name: 'totalCostRub', label: 'Себестоимость проданного', value: t.totalCostRub, format: 'money' },
-        { name: 'totalProfitRub', label: 'Прибыль (расчёт не подключён)', value: t.totalProfitRub, format: 'money' },
-        { name: 'drr', label: 'ДРР %', value: t.drrPct !== null ? Math.round(t.drrPct * 10) / 10 : null, format: 'number' },
-        { name: 'orders', label: 'Активные заказы', value: t.delivered, format: 'number' },
-        { name: 'cancelled', label: 'Заказы отменено', value: t.cancelled, format: 'number' },
-        { name: 'returned', label: 'Заказы возврат', value: t.returned, format: 'number' },
-        { name: 'qtyDelivered', label: 'Товаров в заказах', value: t.qtyDelivered, format: 'number' },
-        { name: 'productsWithSales', label: 'Товары с продажами', value: t.productsWithSales, format: 'number' },
-        { name: 'rowsCount', label: 'Всего товаров', value: t.rowsCount, format: 'number' },
-        { name: 'stockTotal', label: 'Остатки (шт)', value: t.stockTotal, format: 'number' },
-        { name: 'avgBuyoutPct', label: 'Средний выкуп %', value: t.avgBuyoutPct, format: 'number' },
-        // --- Top-1 SKU метрики ---
-        { name: 'top1Revenue', label: 'Выручка топ-1 SKU', value: Math.round(t.top1Revenue * 100), format: 'money' },
-        { name: 'top1Article', label: 'Артикул топ-1 SKU', value: t.top1Article ?? '', format: 'text' },
-        { name: 'top1Name', label: 'Название топ-1 SKU', value: t.top1Name ?? '', format: 'text' },
-        { name: 'top1Drr', label: 'ДРР топ-1 SKU %', value: t.top1Drr, format: 'number' },
-        { name: 'top1Ads', label: 'Реклама топ-1 SKU', value: Math.round(t.top1Ads * 100), format: 'money' },
-        { name: 'avgDrr', label: 'Средний ДРР по SKU %', value: t.avgDrr, format: 'number' },
-        { name: 'maxDrr', label: 'Максимальный ДРР %', value: t.maxDrr, format: 'number' },
-        { name: 'totalStockValueRub', label: 'Стоимость остатков', value: Math.round(t.totalStockValueRub * 100), format: 'money' },
-        // --- Previous period (для δ-бейджей) ---
-        { name: 'revenuePrev', label: 'Оплаты за прошлый период', value: t.revenuePrev !== null ? Math.round(t.revenuePrev * 100) : null, format: 'money' },
-        { name: 'adsPrev', label: 'Реклама / прошлый период', value: t.adsPrev !== null ? Math.round(t.adsPrev * 100) : null, format: 'money' },
-        { name: 'ordersPrev', label: 'Заказы / прошлый период', value: t.ordersPrev, format: 'number' },
-        { name: 'deltaRevenuePct', label: 'Δ Выручка %', value: t.deltaRevenuePct, format: 'number' },
-        { name: 'deltaAdsPct', label: 'Δ Реклама %', value: t.deltaAdsPct, format: 'number' },
-        { name: 'deltaOrdersPct', label: 'Δ Заказы %', value: t.deltaOrdersPct, format: 'number' },
-      ];
-    } catch (e) {
-      console.error('[blocks/sources] ozon-analytics totals failed:', e);
-      return [
-        { name: 'value', label: 'Оплаты покупателей', value: null, format: 'money' },
-        { name: 'revenue', label: 'Оплаты покупателей', value: null, format: 'money' },
-        { name: 'ads', label: 'Реклама / период', value: null, format: 'money' },
-        { name: 'drr', label: 'ДРР %', value: null, format: 'number' },
-        { name: 'orders', label: 'Активные заказы', value: null, format: 'number' },
-        { name: 'productsWithSales', label: 'Товары с продажами', value: null, format: 'number' },
+        { name: 'value', label: 'В наличии (шт.)', value: t?.totalStock ?? null, format: 'number' },
+        { name: 'totalStock', label: 'В наличии (шт.)', value: t?.totalStock ?? null, format: 'number' },
+        { name: 'rowsCount', label: 'Типов склада с остатком', value: t?.rowsCount ?? null, format: 'number' },
       ];
     }
-  }
-  if (block.type === 'unit.ozon-kpi') {
-    // Сервер берёт те же агрегаты, что и Аналитика — они источник правды для
-    // выручки/рекламы/заказов. KPI-блок имеет свой compare-period (для δ-бейджей)
-    // и AOV/CPO, которые мы выводим из revenue/orders/ads — без отдельного SQL.
-    const cfg = block.config ?? {};
-    const accountId = typeof cfg.accountId === 'string' ? cfg.accountId : null;
-    const periodPreset = (typeof cfg.periodPreset === 'string'
-      ? cfg.periodPreset
-      : '7d') as Parameters<typeof getOzonAnalyticsTotals>[2];
-    const customFrom = typeof cfg.customFrom === 'string' ? cfg.customFrom : null;
-    const customTo = typeof cfg.customTo === 'string' ? cfg.customTo : null;
-    try {
-      const t = await getOzonAnalyticsTotals(tenantId, accountId, periodPreset, customFrom, customTo, {
-        includePrevious: true, countUnits: true,
+    if (kind === 'warehouse-clusters') {
+      const t = await getOzonClusterStocksTotals(tenantId, accountId, config.source, period, config.groupBy).catch(() => null);
+      return [
+        { name: 'value', label: 'Всего с ожидаемым (шт.)', value: t?.totalStock ?? null, format: 'number' },
+        { name: 'totalStock', label: 'Всего с ожидаемым (шт.)', value: t?.totalStock ?? null, format: 'number' },
+        { name: 'freeStock', label: 'Свободно (шт.)', value: t?.freeStock ?? null, format: 'number' },
+        { name: 'reservedStock', label: 'В резерве (шт.)', value: t?.reservedStock ?? null, format: 'number' },
+        { name: 'promisedStock', label: 'Ожидается (шт.)', value: t?.promisedStock ?? null, format: 'number' },
+        { name: 'skuCount', label: 'SKU', value: t?.skuCount ?? null, format: 'number' },
+        { name: 'ordersInPeriod', label: 'Отправления по дате создания', value: t?.ordersInPeriod ?? null, format: 'number' },
+        { name: 'revenueInPeriod', label: 'Сумма заказов по дате создания (МСК)', value: t?.revenueInPeriod ?? null, format: 'money' },
+        { name: 'clustersCount', label: 'Строк кластеров', value: t?.clustersCount ?? null, format: 'number' },
+        { name: 'warehousesCount', label: 'Складов', value: t?.warehousesCount ?? null, format: 'number' },
+      ];
+    }
+    if (kind === 'data-health') {
+      const report = await dataHealth(tenantId, accountId).catch(() => null);
+      const values: Record<string, number | string | null> = healthValues(report?.accounts ?? []);
+      return healthLabels.split(',').map((s) => {
+        const [name, label] = s.split('=');
+        return { name, label, value: values[name] ?? null, format: /Status|Message/.test(name) ? 'text' : 'number' };
       });
-      const aov = t.soldUnits > 0 ? Math.round((t.revenueRub / t.soldUnits) * 100) : null;
-      const cpo = t.comparable && t.soldUnits > 0 && t.adsSource !== 'none'
-        ? Math.round((t.adsRub / t.soldUnits) * 100)
-        : null;
+    }
+    if (kind === 'ai-insights') {
+      // Reports are per-user and generated only by an explicit request. Never initiate one in a picker.
       return [
-        { name: 'value', label: 'Оплаты покупателей', value: t.hasPaymentsData ? Math.round(t.revenueRub * 100) : null, format: 'money' },
-        { name: 'revenue', label: 'Оплаты покупателей', value: t.hasPaymentsData ? Math.round(t.revenueRub * 100) : null, format: 'money' },
-        { name: 'orders', label: 'Продано, шт.', value: t.hasPaymentsData ? t.soldUnits : null, format: 'number' },
-        { name: 'ads', label: 'Расход на рекламу', value: Math.round(t.adsRub * 100), format: 'money' },
-        { name: 'drr', label: 'ДРР %', value: t.drrPct !== null ? Math.round(t.drrPct * 10) / 10 : null, format: 'number' },
-        { name: 'aov', label: 'Средняя цена покупки', value: aov, format: 'money' },
-        { name: 'cpo', label: 'Реклама на штуку', value: cpo, format: 'money' },
-        // --- Previous period (для δ-бейджей в модалке) ---
-        { name: 'revenuePrev', label: 'Оплаты за прошлый период', value: t.revenuePrev !== null ? Math.round(t.revenuePrev * 100) : null, format: 'money' },
-        { name: 'ordersPrev', label: 'Продано за прошлый период, шт.', value: t.ordersPrev, format: 'number' },
-        { name: 'adsPrev', label: 'Реклама / прошлый период', value: t.adsPrev !== null ? Math.round(t.adsPrev * 100) : null, format: 'money' },
-        { name: 'deltaRevenuePct', label: 'Δ Выручка %', value: t.deltaRevenuePct, format: 'number' },
-        { name: 'deltaOrdersPct', label: 'Δ Продано, шт. %', value: t.deltaOrdersPct, format: 'number' },
-        { name: 'deltaAdsPct', label: 'Δ Реклама %', value: t.deltaAdsPct, format: 'number' },
-      ];
-    } catch (e) {
-      console.error('[blocks/sources] ozon-kpi totals failed:', e);
-      return [
-        { name: 'value', label: 'Оплаты покупателей', value: null, format: 'money' },
-        { name: 'revenue', label: 'Оплаты покупателей', value: null, format: 'money' },
-        { name: 'orders', label: 'Продано, шт.', value: null, format: 'number' },
-        { name: 'ads', label: 'Расход на рекламу', value: null, format: 'money' },
-        { name: 'drr', label: 'ДРР %', value: null, format: 'number' },
-        { name: 'aov', label: 'Средняя цена покупки', value: null, format: 'money' },
-        { name: 'cpo', label: 'Реклама на штуку', value: null, format: 'money' },
+        { name: 'value', label: 'Выводов', value: null, format: 'number' },
+        { name: 'criticalCount', label: 'Критических', value: null, format: 'number' },
+        { name: 'aiReports', label: 'Отчётов ИИ', value: null, format: 'number' },
       ];
     }
-  }
-  if (block.type === 'unit.ozon-chart') {
-    // У Dynamics-блока поля publisher: value (revenue в копейках, *100),
-    // revenue/ads/orders/drr. Серверно — те же агрегаты что и аналитика.
-    const cfg = block.config ?? {};
-    const accountId = typeof cfg.accountId === 'string' ? cfg.accountId : null;
-    const periodPreset = (typeof cfg.periodPreset === 'string'
-      ? cfg.periodPreset
-      : '30d') as Parameters<typeof getOzonAnalyticsTotals>[2];
-    const customFrom = typeof cfg.customFrom === 'string' ? cfg.customFrom : null;
-    const customTo = typeof cfg.customTo === 'string' ? cfg.customTo : null;
-    try {
-      const t = await getOzonAnalyticsTotals(tenantId, accountId, periodPreset, customFrom, customTo, { excludeToday: true });
-      return [
-        { name: 'value', label: 'Оплаты покупателей', value: t.hasPaymentsData ? Math.round(t.revenueRub * 100) : null, format: 'money' },
-        { name: 'revenue', label: 'Оплаты покупателей', value: t.hasPaymentsData ? Math.round(t.revenueRub * 100) : null, format: 'money' },
-        { name: 'ads', label: 'Реклама / период', value: Math.round(t.adsRub * 100), format: 'money' },
-        { name: 'orders', label: 'Продано, шт.', value: t.hasPaymentsData ? t.soldUnits : null, format: 'number' },
-        { name: 'drr', label: 'ДРР %', value: t.drrPct !== null ? Math.round(t.drrPct * 10) / 10 : null, format: 'number' },
-      ];
-    } catch (e) {
-      console.error('[blocks/sources] ozon-chart totals failed:', e);
-      return [
-        { name: 'value', label: 'Оплаты покупателей', value: null, format: 'money' },
-        { name: 'revenue', label: 'Оплаты покупателей', value: null, format: 'money' },
-        { name: 'ads', label: 'Реклама / период', value: null, format: 'money' },
-        { name: 'orders', label: 'Продано, шт.', value: null, format: 'number' },
-        { name: 'drr', label: 'ДРР %', value: null, format: 'number' },
-      ];
-    }
-  }
-  if (block.type === 'unit.ozon-top-ads') {
-    // Поля синхронизированы с useBlockValuePublisher в unit-ozon-top-ads.tsx.
-    return [
-      { name: 'value', label: 'Расход на рекламу', value: null, format: 'money' },
-      { name: 'totalExpenseRub', label: 'Расход на рекламу', value: null, format: 'money' },
-      { name: 'totalOrders', label: 'Заказы', value: null, format: 'number' },
-      { name: 'totalClicks', label: 'Клики', value: null, format: 'number' },
-      { name: 'totalViews', label: 'Показы', value: null, format: 'number' },
-      { name: 'avgDrrPct', label: 'Средний ДРР %', value: null, format: 'number' },
-      { name: 'rowCount', label: 'Товаров в топе', value: null, format: 'number' },
-    ];
-  }
-  if (block.type === 'unit.ozon-stock-clusters') {
-    const cfg = block.config ?? {};
-    const accountId = typeof cfg.accountId === 'string' ? cfg.accountId : null;
-    try {
-      const t = await getOzonClusterStocksTotals(tenantId, accountId);
-      return [
-        { name: 'value', label: 'Всего остатков (шт)', value: t.totalStock, format: 'number' },
-        { name: 'totalStock', label: 'Всего остатков (шт)', value: t.totalStock, format: 'number' },
-        { name: 'rowsCount', label: 'Типов склада', value: t.skuCount, format: 'number' },
-      ];
-    } catch (e) {
-      console.error('[blocks/sources] ozon-stock-clusters totals failed:', e);
-      return [
-        { name: 'value', label: 'Всего остатков (шт)', value: null, format: 'number' },
-        { name: 'totalStock', label: 'Всего остатков (шт)', value: null, format: 'number' },
-        { name: 'rowsCount', label: 'Типов склада', value: null, format: 'number' },
-      ];
-    }
-  }
-  if (block.type === 'unit.ozon-warehouse-clusters') {
-    const cfg = block.config ?? {};
-    const accountId = typeof cfg.accountId === 'string' ? cfg.accountId : null;
-    try {
-      const t = await getOzonClusterStocksTotals(tenantId, accountId);
-      return [
-        { name: 'value', label: 'Всего остатков (шт)', value: t.totalStock, format: 'number' },
-        { name: 'totalStock', label: 'Всего остатков (шт)', value: t.totalStock, format: 'number' },
-        { name: 'freeStock', label: 'Свободно (шт)', value: t.freeStock, format: 'number' },
-        { name: 'reservedStock', label: 'В резерве (шт)', value: t.reservedStock, format: 'number' },
-        { name: 'promisedStock', label: 'Ожидается (шт)', value: t.promisedStock, format: 'number' },
-        { name: 'skuCount', label: 'SKU', value: t.skuCount, format: 'number' },
-        // ordersInPeriod/revenueInPeriod зависят от периода блока — в модалке
-        // показываем null (значения будут от run-time publisher на клиенте).
-        { name: 'ordersInPeriod', label: 'Заказов / период', value: null, format: 'number' },
-        { name: 'revenueInPeriod', label: 'Оплаты покупателей', value: null, format: 'money' },
-        { name: 'clustersCount', label: 'Кластеров', value: t.clustersCount, format: 'number' },
-        // Считается только в разрезе «Склады» (groupBy=warehouse) и зависит от
-        // периода — как ordersInPeriod, значение приходит от run-time publisher.
-        { name: 'warehousesCount', label: 'Складов', value: null, format: 'number' },
-      ];
-    } catch (e) {
-      console.error('[blocks/sources] ozon-warehouse-clusters totals failed:', e);
-      return [
-        { name: 'value', label: 'Всего остатков (шт)', value: null, format: 'number' },
-        { name: 'totalStock', label: 'Всего остатков (шт)', value: null, format: 'number' },
-        { name: 'freeStock', label: 'Свободно (шт)', value: null, format: 'number' },
-        { name: 'reservedStock', label: 'В резерве (шт)', value: null, format: 'number' },
-        { name: 'promisedStock', label: 'Ожидается (шт)', value: null, format: 'number' },
-        { name: 'skuCount', label: 'SKU', value: null, format: 'number' },
-        { name: 'ordersInPeriod', label: 'Заказов / период', value: null, format: 'number' },
-        { name: 'revenueInPeriod', label: 'Оплаты покупателей', value: null, format: 'money' },
-        { name: 'clustersCount', label: 'Кластеров', value: null, format: 'number' },
-        { name: 'warehousesCount', label: 'Складов', value: null, format: 'number' },
-      ];
-    }
-  }
-  if (block.type === 'unit.ozon-search-phrases') {
-    const cfg = block.config ?? {};
-    const accountId = typeof cfg.accountId === 'string' ? cfg.accountId : null;
-    const periodPreset = (typeof cfg.periodPreset === 'string'
-      ? cfg.periodPreset
-      : '30d') as Parameters<typeof getOzonSearchPhrasesTotals>[2];
-    const customFrom = typeof cfg.customFrom === 'string' ? cfg.customFrom : null;
-    const customTo = typeof cfg.customTo === 'string' ? cfg.customTo : null;
-    try {
-      const t = await getOzonSearchPhrasesTotals(tenantId, accountId, periodPreset, customFrom, customTo);
-      return [
-        { name: 'value', label: 'Фраз', value: t.phrasesCount, format: 'number' },
-        { name: 'phrasesCount', label: 'Количество фраз', value: t.phrasesCount, format: 'number' },
-        { name: 'totalExpenseRub', label: 'Расход на рекламу', value: Math.round(t.totalExpenseRub * 100), format: 'money' },
-        { name: 'totalOrders', label: 'Заказы', value: t.totalOrders, format: 'number' },
-        { name: 'totalClicks', label: 'Клики', value: t.totalClicks, format: 'number' },
-        { name: 'totalViews', label: 'Показы', value: t.totalViews, format: 'number' },
-        { name: 'avgCtrPct', label: 'Средний CTR %', value: t.avgCtrPct, format: 'number' },
-      ];
-    } catch (e) {
-      console.error('[blocks/sources] ozon-search-phrases totals failed:', e);
-      return [
-        { name: 'value', label: 'Фраз', value: null, format: 'number' },
-        { name: 'phrasesCount', label: 'Количество фраз', value: null, format: 'number' },
-        { name: 'totalExpenseRub', label: 'Расход на рекламу', value: null, format: 'money' },
-        { name: 'totalOrders', label: 'Заказы', value: null, format: 'number' },
-        { name: 'totalClicks', label: 'Клики', value: null, format: 'number' },
-        { name: 'totalViews', label: 'Показы', value: null, format: 'number' },
-        { name: 'avgCtrPct', label: 'Средний CTR %', value: null, format: 'number' },
-      ];
-    }
-  }
-  if (block.type === 'unit.ozon-campaigns') {
-    const cfg = block.config ?? {};
-    const accountId = typeof cfg.accountId === 'string' ? cfg.accountId : null;
-    const periodPreset = (typeof cfg.periodPreset === 'string'
-      ? cfg.periodPreset
-      : '30d') as Parameters<typeof getOzonCampaignsTotals>[2];
-    const customFrom = typeof cfg.customFrom === 'string' ? cfg.customFrom : null;
-    const customTo = typeof cfg.customTo === 'string' ? cfg.customTo : null;
-    try {
-      const t = await getOzonCampaignsTotals(tenantId, accountId, periodPreset, customFrom, customTo);
-      return [
-        { name: 'value', label: 'Кампаний', value: t.campaignsCount, format: 'number' },
-        { name: 'campaignsCount', label: 'Кампаний всего', value: t.campaignsCount, format: 'number' },
-        { name: 'activeCampaignsCount', label: 'Активных', value: t.activeCampaignsCount, format: 'number' },
-        { name: 'totalExpenseRub', label: 'Расход на рекламу', value: Math.round(t.totalExpenseRub * 100), format: 'money' },
-        { name: 'totalOrders', label: 'Заказы', value: t.totalOrders, format: 'number' },
-        { name: 'totalOrdersRub', label: 'Выручка с рекламы', value: Math.round(t.totalOrdersRub * 100), format: 'money' },
-        { name: 'avgDrrPct', label: 'Средний ДРР %', value: t.avgDrrPct, format: 'number' },
-      ];
-    } catch (e) {
-      console.error('[blocks/sources] ozon-campaigns totals failed:', e);
-      return [
-        { name: 'value', label: 'Кампаний', value: null, format: 'number' },
-        { name: 'campaignsCount', label: 'Кампаний всего', value: null, format: 'number' },
-        { name: 'activeCampaignsCount', label: 'Активных', value: null, format: 'number' },
-        { name: 'totalExpenseRub', label: 'Расход на рекламу', value: null, format: 'money' },
-        { name: 'totalOrders', label: 'Заказы', value: null, format: 'number' },
-        { name: 'totalOrdersRub', label: 'Выручка с рекламы', value: null, format: 'money' },
-        { name: 'avgDrrPct', label: 'Средний ДРР %', value: null, format: 'number' },
-      ];
-    }
-  }
-  if (block.type === 'unit.ozon-data-health') {
-    // Синхронизированы с useBlockValuePublisher в unit-ozon-data-health.tsx.
-    return [
-      { name: 'value', label: 'Seller API OK', value: null, format: 'number' },
-      { name: 'sellerOk', label: 'Seller API OK', value: null, format: 'number' },
-      { name: 'perfOk', label: 'Performance API OK', value: null, format: 'number' },
-      { name: 'perfConnected', label: 'Performance API подключён', value: null, format: 'number' },
-      { name: 'sellerHoursSinceSync', label: 'Часов с прошлого Seller sync', value: null, format: 'number' },
-      { name: 'stale', label: 'Данные устарели (>24ч)', value: null, format: 'number' },
-      { name: 'sellerLastSyncStatus', label: 'Статус Seller sync', value: null, format: 'text' },
-      { name: 'perfStatus', label: 'Статус Performance sync', value: null, format: 'text' },
-      { name: 'sellerErrorMessage', label: 'Ошибка Seller API', value: null, format: 'text' },
-      { name: 'perfErrorMessage', label: 'Ошибка Performance API', value: null, format: 'text' },
-    ];
-  }
-  if (block.type === 'unit.ozon-abc') {
-    return [
-      { name: 'value', label: 'Группа A (SKU)', value: null, format: 'number' },
-      { name: 'aRevenue', label: 'Выручка группы A', value: null, format: 'money' },
-      { name: 'bRevenue', label: 'Выручка группы B', value: null, format: 'money' },
-      { name: 'cRevenue', label: 'Выручка группы C', value: null, format: 'money' },
-    ];
-  }
-  if (block.type === 'unit.ozon-ai-insights') {
-    return [
-      { name: 'value', label: 'Инсайтов', value: null, format: 'number' },
-      { name: 'criticalCount', label: 'Критических', value: null, format: 'number' },
-    ];
   }
   if (block.type === 'unit.my-store-table') {
     const rows = Array.isArray(block.config?.rows) ? (block.config.rows as Array<Record<string, unknown>>) : [];
@@ -1327,14 +748,13 @@ async function fieldsForBlock(
   ];
 }
 
-export async function GET() {
+export async function GET(req: Request) {
   try {
-    const session = await auth();
-    if (!session?.tenantId || !session.userId) {
-      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-    }
-    const tenantId = session.tenantId;
-    const userId = session.userId;
+    const tenant = await requireTenantRoute();
+    if (!tenant.ok) return tenant.response;
+    const selectPeriod = dashboardPeriodSelector(new URL(req.url).search, OZON_DASHBOARD);
+    if (!selectPeriod) return NextResponse.json({ ok: false, error: 'Некорректный период Ozon.' }, { status: 400 });
+    const { tenantId, userId } = tenant.ctx;
 
     // Изоляция кабинетов: источники — только страницы АКТИВНОГО воркспейса
     // (+ ОБЩИЕ 'board-*' из default-кабинета). Cross-workspace @-ссылки запрещены.
@@ -1386,8 +806,8 @@ export async function GET() {
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
     const [monthlySummary, currencyRatesList] = await Promise.all([
       getCashflowSummary(tenantId, monthStart),
-      getCurrencyRates().catch((error) => {
-        console.error('[blocks/sources] currency rates load failed:', error);
+      getCurrencyRates().catch(() => {
+        console.error('[blocks/sources] Currency rates unavailable');
         return [] as CurrencyRate[];
       }),
     ]);
@@ -1398,6 +818,7 @@ export async function GET() {
     // на них по refs `@__virtual:cashflow.kpi.{metric}.{field}`.
     const virtualPage = await buildVirtualCashflowPage(tenantId);
 
+    const formulas = new Map<SourceBlock, Record<string, unknown>>();
     const pages = await Promise.all(pageKeys.map(async (pageKey) => {
       const pageScope = pageWorkspaceScope(scope, pageKey);
       const layout = await loadLayout({
@@ -1407,11 +828,16 @@ export async function GET() {
         workspaceId: pageScope.workspaceId,
         workspaceTemplate: pageScope.template,
       });
-      const blocks = await Promise.all(layout.blocks.map(async (block) => {
+      const blocks = await Promise.all(layout.blocks.map(async (original) => {
+        const block = { ...original, config: effectiveOzonConfig(
+          original.type, original.config ?? {}, selectPeriod(pageKey),
+        ) };
         const meta = typeMeta(block.type);
         const label = titleOf(block);
         const pLabel = pageLabel(pageKey, customLabels);
-        const fields = await fieldsForBlock(block, tenantId, monthlySummary, currencyRatesByCode);
+        const deferred = block.type === 'sheet' || block.type === 'excel.cell' ||
+          block.type === 'custom.data' || block.type === 'computed.sum';
+        const fields = deferred ? [] : await fieldsForBlock(block, tenantId, monthlySummary, currencyRatesByCode);
         const allFields: SourceField[] = [
           ...fields,
           { name: 'label', label: 'Название', value: label },
@@ -1422,7 +848,7 @@ export async function GET() {
         if (block.type.startsWith('unit.ozon-')) {
           decorateOzonGroups(allFields);
         }
-        return {
+        const source = {
           blockId: block.id,
           pageKey,
           pageLabel: pLabel,
@@ -1440,6 +866,9 @@ export async function GET() {
           }),
           periodKey: block.type.startsWith('unit.ozon-') ? computePeriodKey(block.config) : null,
         } satisfies SourceBlock;
+        if (deferred) formulas.set(source, block.type === 'computed.sum'
+          ? { ...block.config, dependencies: block.dependencies } : block.config);
+        return source;
       }));
       // Сортировка: по категории (CATEGORY_ORDER), потом по label.
       blocks.sort((a, b) => {
@@ -1450,9 +879,12 @@ export async function GET() {
       return { pageKey, pageLabel: pageLabel(pageKey, customLabels), blocks };
     }));
 
-    return NextResponse.json({ ok: true, pages: [virtualPage, ...pages] });
-  } catch (error) {
-    console.error('[api/blocks/sources] GET failed:', error);
+    const allPages = [virtualPage, ...pages];
+    const calculated = formulaSourceFields(allPages.flatMap((page) => page.blocks), formulas);
+    for (const [source, fields] of calculated) source.fields.unshift(...fields);
+    return NextResponse.json({ ok: true, pages: allPages }, { headers: { 'Cache-Control': 'private, no-store' } });
+  } catch {
+    console.error('[api/blocks/sources] GET failed');
     return NextResponse.json({ ok: false, error: 'Internal error' }, { status: 500 });
   }
 }
@@ -1483,7 +915,7 @@ async function buildVirtualCashflowPage(tenantId: string): Promise<{
 
   const blocks: SourceBlock[] = await Promise.all(
     metrics.map(async ({ metric, label }) => {
-      let kpi: Awaited<ReturnType<typeof getCashflowKpi>>;
+      let kpi: Awaited<ReturnType<typeof getCashflowKpi>> | null;
       try {
         kpi = await getCashflowKpi({
           tenantId,
@@ -1491,18 +923,18 @@ async function buildVirtualCashflowPage(tenantId: string): Promise<{
           from: monthStart,
           to: monthEnd,
         });
-      } catch (e) {
-        console.error(`[blocks/sources] virtual cashflow.kpi.${metric} failed:`, e);
-        kpi = { current: 0, previous: 0, count: 0, prevCount: 0, deltaPct: null, byDay: [] };
+      } catch {
+        console.error('[blocks/sources] Cashflow data unavailable');
+        kpi = null;
       }
       const blockId = `__virtual:cashflow.kpi.${metric}`;
       const fields: SourceField[] = [
-        { name: 'value', label: 'Сумма', value: kpi.current, format: 'money' },
-        { name: 'current', label: 'Сумма за период', value: kpi.current, format: 'money' },
-        { name: 'previous', label: 'Прошлый период', value: kpi.previous, format: 'money' },
-        { name: 'count', label: 'Кол-во операций', value: kpi.count, format: 'number' },
-        { name: 'prevCount', label: 'Кол-во операций (прошл.)', value: kpi.prevCount, format: 'number' },
-        { name: 'deltaPct', label: 'Изменение %', value: kpi.deltaPct, format: 'number' },
+        { name: 'value', label: 'Сумма', value: kpi?.current ?? null, format: 'money' },
+        { name: 'current', label: 'Сумма за период', value: kpi?.current ?? null, format: 'money' },
+        { name: 'previous', label: 'Прошлый период', value: kpi?.previous ?? null, format: 'money' },
+        { name: 'count', label: 'Кол-во операций', value: kpi?.count ?? null, format: 'number' },
+        { name: 'prevCount', label: 'Кол-во операций (прошл.)', value: kpi?.prevCount ?? null, format: 'number' },
+        { name: 'deltaPct', label: 'Изменение %', value: kpi?.deltaPct ?? null, format: 'number' },
         { name: 'label', label: 'Название', value: label },
       ];
       return {

@@ -24,7 +24,7 @@ import { db } from '@/lib/db/client';
 import { ozonClusters } from '@/lib/db/schema/marketplaces';
 import { getClusterListSeller, type ClusterListItem } from '../endpoints';
 import { normalizeWarehouseName, type ClusterRef } from '../cluster-agg';
-import { runStageWithTiming, type StageContext, type StageResult } from './types';
+import { runStageWithTiming, safeStageError, type StageContext, type StageResult } from './types';
 
 const CLUSTER_TYPES = ['CLUSTER_TYPE_OZON', 'CLUSTER_TYPE_CIS'] as const;
 
@@ -42,7 +42,7 @@ export async function syncClustersStage(ctx: StageContext): Promise<StageResult>
         // CIS доступен не всем аккаунтам — 4xx здесь не должен ронять стейдж.
         warnings.push(
           `cluster/list (${clusterType}) недоступен: ${
-            e instanceof Error ? e.message : String(e)
+            safeStageError(e)
           }`,
         );
         continue;

@@ -43,6 +43,10 @@
 //       «Подсветить» (палитра), «Удалить», «Снять».
 'use client';
 
+import { useBlockSources } from '../use-block-sources';
+import { usePagePeriod } from '../page-period-context';
+import { formulaValues, linkSnapshot, linkedPagesNeeded } from '../source-values';
+
 import {
   useContext,
   useEffect,
@@ -70,7 +74,6 @@ import {
   AlertTriangle,
   Palette,
   CheckSquare,
-  Square,
   Ban,
 } from 'lucide-react';
 import { z } from 'zod';
@@ -98,7 +101,6 @@ import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Switch } from '@/components/ui/switch';
 import { KopecksRow } from '@/components/blocks/settings/primitives';
 import {
   Dialog,
@@ -120,11 +122,13 @@ import {
   useBlockValuePublisher,
 } from '../values';
 import {
+  customColumnTotal,
+  customLinkedValue,
+  customPublished,
   evaluateAllCells,
   parseNumberLoose,
   resultAsNumber,
   cellAddress,
-  type FormulaCell,
   type FormulaResult,
   type FormulaEvalContext,
 } from '../custom-data-formulas';
@@ -217,8 +221,8 @@ const ConfigSchema = z
       .array(
         z
           .object({
-            id: z.string(),
-            label: z.string().optional(),
+            id: RowSchema.shape.id,
+            label: RowSchema.shape.label.optional(),
             cells: z.record(z.string(), CellSchema).optional(),
             value: z.union([z.number(), z.string(), z.null()]).optional(),
           })
@@ -397,11 +401,7 @@ function resolveCellValue(
   liveValues: LiveValues,
 ): number | string | null {
   if (!cell) return null;
-  if (cell.ref) {
-    const live = liveValues[cell.ref];
-    if (live !== undefined && live !== null) return live;
-    return cell.v;
-  }
+  if (cell.ref) return customLinkedValue(cell.ref, { liveValues }, cell).value;
   return cell.v ?? null;
 }
 
@@ -463,23 +463,6 @@ function stringLooksNumeric(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return false;
   return parseNumberLoose(trimmed) !== null;
-}
-
-function aggregateByMode(
-  values: number[],
-  mode: Config['publishMode'],
-): number {
-  if (values.length === 0) return 0;
-  switch (mode) {
-    case 'sum':
-      return values.reduce((s, n) => s + n, 0);
-    case 'avg':
-      return values.reduce((s, n) => s + n, 0) / values.length;
-    case 'count':
-      return values.length;
-    case 'last':
-      return values[values.length - 1];
-  }
 }
 
 /**
@@ -596,25 +579,18 @@ function computeAll(
   rows: Row[],
   liveValues: LiveValues,
   mode: Config['publishMode'],
-): { cache: Map<string, FormulaResult>; aggregates: Record<string, number> } {
+): { cache: Map<string, FormulaResult>; aggregates: Record<string, number | null> } {
   const ctx = buildEvalContext(columns, rows, liveValues);
   const cache = evaluateAllCells(ctx);
 
-  const aggregates: Record<string, number> = {};
+  const aggregates: Record<string, number | null> = {};
   for (let cIdx = 0; cIdx < columns.length; cIdx++) {
     const col = columns[cIdx];
     if (col.format === 'text') {
       aggregates[col.id] = 0;
       continue;
     }
-    const numeric: number[] = [];
-    for (let rIdx = 0; rIdx < rows.length; rIdx++) {
-      const result = cache.get(cellAddress(rIdx, cIdx));
-      if (!result) continue;
-      const n = resultAsNumber(result);
-      if (n !== null) numeric.push(n);
-    }
-    aggregates[col.id] = aggregateByMode(numeric, mode);
+    aggregates[col.id] = customColumnTotal(cache, rows.length, cIdx, mode);
   }
   return { cache, aggregates };
 }
@@ -793,32 +769,10 @@ function CellRefPickerDialog({
   onPick: (block: SourceBlock, field: SourceField) => void;
 }) {
   const availableBlocks = useAvailableBlockSources();
-  const [sourcePages, setSourcePages] = useState<SourcePage[]>([]);
-  const [sourceLoading, setSourceLoading] = useState(false);
+  const { pageKey } = usePagePeriod();
+  const { pages: sourcePages, loading: sourceLoading } = useBlockSources(open);
   const [search, setSearch] = useState('');
   const [selectedGroup, setSelectedGroup] = useState('all');
-
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    setSourceLoading(true);
-    fetch('/api/blocks/sources')
-      .then((r) => r.json())
-      .then((data) => {
-        if (!cancelled && data.ok && Array.isArray(data.pages)) {
-          setSourcePages(data.pages);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setSourcePages([]);
-      })
-      .finally(() => {
-        if (!cancelled) setSourceLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open]);
 
   const blockSourcePages = useMemo<SourcePage[]>(() => {
     const liveBlocks: SourceBlock[] = availableBlocks
@@ -845,8 +799,9 @@ function CellRefPickerDialog({
     const pages = sourcePages.map((page) => ({
       ...page,
       blocks: page.blocks
-        .filter((block) => block.blockId !== selfBlockId)
+        .filter((block) => block.pageKey !== pageKey || block.blockId !== selfBlockId)
         .map((block) => {
+          if (block.pageKey !== pageKey) return block;
           const live = availableBlocks.find((a) => a.blockId === block.blockId);
           if (!live) return block;
           const moneyFields = moneyFieldSet(block.blockId, liveValues);
@@ -857,7 +812,7 @@ function CellRefPickerDialog({
             byName.set(name, {
               name,
               label: live.labels?.[name] ?? current?.label ?? sourceFieldLabel(name),
-              value: liveValues[key] ?? current?.value ?? null,
+              value: Object.hasOwn(liveValues, key) ? liveValues[key] : null,
               format: moneyFields.has(name) ? 'money' : current?.format,
             });
           });
@@ -870,7 +825,7 @@ function CellRefPickerDialog({
           ...pages,
         ]
       : pages;
-  }, [availableBlocks, selfBlockId, liveValues, sourcePages]);
+  }, [availableBlocks, selfBlockId, liveValues, sourcePages, pageKey]);
 
   const sourceGroups = useMemo(() => {
     const total = blockSourcePages.reduce((acc, p) => acc + p.blocks.length, 0);
@@ -1303,7 +1258,11 @@ function RenderCustomData({ instance, onConfigChange }: BlockRenderProps) {
   const showKopecks = resolveBlockShowKopecks(config.showKopecks, globalSettings.showKopecks);
   const accent = instance.appearance?.accentColor;
   const title = instance.appearance?.title ?? 'Данные';
-  const liveValues = useAllBlockValues();
+  const local = useAllBlockValues();
+  const { pageKey } = usePagePeriod();
+  const remote = useMemo(() => linkedPagesNeeded('custom.data', { rows: config.rows }, pageKey), [config.rows, pageKey]);
+  const { pages } = useBlockSources(remote);
+  const liveValues = useMemo(() => formulaValues(local, pages, {}, pageKey, true), [local, pages, pageKey]);
 
   // pickerCell — ячейка, для которой открывается CellRefPickerDialog.
   // mode: 'binding' создаёт cell.ref; 'formula' вставляет @-токен в draft.
@@ -1437,14 +1396,14 @@ function RenderCustomData({ instance, onConfigChange }: BlockRenderProps) {
   const totalCells = config.rows.length * publishedCols.length;
   if (totalCells > 0 && totalCells <= 200) {
     config.rows.forEach((row, rIdx) => {
-      publishedCols.forEach((col, cIdx) => {
-        const result = cellCache.get(cellAddress(rIdx, cIdx));
+      publishedCols.forEach((col) => {
+        const result = cellCache.get(cellAddress(rIdx, config.columns.indexOf(col)));
         if (result === undefined || result === null) return;
         const n = resultAsNumber(result);
         const key = `${row.id}.${col.id}`;
         const isRubles = col.format === 'rubles';
         cellPublished[key] = n !== null
-          ? (isRubles ? n * 100 : n)  // копейки-конвенция для рублёвых ячеек
+          ? customPublished(n, col.format)  // копейки-конвенция для рублёвых ячеек
           : (typeof result === 'string' ? result : null);
         cellLabelPairs.push(`${key}=${row.label} · ${col.label}`);
         if (isRubles) cellMoneyKeys.push(key);
@@ -1456,19 +1415,14 @@ function RenderCustomData({ instance, onConfigChange }: BlockRenderProps) {
   const allLabels = [...labelPairs, ...cellLabelPairs].join(',');
   const cellFieldsMarker = Object.keys(cellPublished).join(',');
 
+  const aggregate = (col: Column) => {
+    const value = aggregates[col.id];
+    return customPublished(value, col.format);
+  };
   useBlockValuePublisher(instance.id, {
-    ...Object.fromEntries(
-      publishedCols
-        // Money values published in KOPECKS (× 100) to match the global convention.
-        // Display formatting uses formatCustomDataRubles (÷100-free) so it is unaffected.
-        .map((c) => [c.id, c.format === 'rubles' ? (aggregates[c.id] ?? 0) * 100 : (aggregates[c.id] ?? 0)]),
-    ),
+    ...Object.fromEntries(publishedCols.map((col) => [col.id, aggregate(col)])),
     ...cellPublished,
-    value: primaryColumn
-      ? (primaryColumn.format === 'rubles'
-          ? (aggregates[primaryColumn.id] ?? 0) * 100
-          : (aggregates[primaryColumn.id] ?? 0))
-      : 0,
+    value: primaryColumn ? aggregate(primaryColumn) : 0,
     count: config.rows.length,
     label: title,
     __money: allMoneyFlag,
@@ -1903,7 +1857,7 @@ function RenderCustomData({ instance, onConfigChange }: BlockRenderProps) {
   function unlinkActiveCell() {
     if (!activeCell) return;
     const { cell } = rowAndCell(activeCell.rowId, activeCell.columnId);
-    const nextV = cell?.v ?? null;
+    const nextV = resolveCellValue(cell, liveValues);
     updateCell(activeCell.rowId, activeCell.columnId, {
       v: nextV,
       ref: undefined,
@@ -1945,7 +1899,7 @@ function RenderCustomData({ instance, onConfigChange }: BlockRenderProps) {
       return;
     }
     const next: Cell = {
-      v: typeof field.value === 'number' || typeof field.value === 'string' ? field.value : null,
+      v: linkSnapshot(ref, block, field, pageKey),
       ref,
       isMoney: sourceFieldIsMoney(block, field),
     };
@@ -2020,7 +1974,7 @@ function RenderCustomData({ instance, onConfigChange }: BlockRenderProps) {
   // Aggregate display in header — use primary column (resolve per-col override).
   const headerAggregateText = primaryColumn
     ? formatColumnValue(
-        aggregates[primaryColumn.id] ?? 0,
+        aggregates[primaryColumn.id] ?? null,
         primaryColumn.format,
         resolveShowKopecks(undefined, primaryColumn, showKopecks),
       )

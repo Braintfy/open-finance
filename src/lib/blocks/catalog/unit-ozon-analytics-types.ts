@@ -3,7 +3,6 @@
 // циклической зависимости с client-only React-компонентом блока.
 
 import { z } from 'zod';
-import type { TableColumnKey } from '@/components/unit-economics/ozon-analytics-table';
 import {
   resolveOzonQueryPeriod,
   ozonQueryPeriodToLegacyDates,
@@ -19,6 +18,9 @@ import {
  * и smoke-тестов без env).
  */
 export type OzonAnalyticsRow = {
+  /** Explicit flags gate use in formulas and imports. A visible partial report is not a complete snapshot. */
+  salesComplete?: boolean;
+  adsComplete?: boolean;
   productId: string;
   article: string | null;
   sku: string | null;
@@ -36,6 +38,9 @@ export type OzonAnalyticsRow = {
   sellerPriceRub: number;
   soldUnits: number;
   refundsRub: number;
+  /** Возвращённые штуки и остаток оплат по датам начислений. Старые снимки могут их не содержать. */
+  returnedUnits?: number;
+  afterRefundsRub?: number;
   costRub: number;
   delivered: number;
   /** Активные отправления FBO (со склада Ozon). */
@@ -50,9 +55,9 @@ export type OzonAnalyticsRow = {
   adsRub: number;
   /** CPC/CPM расход per-SKU (из ozon_perf_sku_stats). */
   adsCpcRub: number;
-  /** CPO расход распределён на этот SKU пропорционально выручке (≅ оценка). */
+  /** CPO расход распределён на этот SKU пропорционально положительным оплатам (оценка). */
   adsCpoAllocRub: number;
-  /** true если adsCpoAllocRub > 0. UI показывает бейдж ≅ на рекламе/ДРР. */
+  /** Есть распределённый расход или корректировка стоимости CPO. */
   adsHasCpo: boolean;
   drrPct: number | null;
   buyoutPct: number | null;
@@ -96,29 +101,28 @@ export const OZON_ANALYTICS_PERIOD_PRESETS: Array<{
   { id: 'custom', label: 'Произвольный' },
 ];
 
-/** Дефолтный набор видимых колонок (баланс полезности и компактности). */
+export const PRODUCT_COLUMN_KEYS = [
+  'article', 'name', 'sku', 'priceRub', 'soldUnits', 'revenueRub', 'refundsRub',
+  'returnedUnits', 'afterRefundsRub', 'sellerPriceRub', 'costRub', 'marginRub',
+  'delivered', 'deliveredFbo', 'deliveredFbs', 'qtyDelivered', 'cancelled', 'returned',
+  'returnPct', 'buyoutPct', 'adsRub', 'adsCpcRub', 'adsCpoAllocRub', 'drrPct',
+  'stock', 'stockFbo', 'stockFbs', 'daysOfStock', 'views', 'clicks', 'ctr',
+  'cartAdds', 'cpc', 'cpm', 'salesPerDay', 'salesShare',
+] as const;
+export type TableColumnKey = typeof PRODUCT_COLUMN_KEYS[number];
+
 export const DEFAULT_VISIBLE_COLUMNS: TableColumnKey[] = [
-  'article',
-  'name',
-  'sku',
-  'priceRub',
-  'soldUnits',
-  'revenueRub',
-  'refundsRub',
-  'delivered',
-  'deliveredFbo',
-  'deliveredFbs',
-  'qtyDelivered',
-  'adsRub',
-  'drrPct',
-  'stock',
-  'daysOfStock',
-  'buyoutPct',
+  'name', 'article', 'revenueRub', 'soldUnits', 'priceRub', 'refundsRub',
+  'afterRefundsRub', 'adsRub', 'drrPct', 'stock', 'daysOfStock',
 ];
+
+const uniqueColumns = (columns: TableColumnKey[]) => [...new Set(columns)];
+const columnKeys = z.array(z.enum(PRODUCT_COLUMN_KEYS));
 
 export const OzonAnalyticsBlockConfigSchema = z.object({
   title: z.string().default('Ozon · Аналитика'),
   accountId: z.string().nullable().default(null),
+  periodMode: z.enum(['global', 'override']).optional(),
   periodPreset: z
     .enum(['today', 'yesterday', '7d', '14d', '30d', 'mtd', 'custom'])
     .default('30d'),
@@ -137,44 +141,8 @@ export const OzonAnalyticsBlockConfigSchema = z.object({
       'unprofitable',
     ])
     .default('all'),
-  visibleColumns: z
-    .array(
-      z.enum([
-        'article',
-        'name',
-        'sku',
-        'priceRub',
-        'sellerPriceRub',
-        'soldUnits',
-        'refundsRub',
-        'costRub',
-        'marginRub',
-        'delivered',
-        'deliveredFbo',
-        'deliveredFbs',
-        'qtyDelivered',
-        'cancelled',
-        'returned',
-        'returnPct',
-        'revenueRub',
-        'adsRub',
-        'drrPct',
-        'stock',
-        'stockFbo',
-        'stockFbs',
-        'daysOfStock',
-        'buyoutPct',
-        'views',
-        'clicks',
-        'ctr',
-        'cartAdds',
-        'cpc',
-        'cpm',
-        'salesPerDay',
-        'salesShare',
-      ]),
-    )
-    .default(DEFAULT_VISIBLE_COLUMNS),
+  visibleColumns: columnKeys.default(DEFAULT_VISIBLE_COLUMNS)
+    .transform((columns) => columns.length ? uniqueColumns(columns) : [...DEFAULT_VISIBLE_COLUMNS]),
   /**
    * Показывать миниатюру товара (28×28) слева от названия в колонке `name`.
    * По умолчанию выключено — экономит горизонтальное место.
@@ -191,44 +159,7 @@ export const OzonAnalyticsBlockConfigSchema = z.object({
    * (как самая важная колонка для идентификации товара).
    * Закреплённые колонки не участвуют в DnD-сортировке заголовков.
    */
-  pinnedColumns: z
-    .array(
-      z.enum([
-        'article',
-        'name',
-        'sku',
-        'priceRub',
-        'sellerPriceRub',
-        'soldUnits',
-        'refundsRub',
-        'costRub',
-        'marginRub',
-        'delivered',
-        'deliveredFbo',
-        'deliveredFbs',
-        'qtyDelivered',
-        'cancelled',
-        'returned',
-        'returnPct',
-        'revenueRub',
-        'adsRub',
-        'drrPct',
-        'stock',
-        'stockFbo',
-        'stockFbs',
-        'daysOfStock',
-        'buyoutPct',
-        'views',
-        'clicks',
-        'ctr',
-        'cartAdds',
-        'cpc',
-        'cpm',
-        'salesPerDay',
-        'salesShare',
-      ]),
-    )
-    .default(['name']),
+  pinnedColumns: columnKeys.default(['name']).transform(uniqueColumns),
   /**
    * Использовать `metadata.turnoverDays` (Seller `/v1/analytics/turnover/stocks`)
    * для колонки «Дней хватит остатка» как primary source. Если данных
@@ -270,7 +201,7 @@ export function resolvePeriod(
   customTo: string | null,
   options?: ResolveOzonQueryPeriodOptions,
 ): { from: Date; to: Date; msc: OzonQueryPeriod } {
-  const msc = resolveOzonQueryPeriod(preset, customFrom, customTo, options);
+  const msc = resolveOzonQueryPeriod(preset, customFrom, customTo, { ...options, legacyPartial: true });
   return { ...ozonQueryPeriodToLegacyDates(msc), msc };
 }
 

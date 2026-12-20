@@ -69,7 +69,7 @@ export function SettingsToggleRow({
             Сбросить
           </button>
         )}
-        <Switch checked={checked} onCheckedChange={onCheckedChange} />
+        <Switch aria-label={label} checked={checked} onCheckedChange={onCheckedChange} />
       </div>
     </div>
   );
@@ -138,6 +138,7 @@ export function SettingsSegmented<T extends string>({
           key={opt.value}
           type="button"
           size="sm"
+          aria-pressed={value === opt.value}
           variant={value === opt.value ? 'default' : 'outline'}
           onClick={() => onChange(opt.value)}
           disabled={opt.disabled}
@@ -176,6 +177,7 @@ export function SettingsSliderRow({
         </Label>
         <input
           type="number"
+          aria-label={label}
           value={value}
           min={min}
           max={max}
@@ -189,6 +191,7 @@ export function SettingsSliderRow({
       </div>
       <input
         type="range"
+        aria-label={label}
         min={min}
         max={max}
         value={value}

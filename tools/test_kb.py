@@ -85,9 +85,11 @@ class RoutingTests(unittest.TestCase):
 
     def test_python_suggestions_alongside_existing_suites(self):
         for query, scripts, suite in [
-            ('Mac', ['test_mac_status'], 'ozon-sync-diff'),
-            ('deploy/macos/status.sh', ['test_mac_status'], 'transfer-credentials'),
-            ('release', ['test_mac_status'], 'ozon-sync-diff'),
+            ('удержания Озона', ['test_mac_sync'], 'ozon-finance-reports'),
+            ('сверка удержаний', ['test_mac_sync'], 'analytics-overview'),
+            ('Mac', ['test_mac_status', 'test_mac_sync'], 'ozon-sync-diff'),
+            ('deploy/macos/status.sh', ['test_mac_status', 'test_mac_sync'], 'transfer-credentials'),
+            ('release', ['test_mac_status', 'test_mac_sync'], 'ozon-sync-diff'),
             ('src/lib/ozon-export/zip.ts', ['test_export_zip'], 'ozon-export-csv'),
             ('выгрузка отзывов', ['test_export_zip'], 'ozon-export-reviews'),
             ('Отзывы с фото', ['test_export_zip'], 'ozon-export-media'),

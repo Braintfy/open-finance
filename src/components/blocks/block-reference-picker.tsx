@@ -7,11 +7,14 @@ import { ArrowRight, Link2, Plus, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { useAvailableBlockSources } from '@/lib/blocks/values';
+import { usePagePeriod } from '@/lib/blocks/page-period-context';
+import { sourcePage } from '@/lib/blocks/computed-values';
 import type { BlockRef, BlockDependencies, BlockInstance } from '@/lib/blocks/types';
 import { buildDependencyGraph, wouldCreateCycle, findCyclicBlocks } from '@/lib/blocks/graph';
 import { useMemo, useState } from 'react';
 import { SourceBlockPicker, useAllBlockValues } from './settings/source-block-picker';
-import { sourceFieldLabel } from './settings/source-field-label';
+import { sourceFieldLabel, sourcePeriodLabel } from './settings/source-field-label';
+import { useBlockSources } from '@/lib/blocks/use-block-sources';
 import type { SourceBlock, SourceField } from './settings/types';
 import { useFormatSettings } from '@/lib/format-settings';
 
@@ -71,7 +74,9 @@ export function BlockReferencePicker({
   const { settings: globalSettings } = useFormatSettings();
   const [pickerOpen, setPickerOpen] = useState(false);
 
-  const sources: BlockRef[] = value?.sources ?? [];
+  const { pageKey } = usePagePeriod();
+  const sources: BlockRef[] = useMemo(() => value?.sources ?? [], [value?.sources]);
+  const { pages } = useBlockSources(sources.some((ref) => !!sourcePage(ref.pageKey, pageKey)));
   const aggregation: BlockDependencies['aggregation'] = value?.aggregation ?? 'sum';
 
   const graph = useMemo(
@@ -87,8 +92,8 @@ export function BlockReferencePicker({
     [selfBlockId],
   );
   const alreadyAdded = useMemo(
-    () => sources.map((s) => ({ blockId: s.blockId, field: s.field ?? 'value' })),
-    [sources],
+    () => sources.map((s) => ({ blockId: s.blockId, field: s.field ?? 'value', pageKey: sourcePage(s.pageKey, pageKey) })),
+    [sources, pageKey],
   );
   const cycleIds = useMemo(() => {
     if (!selfBlockId) return cyclicBlocks;
@@ -101,17 +106,19 @@ export function BlockReferencePicker({
   }, [available, cyclicBlocks, graph, selfBlockId]);
 
   function addSource(block: SourceBlock, field: SourceField) {
-    if (selfBlockId && wouldCreateCycle(graph, selfBlockId, block.blockId)) return;
+    const remote = sourcePage(block.pageKey, pageKey);
+    if (!remote && selfBlockId && wouldCreateCycle(graph, selfBlockId, block.blockId)) return;
     const fieldName = field.name;
-    if (sources.some((s) => s.blockId === block.blockId && (s.field ?? 'value') === fieldName)) return;
+    if (alreadyAdded.some((s) => s.pageKey === remote && s.blockId === block.blockId && s.field === fieldName)) return;
     const next: BlockDependencies = {
       sources: [
         ...sources,
         {
           blockId: block.blockId,
+          ...(remote && { pageKey: remote }),
           field: fieldName,
           // Save human label for display when block isn't live (cross-page)
-          label: block.label,
+          label: (remote ? block.pageLabel + ' · ' + block.label : block.label).slice(0, 200),
         },
       ],
       aggregation,
@@ -120,13 +127,8 @@ export function BlockReferencePicker({
     setPickerOpen(false);
   }
 
-  function removeSource(blockId: string, field: string) {
-    onChange({
-      sources: sources.filter(
-        (s) => !(s.blockId === blockId && (s.field ?? 'value') === field),
-      ),
-      aggregation,
-    });
+  function removeSource(source: BlockRef) {
+    onChange({ sources: sources.filter((s) => s !== source), aggregation });
   }
 
   function changeAggregation(agg: BlockDependencies['aggregation']) {
@@ -207,34 +209,32 @@ export function BlockReferencePicker({
           <div className="space-y-1">
             {sources.map((src) => {
               const field = src.field ?? 'value';
-              // Try to get human label from: saved label → blockLabels map → live values → fallback
-              const blockLabel =
-                src.label ??
-                blockLabels?.[src.blockId] ??
-                (String(liveValues[`${src.blockId}.label`] ?? '') ||
-                  `Блок ${src.blockId.slice(0, 8)}`);
-              // Resolve field label from live labels (available block sources)
-              const liveSrc = available.find((a) => a.blockId === src.blockId);
-              const fieldLabel = liveSrc?.labels?.[field] ?? sourceFieldLabel(field);
-              const srcPeriodKey = liveSrc?.periodKey ?? null;
+              const remote = sourcePage(src.pageKey, pageKey);
+              const linked = remote ? pages.find((p) => p.pageKey === remote)?.blocks.find((b) => b.blockId === src.blockId) : undefined;
+              const liveSrc = remote ? undefined : available.find((a) => a.blockId === src.blockId);
+              const local = !remote && (blockLabels?.[src.blockId] || String(liveValues[`${src.blockId}.label`] ?? ''));
+              const blockLabel = linked ? linked.pageLabel + ' · ' + linked.label
+                : src.label || local || `Блок ${src.blockId.slice(0, 8)}`;
+              const fieldLabel = linked?.fields.find((f) => f.name === field)?.label ?? liveSrc?.labels?.[field] ?? sourceFieldLabel(field);
+              const srcPeriodKey = linked?.periodKey ?? liveSrc?.periodKey ?? null;
               return (
                 <div
-                  key={`${src.blockId}:${field}`}
+                  key={`${src.pageKey ?? ""}:${src.blockId}:${field}`}
                   className="flex items-center gap-2 rounded-md border border-border/60 bg-muted/20 px-2.5 py-2"
                 >
                   <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
                     <Link2 className="h-3.5 w-3.5" />
                   </div>
                   <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs [overflow-wrap:anywhere]">
                       <span className="font-medium">{blockLabel}</span>
                       <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground" />
                       <span className="rounded bg-background px-1.5 py-0.5 font-medium">
                         {fieldLabel}
                       </span>
                       {srcPeriodKey && (
-                        <span className="shrink-0 rounded bg-sky-50 px-1 py-0.5 text-[10px] font-medium text-sky-600 dark:bg-sky-950/50 dark:text-sky-400">
-                          {srcPeriodKey}
+                        <span className="max-w-full rounded bg-sky-50 px-1 py-0.5 text-[10px] font-medium text-sky-600 dark:bg-sky-950/50 dark:text-sky-400">
+                          {sourcePeriodLabel(srcPeriodKey)}
                         </span>
                       )}
                     </div>
@@ -247,7 +247,7 @@ export function BlockReferencePicker({
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 shrink-0 text-muted-foreground hover:bg-red-50 hover:text-red-600"
-                    onClick={() => removeSource(src.blockId, field)}
+                    onClick={() => removeSource(src)}
                     aria-label="Удалить связь"
                   >
                     <X className="h-3.5 w-3.5" />

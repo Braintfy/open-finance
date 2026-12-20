@@ -19,19 +19,17 @@ import {
 import { BlockValuesContext, useBlockValuePublisher } from '../values';
 import { useBlockDensity } from '@/components/blocks/block-size';
 import { useFormatSettings, formatRublesWithSettings } from '@/lib/format-settings';
-import FormulaParser from 'fast-formula-parser';
+import { evaluateExcelCell } from '../sheet-formulas';
 import { useCashflowKpiLite } from '../virtual-sources';
 import { PeriodPicker, type PeriodPreset } from '@/components/blocks/period-picker';
 import { SourceFilterChips, SOURCE_LABELS } from '@/components/blocks/source-filter-chips';
-import {
-  SourceBlockPicker,
-  _sourceBlockPickerCache,
-} from '@/components/blocks/settings/source-block-picker';
-import type { SourceField, SourceBlock, SourcePage } from '@/components/blocks/settings/types';
+import { SourceBlockPicker } from '@/components/blocks/settings/source-block-picker';
+import type { SourceField, SourceBlock } from '@/components/blocks/settings/types';
+import { useBlockSources } from '../use-block-sources';
+import { usePagePeriod } from '../page-period-context';
+import { formulaValues, linkSnapshot, needsSourcePage } from '../source-values';
+import { OZON_DASHBOARD } from '../analytics-layout';
 import { KopecksRow } from '@/components/blocks/settings/primitives';
-
-/** Legacy alias — use _sourceBlockPickerCache from settings everywhere else. */
-const _sourcePagesCache = _sourceBlockPickerCache;
 
 const PeriodPresetSchema = z.enum([
   'today',
@@ -80,13 +78,6 @@ function hasVirtualCashflowRef(value: string): boolean {
   return /@__virtual:cashflow\.kpi\.(income|expense|balance)/.test(value);
 }
 
-function parseCellNumber(value: string): number | null {
-  const normalized = value.trim().replace(/\s/g, '').replace(',', '.');
-  if (!normalized) return null;
-  const parsed = Number.parseFloat(normalized);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
 function formatPlainNumber(value: number): string {
   return new Intl.NumberFormat('ru-RU', {
     maximumFractionDigits: Number.isInteger(value) ? 0 : 2,
@@ -106,19 +97,6 @@ function refFieldName(ref: string): string {
 function refIsPlainNumber(ref: string): boolean {
   const field = refFieldName(ref);
   return /^[A-Z]+\d+$/.test(field) || ['count', 'raw', 'label'].includes(field);
-}
-
-function formulaReferencesMoney(raw: string, moneyRefs?: Record<string, boolean>): boolean {
-  const refs = raw.matchAll(/@([A-Za-z0-9_.:-]+)/g);
-  for (const match of refs) {
-    const ref = match[1];
-    if (moneyRefs && ref in moneyRefs) {
-      if (moneyRefs[ref]) return true;
-      continue;
-    }
-    if (!refIsPlainNumber(ref)) return true;
-  }
-  return false;
 }
 
 /** Local heuristic: is this source field a money value? Used for saving moneyRefs on link. */
@@ -149,67 +127,6 @@ function useAllBlockValues(): Record<string, number | string | null> {
     return result;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, tick]);
-}
-
-function simpleMathEval(expr: string): number | null {
-  if (!/^[\d\s+\-*/().,%]+$/.test(expr)) return null;
-  try {
-    const fn = new Function('return (' + expr + ')');
-    const result = fn();
-    return typeof result === 'number' && Number.isFinite(result) ? result : null;
-  } catch {
-    return null;
-  }
-}
-
-function evaluateValue(
-  raw: string,
-  blockValues: Record<string, number | string | null>,
-  showKopecks: boolean,
-  moneyRefs?: Record<string, boolean>,
-): { display: string; value: number | string } {
-  if (!raw.startsWith('=')) {
-    const parsed = parseCellNumber(raw);
-    return { display: raw, value: parsed ?? raw };
-  }
-
-  let expr = raw.slice(1);
-  const blockRefPattern = /@([A-Za-z0-9_.:-]+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = blockRefPattern.exec(raw)) !== null) {
-    const refName = m[1];
-    const val = blockValues[refName];
-    expr = expr.replace(m[0], val !== null && val !== undefined ? String(val) : '0');
-  }
-
-  const money = formulaReferencesMoney(raw, moneyRefs);
-  const result = simpleMathEval(expr);
-  if (result !== null) {
-    return {
-      display: money ? formatKopecksValue(result, showKopecks) : formatPlainNumber(result),
-      value: result,
-    };
-  }
-
-  try {
-    const parser = new FormulaParser();
-    const parsed = parser.parse(expr, { row: 1, col: 1, sheet: 'Sheet1' });
-    if (typeof parsed === 'number') {
-      return {
-        display: money ? formatKopecksValue(parsed, showKopecks) : formatPlainNumber(parsed),
-        value: parsed,
-      };
-    }
-    if (typeof parsed === 'string') return { display: parsed, value: parsed };
-    if (typeof parsed === 'boolean') return { display: parsed ? 'TRUE' : 'FALSE', value: parsed ? 1 : 0 };
-  } catch {
-    return { display: '#ERR', value: '#ERR' };
-  }
-
-  return {
-    display: '#ERR',
-    value: '#ERR',
-  };
 }
 
 function CashflowOverrideValues({
@@ -283,7 +200,9 @@ function RenderExcelCell({ instance, onConfigChange }: BlockRenderProps) {
   const [editing, setEditing] = useState(false);
   const [caretPos, setCaretPos] = useState<number | null>(null);
   const [blockPickerOpen, setBlockPickerOpen] = useState(false);
-  const [sourcePages, setSourcePages] = useState<SourcePage[]>(() => _sourcePagesCache.data ?? []);
+  const { pageKey } = usePagePeriod();
+  const { pages, loading } = useBlockSources(blockPickerOpen || needsSourcePage(config.value, pageKey));
+  const sourcePages = loading ? undefined : pages;
   const inputRef = useRef<HTMLInputElement>(null);
   const openingBlockPickerRef = useRef(false);
 
@@ -291,87 +210,49 @@ function RenderExcelCell({ instance, onConfigChange }: BlockRenderProps) {
   const title = config.title;
 
   const blockValues = useMemo(() => {
-    const result: Record<string, number | string | null> = { ...liveValues };
-    sourcePages.forEach((page) => {
-      page.blocks.forEach((block) => {
-        block.fields.forEach((field) => {
-          const scopedKey = `${block.pageKey}:${block.blockId}.${field.name}`;
-          const localKey = field.name === 'value' ? block.blockId : `${block.blockId}.${field.name}`;
-          result[scopedKey] = liveValues[scopedKey] ?? field.value;
-          if (result[localKey] === undefined) result[localKey] = liveValues[localKey] ?? field.value;
-        });
-      });
-    });
-    Object.entries(config.blockRefs ?? {}).forEach(([name, val]) => {
-      // Live store always wins — snapshot is fallback for when source block isn't mounted yet
-      result[name] = liveValues[name] ?? val ?? null;
-    });
+    const result = formulaValues(liveValues, sourcePages ?? [], config.blockRefs ?? {}, pageKey, true);
     if (overrideEnabled) {
       Object.entries(overrideValues).forEach(([k, v]) => {
         result[k] = v;
       });
     }
     return result;
-  }, [config.blockRefs, liveValues, sourcePages, overrideEnabled, overrideValues]);
+  }, [config.blockRefs, liveValues, sourcePages, overrideEnabled, overrideValues, pageKey]);
 
   const moneyRefs = useMemo(() => {
     const result: Record<string, boolean> = { ...(config.moneyRefs ?? {}) };
-    sourcePages.forEach((page) => {
+    sourcePages?.forEach((page) => {
       page.blocks.forEach((block) => {
         block.fields.forEach((field) => {
           const money = sourceFieldIsMoney(block, field);
           const scopedKey = `${block.pageKey}:${block.blockId}.${field.name}`;
           const localKey = field.name === 'value' ? block.blockId : `${block.blockId}.${field.name}`;
           if (!(scopedKey in result)) result[scopedKey] = money;
-          if (!(localKey in result)) result[localKey] = money;
+          if (block.pageKey === pageKey && !Object.hasOwn(result, localKey)) result[localKey] = money;
         });
       });
     });
     return result;
-  }, [config.moneyRefs, sourcePages]);
+  }, [config.moneyRefs, sourcePages, pageKey]);
 
-  const computed = useMemo(() => evaluateValue(config.value, blockValues, showKopecks, moneyRefs), [config.value, blockValues, showKopecks, moneyRefs]);
-  const computedIsMoney = useMemo(
-    () => config.value.startsWith('=') && formulaReferencesMoney(config.value, moneyRefs),
-    [config.value, moneyRefs],
-  );
+  const computed = useMemo(() => {
+    const { value, money } = evaluateExcelCell(config.value, blockValues, moneyRefs);
+    const display = !config.value.startsWith('=') ? config.value
+      : value === null ? '—' : typeof value === 'string' ? value
+      : money ? formatKopecksValue(value, showKopecks) : formatPlainNumber(value);
+    return { value, money, display };
+  }, [config.value, blockValues, moneyRefs, showKopecks]);
 
   useBlockValuePublisher(instance.id, {
     value: typeof computed.value === 'number' ? computed.value : null,
     raw: config.value,
     label: title,
-    __money: computedIsMoney ? 'value' : '',
+    __money: computed.money ? 'value' : '',
   });
 
   useEffect(() => {
     if (!editing) setDraft(config.value);
   }, [config.value, editing]);
-
-  // Fetch cross-page sources into shared cache when picker opens (TTL-aware, mirrors source-block-picker)
-  useEffect(() => {
-    if (!blockPickerOpen) return;
-    const cacheAge = Date.now() - _sourcePagesCache.fetchedAt;
-    const isFresh = _sourcePagesCache.data !== null && cacheAge < 30_000;
-    if (isFresh) {
-      setSourcePages(_sourcePagesCache.data!);
-      return;
-    }
-    let cancelled = false;
-    fetch('/api/blocks/sources')
-      .then((r) => r.json())
-      .then((data) => {
-        if (!cancelled && data.ok && Array.isArray(data.pages)) {
-          _sourcePagesCache.data = data.pages as SourcePage[];
-          _sourcePagesCache.fetchedAt = Date.now();
-          setSourcePages(data.pages as SourcePage[]);
-        }
-      })
-      .catch(() => {})
-      .finally(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [blockPickerOpen]);
 
   function save(patch: Partial<Config>) {
     onConfigChange?.({ ...config, ...patch } as Record<string, unknown>);
@@ -390,7 +271,7 @@ function RenderExcelCell({ instance, onConfigChange }: BlockRenderProps) {
   }
 
   function insertBlockField(block: SourceBlock, field: SourceField) {
-    const ref = block.pageKey === 'current'
+    const ref = block.pageKey === 'current' || block.pageKey === '__virtual'
       ? field.name === 'value' ? block.blockId : `${block.blockId}.${field.name}`
       : `${block.pageKey}:${block.blockId}.${field.name}`;
     const token = `@${ref}`;
@@ -403,7 +284,7 @@ function RenderExcelCell({ instance, onConfigChange }: BlockRenderProps) {
     }
     pos = Math.max(1, Math.min(pos, base.length));
     const nextValue = base.slice(0, pos) + token + base.slice(pos);
-    const nextRefs = { ...(config.blockRefs ?? {}), [ref]: field.value };
+    const nextRefs = { ...(config.blockRefs ?? {}), [ref]: linkSnapshot(ref, block, field, pageKey) };
     const nextMoneyRefs = { ...(config.moneyRefs ?? {}), [ref]: sourceFieldIsMoney(block, field) };
     setDraft(nextValue);
     save({ value: nextValue, blockRefs: nextRefs, moneyRefs: nextMoneyRefs });
@@ -451,7 +332,7 @@ function RenderExcelCell({ instance, onConfigChange }: BlockRenderProps) {
         />
       </div>
 
-      <div className={compact ? 'mt-1 flex flex-1 items-center' : 'mt-2 flex flex-1 items-center'}>
+      <div className={compact || pageKey === OZON_DASHBOARD ? 'flex min-h-0 flex-1 items-center' : 'mt-2 flex flex-1 items-center'}>
         {editing ? (
           <Input
             ref={inputRef}
@@ -489,6 +370,12 @@ function RenderExcelCell({ instance, onConfigChange }: BlockRenderProps) {
         )}
       </div>
 
+      {pageKey === OZON_DASHBOARD && !editing && (
+        <div className="truncate text-[10px] text-muted-foreground">
+          {hasVirtualCashflowRef(config.value) ? 'Движение денег' :
+            config.value.startsWith('=') ? 'Своя формула' : 'Введено вручную'}
+        </div>
+      )}
       {config.showFormulaBar && editing && (
         <div className={compact ? 'mt-1 flex items-center gap-1 border-t border-border/40 pt-1' : 'mt-2 flex items-center gap-1 border-t border-border/40 pt-2'}>
           <FunctionSquare className={compact ? 'h-3 w-3 text-muted-foreground' : 'h-3.5 w-3.5 text-muted-foreground'} />
@@ -553,6 +440,7 @@ function RenderExcelCell({ instance, onConfigChange }: BlockRenderProps) {
 
 function ExcelCellSettings({ config, onChange }: BlockSettingsFormProps) {
   const parsed = parseConfig(config);
+  const { pageKey } = usePagePeriod();
   const { settings: globalSettings } = useFormatSettings();
   const showKopecks = parsed.showKopecks ?? globalSettings.showKopecks;
   const [linkPickerOpen, setLinkPickerOpen] = useState(false);
@@ -562,7 +450,7 @@ function ExcelCellSettings({ config, onChange }: BlockSettingsFormProps) {
   }
 
   function insertLinkedField(block: SourceBlock, field: SourceField) {
-    const ref = block.pageKey === 'current'
+    const ref = block.pageKey === 'current' || block.pageKey === '__virtual'
       ? field.name === 'value' ? block.blockId : `${block.blockId}.${field.name}`
       : `${block.pageKey}:${block.blockId}.${field.name}`;
     const token = `@${ref}`;
@@ -571,7 +459,7 @@ function ExcelCellSettings({ config, onChange }: BlockSettingsFormProps) {
     onChange({
       ...parsed,
       value: `${base}${spacer}${token}`,
-      blockRefs: { ...(parsed.blockRefs ?? {}), [ref]: field.value },
+      blockRefs: { ...(parsed.blockRefs ?? {}), [ref]: linkSnapshot(ref, block, field, pageKey) },
       moneyRefs: { ...(parsed.moneyRefs ?? {}), [ref]: sourceFieldIsMoney(block, field) },
     } as unknown as Record<string, unknown>);
     setLinkPickerOpen(false);

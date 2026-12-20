@@ -94,6 +94,9 @@ console.log('\n=== extractOzonValue ===');
   const r = row();
   ok('seller price stays separate', extractOzonValue(r, 'sellerPriceRub') === 1500);
   ok('no purchases, no price', extractOzonValue(row({ soldUnits: 0 }), 'priceRub') === null);
+  ok('missing costs stay blank', extractOzonValue(row({ costRub: 0 }), 'costRub') === null);
+  ok('no DRR without sales', extractOzonValue(row({ revenueRub: 0 }), 'drrPct') === null);
+  ok('no price on reversals', extractOzonValue(row({ soldUnits: -1 }), 'priceRub') === null);
   ok('no costs, no margin', extractOzonValue(row({ costRub: 0 }), 'marginRub') === null);
   ok('refunds stay separate', extractOzonValue(r, 'refundsRub') === 300);
   ok('priceRub = 1000', extractOzonValue(r, 'priceRub') === 1000);
@@ -106,8 +109,8 @@ console.log('\n=== extractOzonValue ===');
 }
 {
   const noViews = row({ views: 0, clicks: 0 });
-  ok('CTR с 0 views → 0', extractOzonValue(noViews, 'ctr') === 0);
-  ok('CPC с 0 clicks → 0', extractOzonValue(noViews, 'cpc') === 0);
+  ok('CTR с 0 views → null', extractOzonValue(noViews, 'ctr') === null);
+  ok('CPC с 0 clicks → null', extractOzonValue(noViews, 'cpc') === null);
 }
 
 // ============================================================================

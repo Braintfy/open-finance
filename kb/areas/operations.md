@@ -2,10 +2,10 @@
 id: operations
 title: Mac production and backups
 read_when: Deploy, verify a release or recover
-owns: ["deploy/macos/**","src/app/api/health/**","scripts/sync-ozon-daily.ts","scripts/check-tenant-isolation.ts","tools/test_mac_status.py"]
+owns: ["deploy/macos/**","src/app/api/health/**","scripts/sync-ozon-daily.ts","scripts/check-tenant-isolation.ts","tools/test_mac_status.py","tools/test_mac_sync.py"]
 sources: ["docs/DEPLOY_MAC.md","deploy/macos/status.sh","docs/LOCAL_RUN.md","deploy/macos/deploy.sh","deploy/macos/lib.sh","deploy/macos/of-backup.sh","deploy/macos/check-https.sh","src/app/api/health/route.ts"]
 guides: ["release"]
-tests: ["ozon-sync-*","transfer-credentials"]
+tests: ["ozon-sync-*","ozon-job","transfer-credentials"]
 tags: ["deploy","production","mac","ssh","health","backup","release","hosting","сервер","мак","деплой","выпуск","бэкап","выкатить"]
 updated: 2026-12-20
 ---

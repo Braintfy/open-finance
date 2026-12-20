@@ -21,7 +21,15 @@
 
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  blockPeriodKey,
+  parsePeriodValue,
+  resolveBlockPeriod,
+  type PeriodMode,
+} from './analytics-period';
+import { layoutPeriodMode, readBlockPin } from './analytics-layout';
+import { usePagePeriod } from './page-period-context';
 import type {
   OzonAnalyticsPeriodPreset,
   OzonQueryPeriod,
@@ -33,16 +41,6 @@ type PersistedPeriod = {
   customTo: string | null;
 };
 
-const VALID_PRESETS: OzonAnalyticsPeriodPreset[] = [
-  'today',
-  'yesterday',
-  '7d',
-  '14d',
-  '30d',
-  'mtd',
-  'custom',
-];
-
 function storageKey(instanceId: string): string {
   return `block:${instanceId}:period:v1`;
 }
@@ -52,23 +50,7 @@ function readFromStorage(instanceId: string): PersistedPeriod | null {
   try {
     const raw = window.localStorage.getItem(storageKey(instanceId));
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PersistedPeriod>;
-    if (!parsed || typeof parsed !== 'object') return null;
-    if (!VALID_PRESETS.includes(parsed.preset as OzonAnalyticsPeriodPreset)) {
-      return null;
-    }
-    // custom без дат — недействителен, fallback на default
-    if (
-      parsed.preset === 'custom' &&
-      (!parsed.customFrom || !parsed.customTo)
-    ) {
-      return null;
-    }
-    return {
-      preset: parsed.preset as OzonAnalyticsPeriodPreset,
-      customFrom: parsed.customFrom ?? null,
-      customTo: parsed.customTo ?? null,
-    };
+    return parsePeriodValue(JSON.parse(raw));
   } catch {
     return null;
   }
@@ -230,118 +212,68 @@ export function usePersistedPeriodValue(options: {
 }
 
 /**
- * Расширенный вариант с поддержкой "global" режима (override === null).
- *
- * Используется блоками которые могут либо слушать page-level период,
- * либо иметь свой собственный (per-block override).
- *
- * Persistence ключ: `block:${instanceId}:period:v2` (с маркером `override`).
- *   override = true  → читаем preset/from/to из storage.
- *   override = false → блок слушает page-level period.
- *
- * Возвращает `override`: PagePeriodValue | null — для передачи в
- * `useEffectivePeriod(instance.id, override)`.
+ * Период хранится отдельно от прочих настроек. null означает явный возврат
+ * к периоду страницы. Старая запись без кабинета доступна только для чтения.
  */
 export function usePersistedPeriodWithGlobal(options: {
   instanceId: string;
-  /** Дефолт при первом mount: 'global' = слушать page, иначе — конкретный preset. */
-  initial?: { mode: 'global' } | {
-    mode: 'override';
-    preset: OzonAnalyticsPeriodPreset;
-    customFrom: string | null;
-    customTo: string | null;
-  };
-}): {
-  override: { preset: OzonAnalyticsPeriodPreset; customFrom: string | null; customTo: string | null } | null;
-  setOverride: (next: { preset: OzonAnalyticsPeriodPreset; customFrom?: string | null; customTo?: string | null } | null) => void;
-  isOverride: boolean;
-} {
-  const { instanceId, initial } = options;
-  const storageK = `block:${instanceId}:period:v2`;
-
-  const [state, setState] = useState<
-    | null
-    | { preset: OzonAnalyticsPeriodPreset; customFrom: string | null; customTo: string | null }
-  >(() => {
-    if (initial?.mode === 'override') {
-      return {
-        preset: initial.preset,
-        customFrom: initial.customFrom,
-        customTo: initial.customTo,
-      };
-    }
-    return null;
-  });
+  initial?: { mode: 'global' } | ({ mode: 'override' } & PersistedPeriod);
+  configMode?: PeriodMode;
+  layoutManaged?: boolean;
+}) {
+  const { instanceId, initial, layoutManaged = false } = options;
+  const { scope, maxDays, registerBlock, unregisterBlock } = usePagePeriod();
+  const storageKey = blockPeriodKey(scope, instanceId);
+  const preset = initial?.mode === 'override' ? initial.preset : undefined;
+  const from = initial?.mode === 'override' ? initial.customFrom : null;
+  const to = initial?.mode === 'override' ? initial.customTo : null;
+  const seed = useMemo(
+    () => parsePeriodValue({ preset, customFrom: from, customTo: to }, maxDays),
+    [preset, from, to, maxDays],
+  );
+  const configMode = layoutPeriodMode(options.configMode, seed, layoutManaged);
+  const [saved, setSaved] = useState<{
+    key: string;
+    period: PersistedPeriod | null | undefined;
+  } | null>(null);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (configMode) return;
+    let period: PersistedPeriod | null | undefined;
     try {
-      const raw = window.localStorage.getItem(storageK);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as
-        | null
-        | { preset: OzonAnalyticsPeriodPreset; customFrom: string | null; customTo: string | null };
-      if (parsed === null) {
-        setState(null);
-        return;
-      }
-      if (!parsed || typeof parsed !== 'object') return;
-      if (!VALID_PRESETS.includes(parsed.preset as OzonAnalyticsPeriodPreset)) return;
-      if (parsed.preset === 'custom' && (!parsed.customFrom || !parsed.customTo)) return;
-      setState({
-        preset: parsed.preset as OzonAnalyticsPeriodPreset,
-        customFrom: parsed.customFrom ?? null,
-        customTo: parsed.customTo ?? null,
-      });
+      period = readBlockPin(window.localStorage, scope, instanceId, layoutManaged, maxDays);
     } catch {
-      // ignore
+      // localStorage бывает недоступен даже для чтения.
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [instanceId]);
+    setSaved({ key: storageKey, period });
+  }, [storageKey, scope, instanceId, maxDays, configMode, layoutManaged]);
 
-  const setOverride = useCallback(
-    (
-      next:
-        | {
-            preset: OzonAnalyticsPeriodPreset;
-            customFrom?: string | null;
-            customTo?: string | null;
-          }
-        | null,
-    ) => {
-      if (next === null) {
-        setState(null);
-        if (typeof window !== 'undefined') {
-          try {
-            window.localStorage.setItem(storageK, JSON.stringify(null));
-          } catch {
-            // ignore
-          }
-        }
-        return;
-      }
-      const value = {
-        preset: next.preset,
-        customFrom: next.customFrom ?? null,
-        customTo: next.customTo ?? null,
-      };
-      setState(value);
-      if (typeof window !== 'undefined') {
-        try {
-          window.localStorage.setItem(storageK, JSON.stringify(value));
-        } catch {
-          // ignore
-        }
-      }
-    },
-    [storageK],
-  );
+  const hydrated = saved?.key === storageKey;
+  const override = resolveBlockPeriod(configMode, seed, hydrated ? saved.period : undefined);
+  const setOverride = useCallback((next: {
+    preset: OzonAnalyticsPeriodPreset;
+    customFrom?: string | null;
+    customTo?: string | null;
+  } | null) => {
+    const period = parsePeriodValue(next, maxDays);
+    if (next !== null && !period) return;
+    setSaved({ key: storageKey, period });
+    try {
+      window.localStorage.setItem(storageKey, JSON.stringify(period));
+    } catch {
+      // Настройка действует в памяти, пока страница открыта.
+    }
+  }, [storageKey, maxDays]);
 
-  return {
-    override: state,
-    setOverride,
-    isOverride: state !== null,
-  };
+  // Здесь регистрируются и старые блоки, которые ещё не используют useBlockPeriod.
+  // BlockGrid сохраняет настройки всех блоков одним изменением раскладки.
+  const isOverride = override !== null;
+  useEffect(() => {
+    registerBlock(instanceId, { isOverride, reset: () => setOverride(null) });
+    return () => unregisterBlock(instanceId);
+  }, [instanceId, isOverride, setOverride, registerBlock, unregisterBlock]);
+
+  return { override, setOverride, isOverride, ready: !!configMode || hydrated };
 }
 
 // Helper: атомарная запись всех трёх полей сразу. Используется из setValue,

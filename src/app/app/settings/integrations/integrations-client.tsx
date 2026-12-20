@@ -51,6 +51,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import { ALL_STAGES, stageLabel } from '@/components/marketplaces/ozon-sync-stages';
 import {
   DEFAULT_OZON_SYNC_SETTINGS,
   isPremiumPlan,
@@ -106,77 +107,6 @@ type Job = {
   errors: Array<{ stage?: string; message: string; at: string }>;
   createdAt: string;
   updatedAt?: string;
-};
-
-const STAGE_LABELS: Record<OzonStageKind, { title: string; hint: string }> = {
-  products: {
-    title: 'Каталог товаров',
-    hint: 'Название, штрихкод, габариты, изображения',
-  },
-  prices: {
-    title: 'Цены и комиссии',
-    hint: 'Текущая цена, цена с СПП, комиссии FBO/FBS',
-  },
-  stocks: {
-    title: 'Остатки',
-    hint: 'FBO, FBS и по складам продавца',
-  },
-  orders: {
-    title: 'Заказы',
-    hint: 'Заказы FBO и FBS за окно (для salesPerMonth)',
-  },
-  realization: {
-    title: 'Реализация',
-    hint: 'Помесячный отчёт о реализации (реальные комиссии)',
-  },
-  accruals: {
-    title: 'Начисления',
-    hint: 'Финансовые начисления Ozon по дням и товарам (/v1/finance/accrual/*) — с 1-го числа позапрошлого месяца',
-  },
-  transactions: {
-    title: 'Транзакции (устарело)',
-    hint: 'Метод /v3/finance/transaction/list отключён Ozon — заменён «Начислениями»',
-  },
-  perfCampaigns: {
-    title: 'Рекламные кампании (Performance API)',
-    hint: 'Список кампаний, бюджеты, статусы',
-  },
-  perfSkuStats: {
-    title: 'Статистика рекламы CPC/CPM (per-SKU)',
-    hint: 'Search Promo: показы, клики, заказы, расход per-SKU per-day. POST /api/client/statistics.',
-  },
-  perfCpoDaily: {
-    title: 'Статистика рекламы CPO (Оплата за заказ)',
-    hint: 'all_sku_promo: дневной расход + продажи из поиска/рекомендаций (агрегат по магазину, без SKU).',
-  },
-  perfPhrases: {
-    title: 'Поисковые фразы (Performance API)',
-    hint: 'Расход и заказы по поисковым запросам',
-  },
-  turnover: {
-    title: 'Оборачиваемость',
-    hint: 'Дни оборачиваемости и индекс IDC',
-  },
-  analyticsData: {
-    title: 'Аналитика продаж (Seller API)',
-    hint: 'Дневные revenue/ordered_units из /v1/analytics/data — родной источник Ozon Seller (premium-plus: +delivered/cancellations/returns)',
-  },
-  perfExpenseDaily: {
-    title: 'Расход рекламы (эталон)',
-    hint: 'Performance API /statistics/expense — суммарный расход по дню/кампании, покрывает все типы кампаний и бонусы',
-  },
-  clusters: {
-    title: 'Кластеры (география)',
-    hint: 'Performance API /cluster/list — карта warehouse → cluster для блока «Остатки по кластерам»',
-  },
-  warehouseStocks: {
-    title: 'Остатки по складам (FBO)',
-    hint: 'Seller /v2/analytics/stock_on_warehouses — остатки по складам фулфилмента Ozon (свободно/резерв/ожидается)',
-  },
-  fbsWarehouseStocks: {
-    title: 'Остатки по своим складам (FBS)',
-    hint: 'Seller /v1/warehouse/list + /v1/product/info/stocks-by-warehouse/fbs — остатки на складах продавца (FBS/rFBS)',
-  },
 };
 
 export function IntegrationsClient({
@@ -651,7 +581,7 @@ function AccountCard({
               return (
                 <div key={stage} className="flex items-center gap-1.5">
                   <StageIcon status={s.status} />
-                  <span className="truncate">{STAGE_LABELS[stage]?.title ?? stage}</span>
+                  <span className="truncate">{stageLabel(stage)}</span>
                   {s.itemsProcessed !== undefined && s.status !== 'skipped' && (
                     <span className="text-muted-foreground">
                       ({s.itemsProcessed})
@@ -820,16 +750,16 @@ function AccountCard({
             <div className="divide-y divide-border/60 overflow-hidden rounded-lg border bg-card">
               {OZON_FULL_STAGES.map((stage) => {
                 const enabled = (settings as Record<string, unknown>)[stage] !== false;
-                const meta = STAGE_LABELS[stage];
+                const meta = ALL_STAGES.find((item) => item.key === stage);
                 return (
                   <div
                     key={stage}
                     className="flex items-center gap-3 px-3 py-2.5"
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-sm font-medium">{meta.title}</div>
-                      <div className="truncate text-[11px] text-muted-foreground">
-                        {meta.hint}
+                      <div className="text-sm font-medium">{stageLabel(stage)}</div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {meta?.hint}
                       </div>
                     </div>
                     {stage === 'orders' && (
@@ -840,6 +770,7 @@ function AccountCard({
                       />
                     )}
                     <Switch
+                      aria-label={stageLabel(stage)}
                       checked={enabled}
                       onCheckedChange={(v) =>
                         setSettings({ ...settings, [stage]: v })
@@ -871,7 +802,7 @@ function AccountCard({
                     <summary className="flex cursor-pointer items-center gap-2">
                       <StatusChip status={mapJobStatus(j.status)} />
                       <span className="font-medium">
-                        {j.kind === 'full' ? 'Полная' : (STAGE_LABELS[j.kind as OzonStageKind]?.title ?? j.kind)}
+                        {j.kind === 'full' ? 'Полная' : stageLabel(j.kind)}
                       </span>
                       <span className="text-muted-foreground">
                         · {jobStatusLabel(j.status)} · {j.itemsProcessed} элементов
@@ -888,7 +819,7 @@ function AccountCard({
                         return (
                           <div key={stage} className="flex items-center gap-1.5">
                             <StageIcon status={s.status} />
-                            <span className="truncate">{STAGE_LABELS[stage]?.title ?? stage}</span>
+                            <span className="truncate">{stageLabel(stage)}</span>
                             {s.itemsProcessed !== undefined &&
                               s.status !== 'skipped' && (
                                 <span className="text-muted-foreground">

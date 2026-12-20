@@ -12,25 +12,36 @@ updated: 2026-12-20
 
 | Incident | Ask | Rule |
 | --- | --- | --- |
-| A scheduled job processed a transfer store | Which other caller can run? | Check timer, manual, forced stage and selector guards. |
-| Daily windows were truncated | Does a full final page prove completion? | Require an end signal, detect repeated cursors, reconcile totals, stage before replacing. |
-| Lost WB response | Was the write committed? | Reserve before sending, read back, never blindly retry. Check a second tab. |
-| A template mixed document dates | Which fields form one fact? | Preserve manual permits as a unit and recheck marking. |
-| Unit and line money confused | What is the unit? | Trace kopecks, quantity and returns through raw data, KPI and graph. |
-| Stale smoke assertions | What did the baseline fail on? | Compare failure IDs. Money precision inherits the global setting. Empty custom dates use 30 Moscow days. |
-| Live test hid in wildcard | Does a script fall back to data? | Use the explicit offline list. Require --unit for cluster and calculator. |
-| HTTPS login lost its host | Who controls redirects? | Constrain query, headers, hashes, ports and next paths. Check signed-out LAN redirect. |
-| Global throttle | Can one actor lock out others? | Scope limits, cap concurrency and queue length, test expiry. |
-| Request and disk growth | What grows on refresh or error? | Bound CPU, logs, spool, scans, per-key caches, backups and files. Monitor beyond caps. |
-| Stale service configuration | Is this file live? | Compare, back up, validate before applying. Check jobs and the real client afterward. |
-| Windows scripts or mDNS fail | Encoding, path, trust? | UTF-8 and LF for shell, use the verified host alias fallback in release. |
-| Concurrent checkouts | Who else owns this tree? | Isolate commits, inspect worktrees, active deployment and sync before publishing. |
-| pg_restore stops at TOC | Did the whole backup decode? | Check hashes and full decode without a DB target. Drain the input after a successful --list so tar does not get SIGPIPE. |
-| FBO requests differed by batch | Does retry restore the whole result? | Pace across pages, retry transient failures once, compare with a successful scan including existing warnings. |
-| Incomplete ZIP | Are all parts and media present? | Check independent CRC, JSON index, references, file permissions and expiry. Keep private metadata out of site drafts. |
-| Node imports in Edge build | Can webpack remove the import? | Keep node:fs inside a positive NEXT_RUNTIME nodejs branch. Run a real build. |
-| Startup and route errors crossed Next bundles | Does a missing ZIP return 404 after restart? | Share only cache timers, keep error constructors local, test two module loads and an interrupted file. |
-| Review exports disagree | Which versions can enter drafts? | Keep seller-only and conflicting records private. Require unambiguous reply approval. Test both file orders. |
-| CDN mirrors doubled galleries | Are file bytes identical? | Deduplicate saved bytes within each privacy boundary, retain every URL and test locally shared photos. |
-| Phrase missed the correct card | Does the owner's wording work? | Test actual multiword queries as well as file paths and single terms. |
-| Old plans and manual registries | Does the UI route actually exist? | Use status index, grep live hooks, click through all breakpoints. |
+| Transfer store synced | All callers? | Guard timer, manual, forced stages and selectors. |
+| Truncated windows | Full last page? | Require an end signal, detect cursor loops, reconcile totals, stage first. |
+| Lost WB reply | Committed? | Reserve, read back before retry, test a second tab. |
+| Mixed permit dates | One fact? | Keep manual permits whole, recheck marking. |
+| Unit vs line | Which unit? | Trace kopecks, qty and returns from source through KPI and graph. |
+| Stale smoke test | Baseline? | Compare failure IDs. Inherit global precision. Empty custom dates follow the page. |
+| Live wildcard test | Data fallback? | Use offline list, --unit for cluster and calculator. |
+| HTTPS login host | Redirect owner? | Limit query, headers, hashes, ports and next. Check signed-out LAN redirect. |
+| Global throttle | One actor blocks others? | Scope limits, bound workers and queue, test expiry. |
+| CPU and disk | Refresh or error growth? | Bound work, logs, spool, scans, caches, backups and files. Alert above caps. |
+| Stale service config | Live file? | Diff, back up, validate, apply, check jobs and client. |
+| Windows or mDNS | Encoding, path, trust? | UTF-8 LF shell, verified host alias per release. |
+| Concurrent trees | Other owners? | Isolate commits, check worktrees, deploy and sync. |
+| pg_restore stops at TOC | Full decode? | Check hashes, decode without DB. Drain after --list to avoid tar SIGPIPE. |
+| FBO batch drift | Full retry? | Pace pages, retry transient once, compare successful scan and warnings. |
+| Bad ZIP | Complete? | Verify CRC, JSON index, media, links, permissions, expiry. Keep drafts free of private metadata. |
+| Edge Node imports | Removable? | Gate node:fs with positive NEXT_RUNTIME nodejs. Build. |
+| Next bundles | Missing ZIP 404 after restart? | Share timers only, local error types, test two loads and interruption. |
+| Review conflicts | Safe draft? | Hide seller-only and disputed records, require clear reply approval, test file order. |
+| Mirror duplicates | Same bytes? | Deduplicate within each privacy boundary, retain URLs, test shared photos. |
+| Card missed | Owner wording? | Test phrases, paths and keywords. |
+| Stale plans | Real route? | Check status, hooks and UI at all breakpoints. |
+| Refund drift | Delivery reversed? | Separate cancellations and returns across dates and at zero cash. |
+| Empty KPI | Store, dates, coverage? | Preserve explicit dates, reject bad defaults and order prices. Test page and block reset at 375/768/1400. |
+| Stale digest | Rows unchanged? | Verify content and amounts under revision lock. Preserve old rows and mark refresh failure. |
+| Ad drift | Adjustment without SKU? | Reconcile daily, verify correction, show residuals. Never double charge. |
+| Sync race | Write owner? | Lock tenant/shop, renew heartbeat, check in transaction, cap retries. |
+| DRR ×100 | Ratio or cash? | Kopecks for cash, preserve unknowns, compare UI, server, sheets and exports. |
+| Wide SKU | Status anchor? | Position scrollport, test all columns with keyboard and mobile. |
+| Divergent files | Correct export? | Bind UUID, cap decoded bytes, retry cached conflicts once. |
+| Missed daily job | Real success? | Check the due stamp, attempts and deploy gate. Bound retries by deadline. |
+| Article conflict | Same account? | Check scope on insert and update. Reject blank filters, hide API and SQL payloads. |
+| Cross-page formulas | Source period? | Keep page and block scope. Reject missing inputs, clip exports to visible cells. |

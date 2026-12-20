@@ -85,7 +85,7 @@ const DEFAULT_PREVIEW_SIZE: Size = { w: 240, h: 116 };
 
 /* ── builders ── */
 
-/** Деньги по умолчанию в КОПЕЙКАХ → рубли; исключения (уже рубли): top-ads/search/ABC. */
+/** Money fields published by blocks are in integer kopecks. */
 const KOPECK_SCALE = 0.01;
 
 function buildMetric(cfg: {
@@ -469,7 +469,7 @@ export const MAP_PREVIEWS: Record<string, MapPreviewEntry> = {
   },
 
   // --- unit ozon analytics ---
-  'unit.ozon-kpi': buildChart({ money: true, accent: 'sky', labelFallback: 'Выручка' }),
+  'unit.ozon-kpi': buildChart({ money: true, accent: 'sky', labelFallback: 'Оплаты до возвратов' }),
   'unit.ozon-multi-table': buildMulti(
     [
       { field: 'rowsCount', label: 'Товаров', format: 'int' },
@@ -478,14 +478,14 @@ export const MAP_PREVIEWS: Record<string, MapPreviewEntry> = {
     ],
     { previewSize: { w: 300, h: 130 } },
   ),
-  'unit.ozon-top-ads': buildMetric({ format: 'rub', accent: 'amber', labelFallback: 'Расход на рекламу', previewSize: { w: 260, h: 120 } }),
-  'unit.ozon-search-phrases': buildMetric({ format: 'rub', accent: 'amber', labelFallback: 'Расход', previewSize: { w: 260, h: 120 } }),
+  'unit.ozon-top-ads': buildMetric({ money: true, accent: 'amber', labelFallback: 'Расход на рекламу', previewSize: { w: 260, h: 120 } }),
+  'unit.ozon-search-phrases': buildMetric({ format: 'int', accent: 'amber', labelFallback: 'Клики по запросам', previewSize: { w: 260, h: 120 } }),
   'unit.ozon-ai-insights': buildMetric({ format: 'int', accent: 'violet', labelFallback: 'Инсайтов' }),
   'unit.ozon-abc': {
     previewSize: { w: 300, h: 120 },
     Preview: ({ block }) => {
       const output = useBlockOutput(block.id);
-      // aRevenue/bRevenue/cRevenue публикуются в РУБЛЯХ; показываем доли A/B/C.
+      // All three groups publish kopecks. Only relative shares are displayed.
       const a = num(output, 'aRevenue') ?? 0;
       const b = num(output, 'bRevenue') ?? 0;
       const c = num(output, 'cRevenue') ?? 0;
@@ -502,8 +502,8 @@ export const MAP_PREVIEWS: Record<string, MapPreviewEntry> = {
       return <MultiMetricPreview items={items} />;
     },
   },
-  'unit.ozon-analytics': buildMetric({ money: true, accent: 'sky', labelFallback: 'Выручка', previewSize: { w: 260, h: 120 } }),
-  'unit.ozon-chart': buildChart({ money: true, accent: 'sky', labelFallback: 'Выручка' }),
+  'unit.ozon-analytics': buildMetric({ money: true, accent: 'sky', labelFallback: 'Оплаты до возвратов', previewSize: { w: 260, h: 120 } }),
+  'unit.ozon-chart': buildChart({ money: true, accent: 'sky', labelFallback: 'Оплаты до возвратов' }),
   'unit.ozon-campaigns': buildGeneric({ previewSize: TABLE_SIZE }),
   'unit.ozon-stock-clusters': buildGeneric({ previewSize: TABLE_SIZE }),
   'unit.ozon-warehouse-clusters': buildGeneric({ previewSize: TABLE_SIZE }),

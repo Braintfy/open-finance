@@ -5,7 +5,7 @@
 'use client';
 
 import { Calculator, Sigma, TrendingUp, ChevronDown } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useContext, useMemo } from 'react';
 import { z } from 'zod';
 import type { BlockDef, BlockRenderProps, BlockSettingsFormProps } from '../types';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -22,22 +22,12 @@ import { useFormatSettings, formatRublesWithSettings } from '@/lib/format-settin
 import { useBlockDensity } from '@/components/blocks/block-size';
 import {
   useBlockDependencyResult,
-  useBlockValue,
   useBlockValuePublisher,
 } from '../values';
 import { BlockValuesContext } from '../values';
-import { useContext } from 'react';
-
-function refFieldName(ref: string): string {
-  const source = ref.includes(':') ? ref.slice(ref.lastIndexOf(':') + 1) : ref;
-  const dot = source.lastIndexOf('.');
-  return dot >= 0 ? source.slice(dot + 1) : 'value';
-}
-
-function refIsPlainNumber(ref: string): boolean {
-  const field = refFieldName(ref);
-  return /^[A-Z]+\d+$/.test(field) || ['count', 'raw', 'label'].includes(field);
-}
+import { sourcePage } from '../computed-values';
+import { usePagePeriod } from '../page-period-context';
+import { useBlockSources } from '../use-block-sources';
 
 function formatPlainNumber(value: number): string {
   return new Intl.NumberFormat('ru-RU', {
@@ -115,13 +105,9 @@ function RenderComputedSum({ instance }: BlockRenderProps) {
   const noSources = !instance.dependencies || instance.dependencies.sources.length === 0;
   const aggregation = instance.dependencies?.aggregation ?? 'sum';
 
-  const moneyAggregation = useMemo(
-    () =>
-      (instance.dependencies?.sources ?? []).some(
-        (src) => !refIsPlainNumber(`${src.blockId}.${src.field ?? 'value'}`),
-      ),
-    [instance.dependencies?.sources],
-  );
+  const { pageKey } = usePagePeriod();
+  const remote = !!instance.dependencies?.sources.some((s) => sourcePage(s.pageKey, pageKey));
+  const { pages } = useBlockSources(remote);
 
   // Wire config.expression → formulaExpression: SettingsForm writes config.expression,
   // but useBlockDependencyResult reads deps.formulaExpression — bridge them here.
@@ -133,17 +119,13 @@ function RenderComputedSum({ instance }: BlockRenderProps) {
     };
   }, [instance.dependencies, cfg.expression]);
 
-  const { value, sourceValues, missing } = useBlockDependencyResult(effectiveDeps);
+  const { value, sourceValues, missing, money, sourceMoney, mixed } = useBlockDependencyResult(
+    effectiveDeps, pageKey, pages,
+  );
 
   // Format selection
   const effectiveFormat: 'rub' | 'int' | 'percent' =
-    cfg.format === 'auto'
-      ? aggregation === 'count'
-        ? 'int'
-        : moneyAggregation
-          ? 'rub'
-          : 'int'
-      : cfg.format;
+    cfg.format === 'auto' ? (money ? 'rub' : 'int') : cfg.format;
   const fmt = (v: number) => {
     if (effectiveFormat === 'rub') return formatRublesWithSettings(v, showKopecks);
     if (effectiveFormat === 'percent') return formatPercent(v);
@@ -152,7 +134,7 @@ function RenderComputedSum({ instance }: BlockRenderProps) {
 
   // Publish для downstream computed
   useBlockValuePublisher(instance.id, {
-    value: value ?? 0,
+    value,
     label: title,
     count: sourceValues.length,
     missing,
@@ -206,6 +188,8 @@ function RenderComputedSum({ instance }: BlockRenderProps) {
             instance={instance}
             value={value}
             sourceValues={sourceValues}
+            sourceMoney={sourceMoney}
+            showKopecks={showKopecks}
             fmt={fmt}
           />
         )}
@@ -225,13 +209,14 @@ function RenderComputedSum({ instance }: BlockRenderProps) {
               >
                 {value !== null ? fmt(value) : '—'}
               </div>
-              {density === 'lg' && (
+              {density === 'lg' && !remote && value !== null && (
                 <ComputedSparkline instance={instance} color={accent ?? '#3b82f6'} />
               )}
             </div>
             <div className="text-xs text-muted-foreground">
               {AGG_LABEL[aggregation]} из {sourceValues.length}{' '}
               {sourceValues.length === 1 ? 'источника' : 'источников'}
+              {mixed && <span className="ml-1 text-amber-600">Смешаны деньги и числа</span>}
               {missing > 0 && (
                 <span className="ml-1 text-amber-600">
                   ({missing} {missing === 1 ? 'недоступен' : 'недоступны'})
@@ -299,15 +284,21 @@ function BreakdownPopover({
   instance,
   value,
   sourceValues,
+  sourceMoney,
+  showKopecks,
   fmt,
 }: {
   instance: BlockRenderProps['instance'];
   value: number | null;
   sourceValues: Array<number | null>;
+  sourceMoney: boolean[];
+  showKopecks: boolean;
   fmt: (v: number) => string;
 }) {
   const api = useContext(BlockValuesContext);
+  const { pageKey } = usePagePeriod();
   const sources = instance.dependencies?.sources ?? [];
+  const showShare = value !== null && instance.dependencies?.aggregation === 'sum';
   const totalAbs = sourceValues
     .filter((v): v is number => v !== null)
     .reduce((s, n) => s + Math.abs(n), 0);
@@ -321,7 +312,7 @@ function BreakdownPopover({
           className="h-6 px-1.5 text-[10px] text-muted-foreground"
           title="Разложение по источникам"
         >
-          breakdown
+          Источники
           <ChevronDown className="ml-0.5 h-3 w-3" />
         </Button>
       </PopoverTrigger>
@@ -336,8 +327,8 @@ function BreakdownPopover({
           {sources.map((src, i) => {
             const v = sourceValues[i];
             const pct = v !== null && totalAbs > 0 ? (Math.abs(v) / totalAbs) * 100 : 0;
-            const out = api?.get().values.get(src.blockId);
-            const label = (out?.label as string) ?? src.blockId.slice(0, 8);
+            const out = sourcePage(src.pageKey, pageKey) ? undefined : api?.get().values.get(src.blockId);
+            const label = (out?.label as string) ?? src.label ?? src.blockId.slice(0, 8);
             const field = src.field ?? 'value';
             return (
               <div key={`${src.blockId}-${i}`} className="rounded p-1 hover:bg-muted/50">
@@ -347,10 +338,10 @@ function BreakdownPopover({
                     <span className="ml-1 text-muted-foreground">.{field}</span>
                   </span>
                   <span className="shrink-0 font-medium tabular-nums">
-                    {v !== null ? fmt(v) : '—'}
+                    {v === null ? '—' : sourceMoney[i] ? formatRublesWithSettings(v, showKopecks) : formatPlainNumber(v)}
                   </span>
                 </div>
-                {v !== null && (
+                {showShare && v !== null && (
                   <div className="mt-0.5 h-1 overflow-hidden rounded-full bg-muted">
                     <div
                       className="h-full bg-primary/60"

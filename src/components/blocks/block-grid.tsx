@@ -18,6 +18,9 @@ import {
 } from '@/components/ui/alert-dialog';
 import type { BlockInstance } from '@/lib/blocks/types';
 import { getBlockDef, sanitizeBlocks } from '@/lib/blocks/registry';
+import { createLayoutWriter, type LayoutWriteStatus } from '@/lib/blocks/layout-writer';
+import { clearLayoutPins, inheritPagePeriod, narrowOzonLayout, OZON_DASHBOARD } from '@/lib/blocks/analytics-layout';
+import { OZON_MAX_PERIOD_DAYS } from '@/lib/blocks/analytics-period';
 import { BlockChrome } from './block-chrome';
 import { AddBlockDialog, type AddBlockResult } from './add-block-dialog';
 import { BlockSettingsDialog } from './block-settings-dialog';
@@ -27,6 +30,7 @@ import { PageSnapshotPublisher } from './page-snapshot-publisher';
 import {
   PagePeriodContext,
   PagePeriodProvider,
+  usePagePeriod,
 } from '@/lib/blocks/page-period-context';
 import {
   PageSourceContext,
@@ -387,7 +391,8 @@ export function BlockGrid(props: Props) {
   // не создаём дублирующих провайдеров, иначе inner state перебьёт outer.
   const hasPagePeriod = useContext(PagePeriodContext) !== null;
   const hasPageSource = useContext(PageSourceContext) !== null;
-  const inner = <BlockGridInner {...props} />;
+  const key = JSON.stringify([props.tenantId, props.workspaceId, props.pageKey]);
+  const inner = <BlockGridInner key={key} {...props} />;
   let wrapped = inner;
   if (!hasPageSource) {
     wrapped = (
@@ -397,8 +402,17 @@ export function BlockGrid(props: Props) {
     );
   }
   if (!hasPagePeriod) {
+    const hasOzonPeriod = props.pageKey === OZON_DASHBOARD || props.initialBlocks.some(
+      (block) => block.type.startsWith('unit.ozon-') && getBlockDef(block.type)?.usesPeriod,
+    );
     wrapped = (
-      <PagePeriodProvider pageKey={props.pageKey} defaultPreset="mtd">
+      <PagePeriodProvider
+        pageKey={props.pageKey}
+        tenantId={props.tenantId}
+        workspaceId={props.workspaceId}
+        maxDays={hasOzonPeriod ? OZON_MAX_PERIOD_DAYS : undefined}
+        defaultPreset="mtd"
+      >
         {wrapped}
       </PagePeriodProvider>
     );
@@ -438,7 +452,8 @@ function BlockGridInner({
       window.removeEventListener('block-open-settings', onOpenSettings as EventListener);
     };
   }, []);
-  const [saving, setSaving] = useState(false);
+  const [writeStatus, setWriteStatus] = useState<LayoutWriteStatus>('idle');
+  const resetting = writeStatus === 'resetting';
   /**
    * Режим визуализации: 'grid' — react-grid-layout, 'map' — node-editor
    * (React Flow) с раскладкой связей. Переключается кнопкой «Связи».
@@ -515,7 +530,6 @@ function BlockGridInner({
     [pageKey, workspaceId],
   );
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingBlocks = useRef<BlockInstance[] | null>(null);
   /**
    * Текущий breakpoint react-grid-layout. Нужен чтобы НЕ перезаписывать «канонический»
    * lg-layout позициями, авто-сгенерированными для узких экранов. Иначе после
@@ -526,104 +540,74 @@ function BlockGridInner({
    */
   const currentBreakpointRef = useRef<string>('lg');
 
-  const doSave = useCallback(
-    async (data: BlockInstance[]) => {
-      // CRITICAL SAFEGUARD: не сохраняем [] если у user'а БЫЛИ блоки
-      // и он не нажимал явно Reset / Remove. Это защита от race в RGL/state.
-      if (data.length === 0 && hadBlocksRef.current && !explicitClearRef.current) {
-        console.warn(
-          '[BlockGrid] Refused to save empty blocks (likely race condition). ' +
-            'User had blocks and did not explicitly clear them.'
-        );
-        return;
-      }
-      // После явного очищения — сбрасываем флаг (следующий save должен идти как обычно)
-      if (data.length === 0 && explicitClearRef.current) {
-        hadBlocksRef.current = false;
-        explicitClearRef.current = false;
-      } else if (data.length > 0) {
-        hadBlocksRef.current = true;
-      }
+  const { scope: periodScopeKey, resetAllOverrides } = usePagePeriod();
+  const mounted = useRef(false);
+  const currentBlocks = useRef(blocks);
+  useEffect(() => { currentBlocks.current = blocks; }, [blocks]);
 
-      setSaving(true);
-      try {
-        const res = await fetch(layoutUrl, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ blocks: data }),
-        });
-        if (!res.ok) {
-          const text = await res.text().catch(() => '');
-          console.error('[BlockGrid] save layout failed:', res.status, text);
-        }
-        // Очищаем pending только если он всё ещё указывает на эти же данные.
-        // Если пока летел fetch, пользователь сделал новые изменения — pendingBlocks
-        // уже указывает на них и НЕ должен быть обнулён (иначе flushSave потеряет их).
-        if (pendingBlocks.current === data) {
-          pendingBlocks.current = null;
-        }
-      } catch (e) {
-        console.error('save layout failed', e);
-      } finally {
-        setSaving(false);
-      }
+  const writer = useMemo(() => createLayoutWriter<BlockInstance[]>({
+    status: (status) => { if (mounted.current) setWriteStatus(status); },
+    async put(next) {
+      const body = JSON.stringify({ blocks: next });
+      // A single acknowledged PUT also covers flushes. Browsers cap keepalive bodies at 64 KiB.
+      const response = await fetch(layoutUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        keepalive: new TextEncoder().encode(body).byteLength < 64 * 1024,
+      });
+      return response.ok && (await response.json())?.ok === true;
     },
-    [layoutUrl]
-  );
-
-  const scheduleSave = useCallback(
-    (next: BlockInstance[]) => {
-      pendingBlocks.current = next;
-      if (saveTimer.current) clearTimeout(saveTimer.current);
-      // 300ms — очень короткий debounce для минимизации race condition с unload
-      saveTimer.current = setTimeout(() => {
-        doSave(next);
-      }, 300);
-    },
-    [doSave]
-  );
-
-  // Гарантированный флаш на unload — sendBeacon копирует данные в OS-level очередь и доставит их даже после закрытия вкладки
-  const flushSave = useCallback(() => {
-    if (saveTimer.current) {
-      clearTimeout(saveTimer.current);
-      saveTimer.current = null;
-    }
-    const data = pendingBlocks.current;
-    if (!data) return;
-    // CRITICAL SAFEGUARD: см. doSave — не сохраняем [] без явного намерения
-    if (data.length === 0 && hadBlocksRef.current && !explicitClearRef.current) {
-      console.warn('[BlockGrid] flushSave refused empty save (race condition guard)');
-      pendingBlocks.current = null;
-      return;
-    }
-    pendingBlocks.current = null;
-    const url = layoutUrl;
-    const payload = JSON.stringify({ blocks: data });
-    // sendBeacon — гарантированная доставка (поддерживает только POST), API имеет POST handler
-    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+    async reset() {
+      const response = await fetch(layoutUrl, { method: 'DELETE', keepalive: true });
+      if (!response.ok) return false;
+      const data = await response.json();
+      if (data?.ok !== true || !Array.isArray(data.blocks)) return false;
+      const next = inheritPagePeriod(sanitizeBlocks(data.blocks), (type) => !!getBlockDef(type)?.usesPeriod);
       try {
-        const blob = new Blob([payload], { type: 'application/json' });
-        const ok = navigator.sendBeacon(url, blob);
-        if (ok) return;
+        clearLayoutPins(window.localStorage, periodScopeKey, [...currentBlocks.current, ...next]);
       } catch {
-        // fallthrough
+        // Explicit global modes in the defaults work even when browser storage is blocked.
       }
-    }
-    // Fallback — fetch с keepalive
-    fetch(url, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: payload,
-      keepalive: true,
-    }).catch(() => {});
-  }, [layoutUrl]);
+      if (mounted.current) {
+        resetAllOverrides();
+        hadBlocksRef.current = next.length > 0;
+        explicitClearRef.current = false;
+        setBlocks(next);
+      }
+      return true;
+    },
+  }), [layoutUrl, periodScopeKey, resetAllOverrides]);
+
+  const cancelSaveTimer = useCallback(() => {
+    if (saveTimer.current !== null) clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+  }, []);
+
+  const scheduleSave = useCallback((next: BlockInstance[]) => {
+    // RGL can report an empty layout during mount. Only explicit removal may clear an occupied page.
+    if (writer.isResetting() || (!next.length && hadBlocksRef.current && !explicitClearRef.current)) return;
+    hadBlocksRef.current = next.length > 0;
+    explicitClearRef.current = false;
+    writer.stage(next);
+    cancelSaveTimer();
+    saveTimer.current = setTimeout(() => {
+      saveTimer.current = null;
+      void writer.flush();
+    }, 300);
+  }, [writer, cancelSaveTimer]);
+
+  const flushSave = useCallback(() => {
+    cancelSaveTimer();
+    void writer.flush();
+  }, [cancelSaveTimer, writer]);
 
   useEffect(() => {
-    const handleBeforeUnload = () => flushSave();
-    window.addEventListener('beforeunload', handleBeforeUnload);
+    mounted.current = true;
+    window.addEventListener('beforeunload', flushSave);
     return () => {
-      window.removeEventListener('beforeunload', handleBeforeUnload);
+      mounted.current = false;
+      window.removeEventListener('beforeunload', flushSave);
       flushSave();
     };
   }, [flushSave]);
@@ -695,30 +679,18 @@ function BlockGridInner({
       minW: getBlockDef(b.type)?.minSize.w ?? 1,
       minH: getBlockDef(b.type)?.minSize.h ?? 1,
     }));
-    if (pageKey !== 'marketplaces-ozon-dashboard') return { lg, md: lg };
-    // Узкое окно переносит блоки в один столбец. Высота учитывает переносы
-    // фильтров и подписей. Сохранённая раскладка рабочего стола не меняется.
-    const narrow = (cols: number) => {
-      const minRows: Record<string, number> = {
-        'unit.ozon-analytics': cols === COLS.xxs ? 16 : 12,
-        'unit.ozon-kpi': cols === COLS.xxs ? 10 : 9,
-        'unit.ozon-chart': 8,
-        'unit.ozon-abc': 8,
-      };
-      let top = 0;
-      return lg.map((item, index) => ({ item, type: blocks[index].type }))
-        .sort((a, b) => a.item.y - b.item.y || a.item.x - b.item.x)
-        .map(({ item, type }) => {
-          const h = Math.max(item.h, minRows[type] ?? 1);
-          const next = { ...item, x: 0, y: top, w: cols, minW: Math.min(item.minW, cols), h };
-          top += h;
-          return next;
-        });
+    if (pageKey !== OZON_DASHBOARD) return { lg, md: lg };
+    return {
+      lg,
+      md: lg,
+      sm: narrowOzonLayout(blocks, lg, COLS.sm),
+      xs: narrowOzonLayout(blocks, lg, COLS.xs),
+      xxs: narrowOzonLayout(blocks, lg, COLS.xxs),
     };
-    return { lg, md: lg, xs: narrow(COLS.xs), xxs: narrow(COLS.xxs) };
   }, [blocks, pageKey]);
 
   function onLayoutChange(layout: Layout[]) {
+    if (writer.isResetting()) return;
     // CRITICAL: на узких breakpoint'ах (sm/xs/xxs) RGL авто-генерирует layout
     // из lg (12-col → 6/4/2 cols), и onLayoutChange приходит с этими «сжатыми»
     // позициями. Если их сохранить в blocks, оригинальный lg-layout будет
@@ -729,6 +701,8 @@ function BlockGridInner({
     // возврате к широкому экрану — то, что нужно.
     const bp = currentBreakpointRef.current;
     if (bp !== 'lg' && bp !== 'md') return;
+    // При первом измерении ResizeObserver может ещё не успеть обновить bp.
+    if (pageKey === OZON_DASHBOARD && (gridContainerRef.current?.clientWidth ?? 0) < BREAKPOINTS.md) return;
 
     setBlocks((prev) => {
       // SAFETY: если RGL прислал пустой layout, а блоки есть — игнорируем (баг RGL во время mount)
@@ -908,28 +882,19 @@ function BlockGridInner({
     });
   }
 
+  function applyPeriodToAll() {
+    // Один снимок текущей раскладки, без перезаписи колонок, фильтров или оформления.
+    setBlocks((prev) => {
+      const next = inheritPagePeriod(prev, (type) => !!getBlockDef(type)?.usesPeriod);
+      if (next !== prev) scheduleSave(next);
+      return next;
+    });
+  }
+
   async function performReset() {
-    setShowResetConfirm(false);
-    // Отменяем любой pending save — он бы перезаписал дефолты
-    if (saveTimer.current) {
-      clearTimeout(saveTimer.current);
-      saveTimer.current = null;
-    }
-    pendingBlocks.current = null;
-    setSaving(true);
-    try {
-      const res = await fetch(layoutUrl, { method: 'DELETE' });
-      const data = await res.json();
-      if (data.ok) {
-        const next = sanitizeBlocks(data.blocks ?? []);
-        // Reset = явное намерение, но он возвращает дефолтный набор (обычно НЕ пустой)
-        hadBlocksRef.current = next.length > 0;
-        explicitClearRef.current = false;
-        setBlocks(next);
-      }
-    } finally {
-      setSaving(false);
-    }
+    cancelSaveTimer();
+    await writer.reset();
+    if (mounted.current) setShowResetConfirm(false);
   }
 
   function resetToDefaults() {
@@ -1015,25 +980,41 @@ function BlockGridInner({
   );
 
   const content = viewMode === 'map' ? mapEl : grid;
+  const periodHeader = viewMode === 'grid' && showPanel && (
+    <PagePeriodHeader
+      description={periodPanelDescription}
+      showSourceFilter={showSourceFilter}
+      onApplyToAll={applyPeriodToAll}
+    />
+  );
 
   return (
     <BlockValuesProvider>
       <PageSnapshotPublisher pageKey={pageKey} blocks={blocks} />
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-y-1">
-          <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-            {saving && <span>Сохранение…</span>}
-          {editMode && (
-            <span className="inline-flex h-5 items-center rounded-full bg-amber-50 px-2 font-medium text-amber-700 ring-1 ring-inset ring-amber-200 dark:bg-amber-950 dark:text-amber-400 dark:ring-amber-800">
-              Редактирование
-            </span>
-          )}
-        </div>
-        <div className="flex flex-wrap items-center justify-end gap-1.5">
-          {/* Период + источник — компактный inline прямо в тулбаре (только в гриде) */}
-          {viewMode === 'grid' && showPanel && (
-            <PagePeriodHeader showSourceFilter={showSourceFilter} />
-          )}
+      <div className="min-w-0 space-y-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          {pageKey === OZON_DASHBOARD && periodHeader}
+          <div className="flex min-w-0 flex-wrap items-center gap-2 text-[11px] text-muted-foreground empty:hidden">
+            {writeStatus === 'saving' && <span role="status">Сохранение…</span>}
+            {(writeStatus === 'save-error' || writeStatus === 'reset-error') && (
+              <div role="alert" className="flex flex-wrap items-center gap-x-2 text-xs text-destructive">
+                <span>{writeStatus === 'reset-error'
+                  ? 'Не удалось сбросить раскладку.'
+                  : 'Изменения не сохранены.'}</span>
+                <button type="button" className="min-h-8 font-medium underline underline-offset-2"
+                  onClick={writeStatus === 'reset-error' ? resetToDefaults : flushSave}>
+                  Повторить
+                </button>
+              </div>
+            )}
+            {editMode && (
+              <span className="inline-flex h-5 items-center rounded-full bg-amber-50 px-2 font-medium text-amber-700 ring-1 ring-inset ring-amber-200 dark:bg-amber-950 dark:text-amber-400 dark:ring-amber-800">
+                Редактирование
+              </span>
+            )}
+          </div>
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5">
+          {pageKey !== OZON_DASHBOARD && periodHeader}
           {/* Переключатель Грид ↔ Карта связей */}
           {blocks.length > 0 && (
             <Button
@@ -1173,22 +1154,28 @@ function BlockGridInner({
         onApply={applyAiAction}
       />
 
-      <AlertDialog open={showResetConfirm} onOpenChange={setShowResetConfirm}>
+      <AlertDialog open={showResetConfirm} onOpenChange={(open) => {
+        if (!writer.isResetting()) setShowResetConfirm(open);
+      }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Сбросить раскладку к исходной?</AlertDialogTitle>
             <AlertDialogDescription>
-              Все пользовательские блоки и настройки этой страницы будут удалены и
-              заменены дефолтным набором. Действие нельзя отменить.
+              Блоки и их настройки вернутся к исходному виду. Выбранный период страницы сохранится.
+              Отменить сброс нельзя.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Отмена</AlertDialogCancel>
+            <AlertDialogCancel disabled={resetting}>Отмена</AlertDialogCancel>
             <AlertDialogAction
-              onClick={performReset}
+              disabled={resetting}
+              onClick={(event) => {
+                event.preventDefault();
+                void performReset();
+              }}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
-              Сбросить
+              {resetting ? 'Сбрасываем…' : 'Сбросить'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

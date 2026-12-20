@@ -94,10 +94,17 @@ export type ClusterStockAgg = {
 export type OrdersByWarehouse = {
   warehouseName: string | null;
   orders: number;
+  /** Old callers supply rubles. The query sums integer kopecks per unit. */
   revenueRub: number;
+  units?: number;
+  source?: StockSource;
 };
 
-type Bucket = { orders: number; revenue: number };
+export type WarehousePostings = Omit<OrdersByWarehouse, 'revenueRub'> & {
+  orderValueKopecks: number;
+};
+
+type Bucket = { orders: number; units: number; orderValueKopecks: number; revenue: number };
 
 export type ResolvedOrders = {
   /** clusterId → заказы/выручка. */
@@ -115,16 +122,18 @@ export type ResolvedOrders = {
 };
 
 function emptyBucket(): Bucket {
-  return { orders: 0, revenue: 0 };
+  return { orders: 0, units: 0, orderValueKopecks: 0, revenue: 0 };
 }
 
-function addTo(bucket: Bucket, orders: number, revenue: number): void {
-  bucket.orders += orders;
-  bucket.revenue += revenue;
+function addTo(bucket: Bucket, value: Omit<Bucket, 'revenue'>): void {
+  bucket.orders += value.orders;
+  bucket.units += value.units;
+  bucket.orderValueKopecks += value.orderValueKopecks;
+  bucket.revenue = bucket.orderValueKopecks / 100;
 }
 
 /** Заказы периода, схлопнутые до пары (кластер, склад). */
-export type WarehouseOrdersBucket = {
+export type WarehouseOrdersBucket = Bucket & {
   /** Ключ строки кластера: `clusterId` | `__no_cluster__` | `__no_warehouse__`. */
   rowKey: string;
   clusterId: string | null;
@@ -134,8 +143,6 @@ export type WarehouseOrdersBucket = {
   warehouseKey: string;
   /** Имя склада для показа: каноническое из справочника, иначе сырое. */
   warehouseName: string;
-  orders: number;
-  revenue: number;
 };
 
 /**
@@ -162,7 +169,7 @@ export type WarehouseOrdersBucket = {
  * между двумя строками таблицы.
  */
 export function resolveOrdersToWarehouses(
-  rows: OrdersByWarehouse[],
+  rows: Array<OrdersByWarehouse | WarehousePostings>,
   directory: Map<string, ClusterRef>,
   stockFallback: Map<string, ClusterRef>,
   fbsWarehouses?: ReadonlySet<string>,
@@ -173,11 +180,13 @@ export function resolveOrdersToWarehouses(
 
   for (const row of rows) {
     const orders = Number(row.orders ?? 0);
-    const revenue = Number(row.revenueRub ?? 0);
+    const orderValueKopecks = 'orderValueKopecks' in row
+      ? row.orderValueKopecks
+      : Math.round(row.revenueRub * 100);
     const warehouseKey = normalizeWarehouseName(row.warehouseName);
     const rawName = (row.warehouseName ?? '').trim();
 
-    let seed: Omit<WarehouseOrdersBucket, 'orders' | 'revenue'>;
+    let seed: Omit<WarehouseOrdersBucket, keyof Bucket>;
     if (!warehouseKey) {
       seed = {
         rowKey: NO_WAREHOUSE_ROW_KEY,
@@ -187,7 +196,7 @@ export function resolveOrdersToWarehouses(
         warehouseKey: '',
         warehouseName: NO_WAREHOUSE_LABEL,
       };
-    } else if (fbsWarehouses?.has(warehouseKey)) {
+    } else if (row.source === 'FBS' || (!row.source && fbsWarehouses?.has(warehouseKey))) {
       seed = {
         rowKey: FBS_ROW_KEY,
         clusterId: null,
@@ -220,11 +229,10 @@ export function resolveOrdersToWarehouses(
     const mapKey = `${seed.rowKey}\x00${seed.warehouseKey}`;
     let bucket = out.get(mapKey);
     if (!bucket) {
-      bucket = { ...seed, orders: 0, revenue: 0 };
+      bucket = { ...seed, ...emptyBucket() };
       out.set(mapKey, bucket);
     }
-    bucket.orders += orders;
-    bucket.revenue += revenue;
+    addTo(bucket, { orders, units: row.units ?? 0, orderValueKopecks });
   }
 
   return Array.from(out.values());
@@ -243,15 +251,15 @@ export function foldWarehouseOrdersToClusters(
 
   for (const b of buckets) {
     if (b.rowKey === NO_WAREHOUSE_ROW_KEY) {
-      addTo(noWarehouse, b.orders, b.revenue);
+      addTo(noWarehouse, b);
       continue;
     }
     if (b.rowKey === FBS_ROW_KEY) {
-      addTo(fbs, b.orders, b.revenue);
+      addTo(fbs, b);
       continue;
     }
     if (b.rowKey === NO_CLUSTER_ROW_KEY) {
-      addTo(unknownWarehouse, b.orders, b.revenue);
+      addTo(unknownWarehouse, b);
       if (b.warehouseName) unresolved.add(b.warehouseName);
       continue;
     }
@@ -268,7 +276,7 @@ export function foldWarehouseOrdersToClusters(
       bucket = emptyBucket();
       byClusterId.set(clusterId, bucket);
     }
-    addTo(bucket, b.orders, b.revenue);
+    addTo(bucket, b);
   }
 
   return {
@@ -283,7 +291,7 @@ export function foldWarehouseOrdersToClusters(
 
 /** Раскладывает заказы периода по кластерам (свёртка `resolveOrdersToWarehouses`). */
 export function resolveOrdersToClusters(
-  rows: OrdersByWarehouse[],
+  rows: Array<OrdersByWarehouse | WarehousePostings>,
   directory: Map<string, ClusterRef>,
   stockFallback: Map<string, ClusterRef>,
   fbsWarehouses?: ReadonlySet<string>,
@@ -335,10 +343,24 @@ export type WarehouseAggRow = {
    */
   skuCount: number;
   ordersInPeriod: number;
+  unitsInPeriod: number;
+  orderValueKopecks: number;
+  /** Compatibility only. Value of placed orders in rubles. */
   revenueInPeriod: number;
   /** Доля от ОБЩЕГО остатка (тот же знаменатель, что у кластеров). */
   sharePct: number;
 };
+
+function addOrderMetrics(row: ClusterAggRow | WarehouseAggRow, bucket: Bucket): void {
+  row.ordersInPeriod += bucket.orders;
+  row.unitsInPeriod += bucket.units;
+  row.orderValueKopecks += bucket.orderValueKopecks;
+  row.revenueInPeriod = row.orderValueKopecks / 100;
+}
+
+export function stockDays(free: number, units: number, days: number): number | null {
+  return units > 0 && days > 0 ? Math.round((free * days) / units) : null;
+}
 
 /** Свёрнутый «хвост» складов, не попавших в топ-N. */
 export type HiddenWarehousesAgg = Omit<WarehouseAggRow, 'warehouseName'> & {
@@ -354,6 +376,8 @@ export const WAREHOUSE_SORT_KEYS = [
   'promisedStock',
   'skuCount',
   'ordersInPeriod',
+  'unitsInPeriod',
+  'dsiDays',
   'revenueInPeriod',
 ] as const;
 export type WarehouseSortKey = (typeof WAREHOUSE_SORT_KEYS)[number];
@@ -383,6 +407,9 @@ export type ClusterAggRow = {
   /** Уникальных SKU в кластере (COUNT DISTINCT, не число строк sku×склад). */
   skuCount: number;
   ordersInPeriod: number;
+  unitsInPeriod: number;
+  orderValueKopecks: number;
+  /** Compatibility only. Value of placed orders in rubles. */
   revenueInPeriod: number;
   sharePct: number;
   /** Заполняется только при `groupBy='warehouse'` (топ-N по выбранной метрике). */
@@ -428,6 +455,8 @@ export function buildClusterRows(
         totalStock: 0,
         skuCount: 0,
         ordersInPeriod: 0,
+        unitsInPeriod: 0,
+        orderValueKopecks: 0,
         revenueInPeriod: 0,
         sharePct: 0,
       };
@@ -461,8 +490,7 @@ export function buildClusterRows(
         clusterName: ref?.clusterName ?? `Кластер ${clusterId}`,
         clusterType: ref?.clusterType ?? null,
       });
-      row.ordersInPeriod += bucket.orders;
-      row.revenueInPeriod += bucket.revenue;
+      addOrderMetrics(row, bucket);
     }
 
     if (orders.unknownWarehouse.orders > 0 || orders.unknownWarehouse.revenue > 0) {
@@ -471,8 +499,7 @@ export function buildClusterRows(
         clusterName: NO_CLUSTER_LABEL,
         clusterType: null,
       });
-      row.ordersInPeriod += orders.unknownWarehouse.orders;
-      row.revenueInPeriod += orders.unknownWarehouse.revenue;
+      addOrderMetrics(row, orders.unknownWarehouse);
     }
 
     if (orders.noWarehouse.orders > 0 || orders.noWarehouse.revenue > 0) {
@@ -481,8 +508,7 @@ export function buildClusterRows(
         clusterName: NO_WAREHOUSE_LABEL,
         clusterType: null,
       });
-      row.ordersInPeriod += orders.noWarehouse.orders;
-      row.revenueInPeriod += orders.noWarehouse.revenue;
+      addOrderMetrics(row, orders.noWarehouse);
     }
 
     if (orders.fbs.orders > 0 || orders.fbs.revenue > 0) {
@@ -491,8 +517,7 @@ export function buildClusterRows(
         clusterName: FBS_LABEL,
         clusterType: null,
       });
-      row.ordersInPeriod += orders.fbs.orders;
-      row.revenueInPeriod += orders.fbs.revenue;
+      addOrderMetrics(row, orders.fbs);
     }
   }
 
@@ -521,6 +546,8 @@ function emptyWarehouseRow(warehouseName: string): WarehouseAggRow {
     totalStock: 0,
     skuCount: 0,
     ordersInPeriod: 0,
+    unitsInPeriod: 0,
+    orderValueKopecks: 0,
     revenueInPeriod: 0,
     sharePct: 0,
   };
@@ -536,8 +563,9 @@ function compareWarehouses(
     const cmp = a.warehouseName.localeCompare(b.warehouseName, 'ru');
     return dir === 'asc' ? cmp : -cmp;
   }
-  const av = a[key];
-  const bv = b[key];
+  const av = key === 'dsiDays' ? (a.unitsInPeriod ? a.freeStock / a.unitsInPeriod : null) : a[key];
+  const bv = key === 'dsiDays' ? (b.unitsInPeriod ? b.freeStock / b.unitsInPeriod : null) : b[key];
+  if (av === null || bv === null) return av === bv ? 0 : av === null ? 1 : -1;
   const cmp = av - bv;
   if (cmp !== 0) return dir === 'asc' ? cmp : -cmp;
   // Тай-брейк не зависит от направления — сортировка стабильна между запросами.
@@ -616,8 +644,7 @@ export function attachWarehousesToClusters(
 
   for (const b of orders ?? []) {
     const row = ensure(b.rowKey, b.warehouseKey, b.warehouseName);
-    row.ordersInPeriod += b.orders;
-    row.revenueInPeriod += b.revenue;
+    addOrderMetrics(row, b);
   }
 
   let grandTotal = 0;
@@ -646,7 +673,9 @@ export function attachWarehousesToClusters(
               acc.totalStock += w.totalStock;
               acc.skuCount += w.skuCount;
               acc.ordersInPeriod += w.ordersInPeriod;
-              acc.revenueInPeriod += w.revenueInPeriod;
+              acc.unitsInPeriod += w.unitsInPeriod;
+              acc.orderValueKopecks += w.orderValueKopecks;
+              acc.revenueInPeriod = acc.orderValueKopecks / 100;
               acc.sharePct += w.sharePct;
               return acc;
             },
@@ -658,6 +687,8 @@ export function attachWarehousesToClusters(
               totalStock: 0,
               skuCount: 0,
               ordersInPeriod: 0,
+              unitsInPeriod: 0,
+              orderValueKopecks: 0,
               revenueInPeriod: 0,
               sharePct: 0,
             },

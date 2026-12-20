@@ -12,8 +12,7 @@ import {
   finishSyncJob,
   getAccount,
   setSyncJobRunning,
-  updateAccountLastSync,
-  updateAccountPerfStatus,
+  refreshSyncJob,
   updateSyncJobStage,
 } from '@/lib/marketplaces/queries';
 import { OzonClient } from '../client';
@@ -35,6 +34,7 @@ import { syncAnalyticsDataStage } from './analytics-data';
 import { syncClustersStage } from './clusters';
 import { syncWarehouseStocksStage } from './warehouse-stocks';
 import { syncFbsWarehouseStocksStage } from './fbs-warehouse-stocks';
+import { HEARTBEAT_MS } from './job-scope';
 import type { StageContext, StageResult } from './types';
 import {
   OZON_FULL_STAGES,
@@ -102,8 +102,10 @@ export type RunFullSyncArgs = {
    */
   overrideFromDate?: string;
   overrideToDate?: string;
-  /** v0.22.1: Принудительная перезапись (см. StageContext.force). */
+  /** Request fresh numbered realization exports. Never forces changes to ad reports. */
   force?: boolean;
+  /** Mac scheduler soft limit. Never inferred from the requested report dates. */
+  deadlineAt?: number;
 };
 
 /**
@@ -121,41 +123,51 @@ export function resolveStagesToRun(
 }
 
 export async function runFullSync(args: RunFullSyncArgs): Promise<void> {
+  const jobStartedAt = new Date();
+  await setSyncJobRunning(args);
+  // Report generation can outlast a stale-job threshold. Do not keep a SQL transaction open.
+  let busy = false;
+  const timer = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      await refreshSyncJob(args);
+    } catch {
+      // Each stage transition and destructive write checks the current owner independently.
+      console.warn('[marketplaces] sync heartbeat unavailable');
+    } finally {
+      busy = false;
+    }
+  }, HEARTBEAT_MS);
+  timer.unref();
   try {
-    await runFullSyncInner(args);
-  } catch (e) {
-    // Любой throw до/вне стейджей (например, провал расшифровки API-ключа
-    // после смены MARKETPLACE_SECRET_KEY/INBOX_SECRET_KEY) раньше оставлял
-    // job в pending навсегда — GlobalSyncIndicator бесконечно показывал
-    // «подготовку к синхронизации». Финализируем job и аккаунт как error.
-    const message = e instanceof Error ? e.message : String(e);
+    await runFullSyncInner(args, jobStartedAt);
+  } catch {
+    const message = 'Синхронизация прервана. Проверьте подключение магазина и повторите запуск.';
     try {
       await finishSyncJob({
-        jobId: args.jobId,
+        ...args,
         status: 'error',
         errors: [{ message, at: new Date().toISOString() }],
+        account: { sellerSucceeded: false },
       });
-      await updateAccountLastSync({
-        tenantId: args.tenantId,
-        id: args.accountId,
-        status: 'error',
-        error: message,
-      });
-    } catch (finalizeError) {
-      console.error(
-        '[marketplaces] runFullSync error-finalize failed:',
-        finalizeError,
-      );
+    } catch {
+      console.error('[marketplaces] sync could not be finalized');
     }
-    throw e;
+    throw new Error(message);
+  } finally {
+    clearInterval(timer);
   }
 }
 
-async function runFullSyncInner(args: RunFullSyncArgs): Promise<void> {
+const SELLER_ACCESS_ERROR = 'Проверьте ключ и подключение Ozon Seller.';
+const PERF_ACCESS_ERROR = 'Проверьте Client ID и секрет Ozon Performance.';
+
+async function runFullSyncInner(args: RunFullSyncArgs, jobStartedAt: Date): Promise<void> {
   const account = await getAccount({ tenantId: args.tenantId, id: args.accountId });
   if (!account || account.marketplace !== 'ozon') {
     await finishSyncJob({
-      jobId: args.jobId,
+      ...args,
       status: 'error',
       errors: [{ message: 'Account not found', at: new Date().toISOString() }],
     });
@@ -165,30 +177,48 @@ async function runFullSyncInner(args: RunFullSyncArgs): Promise<void> {
   // Recheck before decrypting, even for background callers or forced single stages.
   if (isTransferOnly(account.syncSettings)) {
     await finishSyncJob({
-      jobId: args.jobId,
+      ...args,
       status: 'error',
       errors: [{ message: TRANSFER_ONLY_MESSAGE, at: new Date().toISOString() }],
     });
     return;
   }
-  const apiKey = decryptAccountApiKey(account);
-  const client = new OzonClient({ clientId: account.clientId, apiKey });
   const settings = { ...DEFAULT_OZON_SYNC_SETTINGS, ...(account.syncSettings ?? {}) };
-
-  // Опционально готовим Performance API клиент (если перф-креды есть).
+  const stagesToRun = resolveStagesToRun(args);
+  const requested = (stage: OzonStageKind) => args.onlyStage === stage || args.stagesOverride?.[stage] === true;
+  const enabled = (stage: OzonStageKind) => args.onlyStage === stage ||
+    (args.stagesOverride?.[stage] ?? (settings as Record<string, unknown>)[stage] !== false);
+  // Do not open the other family's secret for a scoped refresh. Report credential failures
+  // only on that family's enabled stages, without logging the decryption error.
+  let seller: OzonClient | null = null;
+  if (stagesToRun.some((stage) => !PERF_STAGES.has(stage) && enabled(stage))) {
+    try {
+      const apiKey = decryptAccountApiKey(account);
+      if (apiKey && account.clientId) seller = new OzonClient({ clientId: account.clientId, apiKey, deadlineAt: args.deadlineAt });
+    } catch {
+      seller = null;
+    }
+  }
+  const hasPerfConfig = Boolean(account.perfClientId || account.perfClientSecretEnc);
   let perfClient: OzonPerformanceClient | null = null;
-  const perfSecret = decryptAccountPerfSecret(account);
-  if (account.perfClientId && perfSecret) {
-    perfClient = new OzonPerformanceClient({
-      accountId: account.id,
-      clientId: account.perfClientId,
-      clientSecret: perfSecret,
-    });
+  if (account.perfClientId && account.perfClientSecretEnc &&
+      stagesToRun.some((stage) => PERF_STAGES.has(stage) && enabled(stage))) {
+    try {
+      const clientSecret = decryptAccountPerfSecret(account);
+      if (clientSecret) perfClient = new OzonPerformanceClient({
+        accountId: account.id, clientId: account.perfClientId, clientSecret, deadlineAt: args.deadlineAt,
+      });
+    } catch {
+      perfClient = null;
+    }
   }
 
-  await setSyncJobRunning(args.jobId);
-
+  const perfSnapshot: NonNullable<StageContext['perfSnapshot']> = {};
   const baseCtx = {
+    jobId: args.jobId,
+    jobStartedAt,
+    deadlineAt: args.deadlineAt,
+    perfSnapshot,
     tenantId: args.tenantId,
     userId: args.userId,
     accountId: args.accountId,
@@ -198,6 +228,8 @@ async function runFullSyncInner(args: RunFullSyncArgs): Promise<void> {
   let totalProcessed = 0;
   let anyFailure = false;
   let anySuccess = false;
+  let sellerStageSucceeded = false;
+  let sellerStageFailed = false;
   let perfStageSucceeded = false;
   let perfStageFailedMessage: string | null = null;
   // Собираем per-stage метрики для lastSyncSummary — UI читает оттуда
@@ -213,30 +245,21 @@ async function runFullSyncInner(args: RunFullSyncArgs): Promise<void> {
     }
   > = {};
 
-  const stagesToRun = resolveStagesToRun(args);
-
   for (const stage of stagesToRun) {
-    const overrideValue = args.stagesOverride?.[stage];
-    const enabled = overrideValue !== undefined
-      ? overrideValue
-      : (settings as Record<string, unknown>)[stage] !== false;
     const isPerfStage = PERF_STAGES.has(stage);
-    const skipPerfNoCreds = isPerfStage && !perfClient;
+    const skipPerfNoCreds = isPerfStage && !hasPerfConfig && !requested(stage);
 
-    if (!enabled || skipPerfNoCreds) {
+    if (!enabled(stage) || skipPerfNoCreds) {
       const state: SyncStageState = {
         status: 'skipped',
         startedAt: new Date().toISOString(),
         finishedAt: new Date().toISOString(),
         durationMs: 0,
-        error: skipPerfNoCreds ? 'Performance API креды не подключены' : undefined,
+        error: enabled(stage) && skipPerfNoCreds ? 'Ozon Performance не подключён.' : undefined,
       };
-      await updateSyncJobStage({ jobId: args.jobId, stage, state });
-      stageSummary[stage] = {
-        ok: true,
-        itemsProcessed: 0,
-        error: skipPerfNoCreds ? 'Performance API креды не подключены' : undefined,
-      };
+      await updateSyncJobStage({ ...args, stage, state });
+      // The job already records the skipped stage. Publishing it as OK makes a
+      // Performance-only manual refresh appear to have updated seller finances.
       continue;
     }
 
@@ -244,23 +267,41 @@ async function runFullSyncInner(args: RunFullSyncArgs): Promise<void> {
       status: 'running',
       startedAt: new Date().toISOString(),
     };
-    await updateSyncJobStage({ jobId: args.jobId, stage, state: runningState });
+    await updateSyncJobStage({ ...args, stage, state: runningState });
 
-    const result = await STAGE_RUNNERS[stage]({
-      ...baseCtx,
-      client,
-      perfClient,
-      settings,
-      overrideFromDate: args.overrideFromDate,
-      overrideToDate: args.overrideToDate,
-      force: args.force,
-    });
+    let unavailable: string | undefined;
+    if (args.deadlineAt !== undefined && Date.now() >= args.deadlineAt) {
+      unavailable = 'Время ночной синхронизации истекло. Этап не запускался.';
+    } else if (isPerfStage && !perfClient) {
+      unavailable = hasPerfConfig ? PERF_ACCESS_ERROR : 'Ozon Performance не подключён.';
+    } else if (!isPerfStage && !seller) {
+      unavailable = SELLER_ACCESS_ERROR;
+    }
+    const result: StageResult = unavailable
+      ? { ok: false, error: unavailable, itemsProcessed: 0, durationMs: 0 }
+      : await STAGE_RUNNERS[stage]({
+          ...baseCtx,
+          // Performance stages do not need Seller credentials. Fail closed on accidental access.
+          get client() {
+            if (!seller || isPerfStage) throw new Error(SELLER_ACCESS_ERROR);
+            return seller;
+          },
+          perfClient: isPerfStage ? perfClient : null,
+          settings,
+          overrideFromDate: args.overrideFromDate,
+          overrideToDate: args.overrideToDate,
+          force: args.force,
+        });
     totalProcessed += result.itemsProcessed;
 
     if (isPerfStage) {
       if (result.ok) perfStageSucceeded = true;
       else if (!perfStageFailedMessage)
         perfStageFailedMessage = result.error ?? 'Performance API stage error';
+    } else if (result.ok) {
+      sellerStageSucceeded = true;
+    } else {
+      sellerStageFailed = true;
     }
 
     if (!result.ok) {
@@ -284,7 +325,7 @@ async function runFullSyncInner(args: RunFullSyncArgs): Promise<void> {
       error: result.error,
       warnings: result.warnings && result.warnings.length > 0 ? result.warnings : undefined,
     };
-    await updateSyncJobStage({ jobId: args.jobId, stage, state: finishedState });
+    await updateSyncJobStage({ ...args, stage, state: finishedState });
     stageSummary[stage] = {
       ok: result.ok,
       itemsProcessed: result.itemsProcessed,
@@ -294,6 +335,10 @@ async function runFullSyncInner(args: RunFullSyncArgs): Promise<void> {
     };
   }
 
+  if (!anySuccess && !anyFailure) {
+    errors.push({ message: 'Нет доступных этапов для синхронизации.', at: new Date().toISOString() });
+    anyFailure = true;
+  }
   const jobStatus: SyncJobStatus = anyFailure
     ? anySuccess
       ? 'partial'
@@ -301,38 +346,16 @@ async function runFullSyncInner(args: RunFullSyncArgs): Promise<void> {
     : 'success';
 
   await finishSyncJob({
-    jobId: args.jobId,
+    ...args,
     status: jobStatus,
     itemsProcessed: totalProcessed,
     errors,
-  });
-
-  await updateAccountLastSync({
-    tenantId: args.tenantId,
-    id: args.accountId,
-    status: jobStatus === 'success' ? 'success' : jobStatus === 'partial' ? 'partial' : 'error',
-    error: errors.length > 0 ? errors[0].message : undefined,
-    summary: {
-      stages: Object.fromEntries(
-        stagesToRun.map((s) => {
-          const entry = stageSummary[s];
-          if (entry) return [s, entry];
-          return [s, { ok: !errors.some((e) => e.stage === s), itemsProcessed: 0 }];
-        }),
-      ),
-      totalItems: totalProcessed,
-      totalErrors: errors.length,
+    account: {
+      summary: { stages: stageSummary, totalItems: totalProcessed, totalErrors: errors.length },
+      sellerSucceeded: sellerStageSucceeded && !sellerStageFailed,
+      performance: hasPerfConfig && (perfStageSucceeded || perfStageFailedMessage)
+        ? { error: perfStageFailedMessage }
+        : undefined,
     },
   });
-
-  // Отдельный perf-статус (UI его показывает в карточке аккаунта).
-  if (perfClient && (perfStageSucceeded || perfStageFailedMessage)) {
-    await updateAccountPerfStatus({
-      tenantId: args.tenantId,
-      id: args.accountId,
-      status: perfStageSucceeded && !perfStageFailedMessage ? 'active' : 'error',
-      error: perfStageFailedMessage,
-      lastSyncAt: perfStageSucceeded ? new Date() : null,
-    });
-  }
 }

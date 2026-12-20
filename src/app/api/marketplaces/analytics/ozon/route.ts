@@ -1,6 +1,6 @@
 // PURPOSE: Отдать аналитику выбранного магазина Ozon в границах текущего арендатора.
 import { NextResponse, type NextRequest } from 'next/server';
-import { auth } from '@/lib/auth';
+import { requireTenantRoute } from '@/lib/auth/guards';
 import { getProductAnalytics } from '@/lib/marketplaces/ozon/product-analytics';
 import {
   parseOzonPeriodFromRequest,
@@ -13,10 +13,8 @@ export const runtime = 'nodejs';
 
 export async function GET(req: NextRequest) {
   try {
-    const session = await auth();
-    if (!session?.tenantId) {
-      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-    }
+    const tenant = await requireTenantRoute();
+    if (!tenant.ok) return tenant.response;
     const url = new URL(req.url);
     const accountId = url.searchParams.get('accountId');
     const requested = ['fromDate', 'toDateExclusive', 'from', 'to'].some((key) =>
@@ -37,7 +35,8 @@ export async function GET(req: NextRequest) {
       );
     }
     return NextResponse.json(
-      await getProductAnalytics(session.tenantId, accountId || null, resolvedPeriod),
+      await getProductAnalytics(tenant.ctx.tenantId, accountId, resolvedPeriod, url.searchParams.get('compare') === 'previous'),
+      { headers: { 'Cache-Control': 'private, no-store' } },
     );
   } catch {
     return NextResponse.json(

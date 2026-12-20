@@ -20,8 +20,9 @@
 //
 // Коды возврата (их читает systemd):
 //   0 — всё синхронизировано, либо пропущено из-за уже идущего синка
-//   1 — хотя бы один аккаунт упал (исключение или job.status='error')
+//   1 — ошибка загрузки, истекло время или не все магазины завершены в строгом режиме
 //   2 — ошибка запуска (нет DATABASE_URL, битые аргументы)
+//   3 — в строгом режиме все магазины заняты, загрузка не начиналась
 
 import path from 'path';
 import { config as loadEnv } from 'dotenv';
@@ -32,10 +33,12 @@ import {
   type OzonSyncSettings,
   type SyncStageState,
 } from '../src/lib/db/schema/marketplaces';
-import { tenants } from '../src/lib/db/schema/tenants';
-import { memberships, users } from '../src/lib/db/schema/users';
+import { memberships } from '../src/lib/db/schema/users';
 import type { DB } from '../src/lib/db/client';
 import { isTransferOnly, OZON_FULL_STAGES, type OzonStageKind } from '../src/lib/marketplaces/types';
+import {
+  dailySyncExitCode, MIN_STALE_MINUTES, STALE_RUNNING_MINUTES, validSyncScopeId,
+} from '../src/lib/marketplaces/ozon/sync/job-scope';
 
 // ---------------------------------------------------------------------------
 // ENV. Грузим ДО динамического импорта db-клиента: `src/lib/env.ts` валидирует
@@ -68,9 +71,8 @@ type Options = {
   takeOverStale: boolean;
   staleMinutes: number;
   strict: boolean;
+  deadlineAt?: number;
 };
-
-const DEFAULT_STALE_MINUTES = 90;
 
 const HELP = `
 Ежедневная синхронизация Ozon (headless).
@@ -82,8 +84,9 @@ const HELP = `
   --take-over-stale       Считать job'ы pending/running без активности дольше
                           порога мёртвыми: закрыть как error и синхронизировать.
                           Без флага такой аккаунт просто пропускается.
-  --stale-minutes=<N>     Порог «мёртвого» job'а, минут (по умолчанию ${DEFAULT_STALE_MINUTES}).
-  --strict                Считать ошибкой и частичный синк (job.status='partial').
+  --stale-minutes=<N>     Простой в минутах, от ${MIN_STALE_MINUTES} (по умолчанию ${STALE_RUNNING_MINUTES}).
+  --deadline=<N>          После этого времени (Unix, секунды) не начинать новые этапы.
+  --strict                Код 1 для частичной загрузки, код 3 если все магазины заняты.
   --help                  Эта справка.
 `;
 
@@ -93,7 +96,7 @@ function parseArgs(argv: string[]): Options | null {
     accountId: null,
     tenantId: null,
     takeOverStale: false,
-    staleMinutes: DEFAULT_STALE_MINUTES,
+    staleMinutes: STALE_RUNNING_MINUTES,
     strict: false,
   };
 
@@ -101,20 +104,33 @@ function parseArgs(argv: string[]): Options | null {
     if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--take-over-stale') opts.takeOverStale = true;
     else if (arg === '--strict') opts.strict = true;
-    else if (arg.startsWith('--account=')) opts.accountId = arg.slice('--account='.length);
-    else if (arg.startsWith('--tenant=')) opts.tenantId = arg.slice('--tenant='.length);
-    else if (arg.startsWith('--stale-minutes=')) {
+    else if (arg.startsWith('--account=') || arg.startsWith('--tenant=')) {
+      const field = arg.startsWith('--account=') ? 'accountId' : 'tenantId';
+      const value = arg.slice(arg.indexOf('=') + 1);
+      if (opts[field] !== null || !validSyncScopeId(value)) {
+        console.error('✗ Для магазина и арендатора можно указать по одному UUID.');
+        return null;
+      }
+      opts[field] = value;
+    } else if (arg.startsWith('--stale-minutes=')) {
       const n = Number(arg.slice('--stale-minutes='.length));
-      if (!Number.isFinite(n) || n <= 0) {
-        console.error(`✗ Некорректный --stale-minutes: ${arg}`);
+      if (!Number.isSafeInteger(n) || n < MIN_STALE_MINUTES || !Number.isFinite(new Date(Date.now() - n * 60_000).getTime())) {
+        console.error('✗ Некорректный --stale-minutes.');
         return null;
       }
       opts.staleMinutes = n;
+    } else if (arg.startsWith('--deadline=')) {
+      const deadline = Number(arg.slice('--deadline='.length));
+      if (!Number.isSafeInteger(deadline) || deadline <= 0 || !Number.isSafeInteger(deadline * 1000)) {
+        console.error('✗ Некорректный срок окончания синхронизации');
+        return null;
+      }
+      opts.deadlineAt = deadline * 1000;
     } else if (arg === '--help' || arg === '-h') {
       console.log(HELP);
       process.exit(0);
     } else {
-      console.error(`✗ Неизвестный аргумент: ${arg}`);
+      console.error('✗ Неизвестный аргумент.');
       console.log(HELP);
       return null;
     }
@@ -169,12 +185,9 @@ type AccountRow = {
   id: string;
   tenantId: string;
   userId: string;
-  name: string;
-  clientId: string;
   lastSyncAt: Date | null;
   lastSyncStatus: string | null;
   syncSettings: OzonSyncSettings;
-  tenantName: string;
 };
 
 type ActiveJobRow = {
@@ -202,11 +215,10 @@ async function main(): Promise<number> {
 
   // env-зависимые модули — только здесь, после loadEnv() выше.
   const { db } = await import('../src/lib/db/client');
-  const { createSyncJob, getSyncJob } = await import('../src/lib/marketplaces/queries');
+  const { createSyncJob, getSyncJob, SyncInProgressError } = await import('../src/lib/marketplaces/queries');
   const { runFullSync } = await import('../src/lib/marketplaces/ozon/sync/full');
 
   const startedAt = new Date();
-  const staleCutoff = new Date(startedAt.getTime() - opts.staleMinutes * 60_000);
 
   console.log(`\n=== Ozon daily sync — ${fmtDateTime(startedAt)} МСК ===`);
   console.log(
@@ -238,15 +250,11 @@ async function main(): Promise<number> {
       id: marketplaceAccounts.id,
       tenantId: marketplaceAccounts.tenantId,
       userId: marketplaceAccounts.userId,
-      name: marketplaceAccounts.name,
-      clientId: marketplaceAccounts.clientId,
       lastSyncAt: marketplaceAccounts.lastSyncAt,
       lastSyncStatus: marketplaceAccounts.lastSyncStatus,
       syncSettings: marketplaceAccounts.syncSettings,
-      tenantName: tenants.name,
     })
     .from(marketplaceAccounts)
-    .innerJoin(tenants, eq(tenants.id, marketplaceAccounts.tenantId))
     .where(and(...accountConds))
     .orderBy(asc(marketplaceAccounts.tenantId), asc(marketplaceAccounts.createdAt));
 
@@ -270,10 +278,11 @@ async function main(): Promise<number> {
   let index = 0;
   for (const acc of accounts) {
     index += 1;
-    console.log(
-      `\n[${index}/${accounts.length}] «${acc.name || 'Магазин'}» ` +
-        `(account ${shortId(acc.id)}…, tenant ${shortId(acc.tenantId)}… «${acc.tenantName}», Client-Id ${acc.clientId})`,
-    );
+    if (!opts.dryRun && opts.deadlineAt !== undefined && Date.now() >= opts.deadlineAt) {
+      console.error('Время ночной синхронизации истекло. Осталось магазинов:', accounts.length - index + 1);
+      return 1;
+    }
+    console.log(`\nМагазин ${index} из ${accounts.length}`);
     console.log(
       `      последний синк: ${fmtDateTime(acc.lastSyncAt)} (${fmtAgo(acc.lastSyncAt, startedAt)})` +
         `${acc.lastSyncStatus ? `, статус ${acc.lastSyncStatus}` : ''}`,
@@ -294,7 +303,7 @@ async function main(): Promise<number> {
       outcomes.push({ account: acc, outcome: 'failed', note: 'нет пользователя для атрибуции' });
       continue;
     }
-    console.log(`      системный userId: ${shortId(systemUser.id)}… (${systemUser.reason})`);
+    console.log(`      запуск от имени пользователя · ${systemUser.reason}`);
 
     // --- Защита от параллельного синка ------------------------------------
     const activeJobs: ActiveJobRow[] = await db
@@ -317,6 +326,7 @@ async function main(): Promise<number> {
       .orderBy(desc(ozonSyncJobs.createdAt))
       .limit(10);
 
+    const staleCutoff = new Date(Date.now() - opts.staleMinutes * 60_000);
     const live = activeJobs.filter((j) => lastActivity(j) >= staleCutoff);
     const stale = activeJobs.filter((j) => lastActivity(j) < staleCutoff);
 
@@ -347,9 +357,6 @@ async function main(): Promise<number> {
       }
       if (opts.dryRun) {
         console.log(`      [dry-run] закрыл бы как error подвисших job'ов: ${stale.length}`);
-      } else {
-        const closed = await closeStaleJobs(db, acc.tenantId, stale.map((j) => j.id), opts.staleMinutes);
-        console.log(`      подвисших job'ов закрыто как error: ${closed}`);
       }
     }
 
@@ -380,6 +387,8 @@ async function main(): Promise<number> {
         accountId: acc.id,
         kind: 'full',
         stages: initStages,
+        // Recheck freshness under the same lock used by manual launches.
+        reclaimAfterMinutes: opts.takeOverStale ? opts.staleMinutes : false,
       });
       console.log(`      job ${shortId(job.id)}… создан, синхронизирую…`);
 
@@ -388,6 +397,7 @@ async function main(): Promise<number> {
         userId: systemUser.id,
         accountId: acc.id,
         jobId: job.id,
+        deadlineAt: opts.deadlineAt,
       });
 
       const finished = await getSyncJob({ tenantId: acc.tenantId, jobId: job.id });
@@ -400,17 +410,17 @@ async function main(): Promise<number> {
         `      ${fmtDuration(Date.now() - accStartedAt)} — стейджей ok ${ok}, ошибок ${failed.length}, ` +
           `пропущено ${skipped}, записей ${finished?.itemsProcessed ?? 0}`,
       );
-      for (const [stage, s] of failed) {
-        console.log(`      ✗ ${stage}: ${s.error ?? 'неизвестная ошибка'}`);
+      for (const [stage] of failed) {
+        console.log(`      ✗ ${stage} — см. журнал синхронизации в приложении`);
       }
       for (const [stage, s] of Object.entries(stages)) {
-        for (const w of s.warnings ?? []) console.log(`      ⚠ ${stage}: ${w}`);
+        if (s.warnings?.length) console.log(`      ⚠ ${stage}, замечаний ${s.warnings.length}`);
       }
 
       const status = finished?.status ?? 'error';
       console.log(`      итог job: ${status}`);
 
-      if (status === 'error') {
+      if (status !== 'success' && status !== 'partial') {
         outcomes.push({ account: acc, outcome: 'failed', note: 'job.status=error' });
       } else if (status === 'partial') {
         outcomes.push({
@@ -422,7 +432,11 @@ async function main(): Promise<number> {
         outcomes.push({ account: acc, outcome: 'synced', note: '' });
       }
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
+      if (e instanceof SyncInProgressError) {
+        outcomes.push({ account: acc, outcome: 'skipped', note: 'синк уже идёт' });
+        continue;
+      }
+      const message = 'Сбой синхронизации. Проверьте подключение и состояние этапов.';
       console.log(`      ✗ ОШИБКА за ${fmtDuration(Date.now() - accStartedAt)}: ${message}`);
       outcomes.push({ account: acc, outcome: 'failed', note: message });
     }
@@ -443,18 +457,17 @@ async function main(): Promise<number> {
         `пропущено: ${count('skipped')}, с ошибкой: ${count('failed')}`,
     );
   }
-  for (const r of outcomes) {
+  for (const [i, r] of outcomes.entries()) {
     if (r.outcome === 'failed' || r.outcome === 'partial' || r.outcome === 'skipped') {
-      console.log(`  ${r.outcome}: «${r.account.name || 'Магазин'}» — ${r.note}`);
+      console.log(`  ${r.outcome} · магазин ${i + 1} — ${r.note}`);
     }
   }
   console.log(`Время работы: ${fmtDuration(Date.now() - startedAt.getTime())}`);
 
-  const hardFailures = count('failed');
-  const partials = count('partial');
-  if (hardFailures > 0) return 1;
-  if (opts.strict && partials > 0) return 1;
-  return 0;
+  return dailySyncExitCode({
+    strict: opts.strict, dryRun: opts.dryRun, failed: count('failed'), partial: count('partial'),
+    skipped: count('skipped'), synced: count('synced'),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -497,65 +510,29 @@ async function resolveSystemUser(
   if (ownRow) return { id: ownRow.userId, reason: 'подключил интеграцию' };
 
   const fallback = await db
-    .select({ userId: memberships.userId, role: memberships.role, email: users.email })
+    .select({ userId: memberships.userId, role: memberships.role })
     .from(memberships)
-    .innerJoin(users, eq(users.id, memberships.userId))
     .where(eq(memberships.tenantId, acc.tenantId))
     .orderBy(asc(memberships.createdAt))
     .limit(20);
 
   const owner = fallback.find((m) => m.role === 'owner');
   if (owner) {
-    return { id: owner.userId, reason: `владелец арендатора ${owner.email} — автор интеграции выбыл` };
+    return { id: owner.userId, reason: `владелец арендатора — автор интеграции выбыл` };
   }
   const anyMember = fallback[0];
   if (anyMember) {
     return {
       id: anyMember.userId,
-      reason: `участник ${anyMember.email} (${anyMember.role}) — владельца в арендаторе нет`,
+      reason: `участник (${anyMember.role}) — владельца в арендаторе нет`,
     };
   }
   return null;
 }
 
-/** Закрывает подвисшие job'ы как error. Tenant-скоуплено и не трогает job'ы,
- *  которые успели уйти из pending/running между SELECT и UPDATE. */
-async function closeStaleJobs(
-  db: DB,
-  tenantId: string,
-  jobIds: string[],
-  staleMinutes: number,
-): Promise<number> {
-  if (jobIds.length === 0) return 0;
-  const rows = await db
-    .update(ozonSyncJobs)
-    .set({
-      status: 'error',
-      finishedAt: new Date(),
-      errors: [
-        {
-          message:
-            `Job числился активным дольше ${staleMinutes} мин без прогресса — закрыт ` +
-            'ежедневным синком (процесс-владелец не найден)',
-          at: new Date().toISOString(),
-        },
-      ],
-      updatedAt: new Date(),
-    })
-    .where(
-      and(
-        eq(ozonSyncJobs.tenantId, tenantId),
-        inArray(ozonSyncJobs.id, jobIds),
-        inArray(ozonSyncJobs.status, ['pending', 'running']),
-      ),
-    )
-    .returning({ id: ozonSyncJobs.id });
-  return rows.length;
-}
-
 main()
   .then((code) => process.exit(code))
-  .catch((e) => {
-    console.error('✗ Ежедневный синк упал:', e);
+  .catch(() => {
+    console.error('✗ Ежедневный синк прерван');
     process.exit(1);
   });

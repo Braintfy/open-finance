@@ -51,7 +51,7 @@ export function useCashflowKpiLite(
   period: { preset: PeriodPreset; customFrom: string | null; customTo: string | null },
   source: string | null,
 ): Kpi | null {
-  const [data, setData] = useState<Kpi | null>(null);
+  const [data, setData] = useState<(Kpi & { cacheKey: string }) | null>(null);
   const cacheKey = `${metric}|${period.preset}|${period.customFrom}|${period.customTo}|${source ?? ''}`;
   useEffect(() => {
     let cancelled = false;
@@ -66,6 +66,7 @@ export function useCashflowKpiLite(
         if (cancelled) return;
         if (json.ok) {
           setData({
+            cacheKey,
             current: json.current,
             previous: json.previous,
             count: json.count,
@@ -81,7 +82,7 @@ export function useCashflowKpiLite(
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cacheKey]);
-  return data;
+  return data?.cacheKey === cacheKey ? data : null;
 }
 
 function VirtualMetricPublisher({ metric }: { metric: VirtualCashflowMetric }) {
@@ -92,12 +93,12 @@ function VirtualMetricPublisher({ metric }: { metric: VirtualCashflowMetric }) {
   const kpi = useCashflowKpiLite(metric, period, source);
 
   useBlockValuePublisher(VIRTUAL_CASHFLOW_BLOCK_IDS[metric], {
-    value: kpi?.current ?? 0,
-    current: kpi?.current ?? 0,
-    previous: kpi?.previous ?? 0,
-    count: kpi?.count ?? 0,
-    prevCount: kpi?.prevCount ?? 0,
-    deltaPct: kpi?.deltaPct ?? 0,
+    value: kpi?.current ?? null,
+    current: kpi?.current ?? null,
+    previous: kpi?.previous ?? null,
+    count: kpi?.count ?? null,
+    prevCount: kpi?.prevCount ?? null,
+    deltaPct: kpi?.deltaPct ?? null,
     label: METRIC_LABELS[metric],
     __money: 'value,current,previous',
     __labels: `value=Сумма,current=Сумма за период,previous=Прошлый период,count=Кол-во операций,deltaPct=Изменение %`,

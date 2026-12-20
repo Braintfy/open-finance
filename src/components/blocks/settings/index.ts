@@ -12,7 +12,6 @@ export {
 export {
   SourceBlockPicker,
   useAllBlockValues,
-  _sourceBlockPickerCache,
 } from './source-block-picker';
 
 export type { SourceField, SourceBlock, SourcePage } from './types';

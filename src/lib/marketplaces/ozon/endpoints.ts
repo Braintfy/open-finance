@@ -9,6 +9,7 @@
 // 3. docs/MARKETPLACES_OZON.md (когда заведём — см. mini-plan в PLAN.md).
 
 import { z } from 'zod';
+import { SyncStageError } from './sync/types';
 import { OzonClient, OzonApiError } from './client';
 import {
   SellerInfoSchema,
@@ -51,7 +52,13 @@ export const OZON_API_VERSION_MAP = {
   productInfoStocks: '/v4/product/info/stocks',
   postingFbsList: '/v4/posting/fbs/list',
   postingFboList: '/v3/posting/fbo/list',
-  financeRealization: '/v2/finance/realization',
+  financeRealization: '/v2/finance/realization', // legacy diagnostic only
+  realizationNumbers: '/v1/report/finance/realization/list',
+  realizationSummary: '/v1/report/finance/realization/number/create',
+  realizationPosting: '/v1/report/finance/realization/number/posting/create',
+  financeBalance: '/v1/finance/balance',
+  reportsList: '/v1/report/list',
+  reportInfo: '/v1/report/info',
   // LEGACY: отключён Ozon (400 obsolete с 12.09.2026, 404 с 06.10.2026).
   // Замена — financeAccrual* ниже; стейдж `transactions` вне набора по умолчанию.
   financeTransactionList: '/v3/finance/transaction/list',
@@ -342,7 +349,7 @@ export async function financeAccrualPostings(
   args: { postingNumbers: string[] },
 ) {
   if (args.postingNumbers.length === 0 || args.postingNumbers.length > ACCRUAL_POSTINGS_MAX) {
-    throw new Error(
+    throw new SyncStageError(
       `/v1/finance/accrual/postings: нужно от 1 до ${ACCRUAL_POSTINGS_MAX} номеров, передано ${args.postingNumbers.length}`,
     );
   }
@@ -400,7 +407,14 @@ export async function analyticsStockOnWarehouses(
     | { result?: { rows?: StockOnWarehousesRow[] }; rows?: StockOnWarehousesRow[] }
     | undefined;
 
-  const rows = data?.result?.rows ?? data?.rows ?? [];
+  const rows = data?.result?.rows ?? data?.rows;
+  if (!Array.isArray(rows) || rows.length > (args.limit ?? 1000) || rows.some((r) =>
+    !r || !/^\d{1,20}$/.test(String(r.sku)) || /^0+$/.test(String(r.sku)) ||
+    (typeof r.sku === 'number' && !Number.isSafeInteger(r.sku)) || typeof r.warehouse_name !== 'string' ||
+    !r.warehouse_name.trim() ||
+    [r.free_to_sell_amount, r.reserved_amount, r.promised_amount].some((v) => !Number.isSafeInteger(v)))) {
+    throw new SyncStageError('Ozon вернул неполные сведения об остатках FBO. Предыдущие остатки сохранены.');
+  }
   return { rows };
 }
 

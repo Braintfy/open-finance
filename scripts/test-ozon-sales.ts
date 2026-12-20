@@ -61,6 +61,53 @@ assert.equal(invalid.total.units, 0);
 assert.equal(invalid.total.gross, 0);
 assert.equal(averageBuyerPrice(invalid.total), null);
 assert.equal(averageBuyerPrice(collectSales([line({ amount: '0.00' })]).total), 0);
+// Points covered the price. A signed seller amount determines direction only,
+// never buyer cash. One return and one reversed shipment leave one unit sold.
+const free = line({ amount: '0.00', sale: '100', saleCurrency: 'RUB', quantity: 1 });
+const freeReturn = { ...free, sale: '-100', fee: '20', feeCurrency: 'RUB' };
+const freeReversal = { ...freeReturn, delivery: '20', deliveryCurrency: 'RUB' };
+const points = collectSales([free, free, freeReturn, freeReversal]);
+assert.equal(points.rejected, 0);
+assert.equal(points.total.units, 1);
+assert.equal(points.total.returnedUnits, 1);
+assert.equal(points.total.reversedUnits, 1);
+assert.equal(points.total.gross, 0);
+assert.equal(points.total.refunds, 0);
+assert.equal(collectSales([free, freeReversal]).total.postings.size, 0);
+assert.equal(collectSales([{ ...freeReturn, amount: '0.01' }]).total.gross, 1);
+assert.equal(collectSales([{ ...free, amount: '-0.01' }]).total.refunds, 1);
+for (const change of [
+  { sale: 'bad' }, { saleCurrency: 'KZT' }, { deliveryCurrency: 'USD' }, { feeCurrency: null },
+]) assert.equal(collectSales([{ ...freeReversal, ...change }]).rejected, 1);
+const onlyFreight = line({
+  commissionMissing: true, amount: null, currency: null, quantity: null, delivery: '0.00', deliveryCurrency: 'RUB',
+});
+assert.equal(collectSales([onlyFreight]).rejected, 0);
+assert.equal(collectSales([onlyFreight]).byProduct.size, 0);
+for (const change of [
+  { delivery: null }, { delivery: '' }, { deliveryCurrency: null }, { deliveryCurrency: 'KZT' },
+  { sku: null }, { sku: '0' }, { commissionMissing: false },
+]) {
+  const bad = collectSales([line(), { ...onlyFreight, ...change }]);
+  assert.equal(bad.rejected, 1);
+  assert.equal(bad.rejectedDays.has(onlyFreight.day), true);
+}
+// Two sales, one reversed with its freight. A normal same-day return stays separate.
+const reversal = line({ amount: '-320.01', delivery: '15.04', deliveryCurrency: 'RUB', fee: '12' });
+const corrected = collectSales([reversal, line(), line(), line({ amount: '-320.01' })]);
+assert.equal(corrected.total.gross, 32001);
+assert.equal(corrected.total.refunds, 32001);
+assert.equal(corrected.total.reversedUnits, 2);
+assert.equal(corrected.total.units, 2);
+assert.equal(corrected.total.postings.size, 1);
+assert.equal(collectSales([line(), reversal]).total.postings.size, 0);
+const across = collectSales([line(), { ...reversal, day: '2026-12-02' }]);
+assert.equal(across.byDay.get('2026-12-02')!.gross, -32001);
+assert.equal(across.total.gross, 0);
+assert.equal(across.total.refunds, 0);
+assert.equal(collectSales([{ ...reversal, fee: -1 }]).total.refunds, 32001);
+assert.equal(collectSales([{ ...reversal, deliveryCurrency: 'KZT' }]).rejected, 1);
+assert.equal(collectSales([{ ...reversal, feeCurrency: 'KZT' }]).rejected, 1);
 const period = resolveOzonQueryPeriod('custom', '2026-10-01', '2026-12-01');
 assert.equal(validSalesRequest(period, null), true);
 assert.equal(validSalesRequest(period, 'oops'), false);

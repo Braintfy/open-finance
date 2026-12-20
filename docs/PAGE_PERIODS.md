@@ -1,19 +1,12 @@
-# PAGE_PERIODS — единая система периодов (v0.23)
+<!-- PURPOSE: Выбор периода страницы, собственных дат блоков и правил наследования. -->
+# Периоды страницы и блоков
 
-Открытая платформа открытых финансов использует **двухслойную модель периода** для блоков:
+В 0.63.0 период страницы хранится в `PagePeriodContext`. У блока может быть собственный период. Для Ozon над сеткой указаны фактические даты по Москве. Кнопка «Прошлый месяц» выбирает предыдущий календарный месяц, «С начала месяца по вчера» исключает сегодняшний день. Обе сохраняют конкретные даты. Первого числа второй вариант совпадает с первым и скрыт. Скользящие варианты, например «30 дней», вычисляются заново.
 
-1. **Page-level period** — единая «мастер-настройка» страницы (sticky `PagePeriodHeader` сверху). Изначально хранится в `localStorage` по ключу `page:${pageKey}:period:v1` и доступна через `PagePeriodContext` (`usePagePeriod`).
-2. **Block-level override** — собственный период блока. Хранится либо в `localStorage` по ключу `block:${instanceId}:period:v2`, либо в layout `config.defaultPeriodOverride` (для блоков, где период должен быть виден другим пользователям дашборда).
-
-Эффективный период вычисляется по правилу:
-
-```
-effective = override (если задан) → page-level (иначе)
-```
-
-UI обозначает блоки с override-режимом lock-badge `<Lock /> свой`.
-
----
+- Ключ страницы — `page:<scope>:period:v2`, ключ блока — `block:<scope>:<instanceId>:period:v3`. `periodScope` включает организацию, рабочее пространство и страницу. Старые общие ключи не переиспользуются для управляемых раскладок Ozon. Значение `null` означает явный сброс.
+- В настройках Ozon `periodMode = global` следует за страницей. `override` закрепляет собственные даты. В старых раскладках распознаём заданные вручную даты. Штатные пресеты, возникшие из значений по умолчанию, и незаполненный произвольный диапазон не считаются явным выбором. См. [правила](../src/lib/blocks/analytics-period.ts) и [раскладку](../src/lib/blocks/analytics-layout.ts).
+- Начало и конец в интерфейсе включительны, в запросах `toDateExclusive` указывает на следующий день. Ограничение аналитики — 400 дней. Начинайте загрузку после `ready`, используйте календарь Москвы и отображайте реальный интервал. Сохраняйте доступные даты при пробелах. Отсутствующий день и ноль различаются.
+- Девять блоков Ozon поддерживают периоды. Остатки по типу склада показывают снимок, диагностика проверяет последние 30 завершённых дней и прошлый месяц. «Сверка Ozon» работает с календарными месяцами независимо от длины графика. Подключённая вручную ячейка может ссылаться на другой раздел.
 
 ## Подключение нового блока к системе периодов
 
@@ -27,6 +20,7 @@ import { useBlockPeriod } from '@/lib/blocks/use-block-period';
 
 ```typescript
 const {
+  ready,                 // дождаться гидратации перед запросом
   period,                // effective PagePeriodValue (для fetch / display)
   source,                // 'global' | 'override'
   override,              // PeriodOverride | null
@@ -35,7 +29,7 @@ const {
   isOverride,            // shortcut: override !== null
 } = useBlockPeriod({
   instanceId: instance.id,
-  configOverride: cfg.defaultPeriodOverride ?? null,   // seed из layout config (опционально)
+  configOverride: cfg.defaultPeriodOverride ?? null,   // необязательный период из раскладки
   onConfigChange: (next) =>                            // sync обратно в config (опционально)
     onConfigChange?.({ ...cfg, defaultPeriodOverride: next }),
   defaultMode: 'global',                               // блок по дефолту наследует global
@@ -53,7 +47,7 @@ const params = new URLSearchParams({
 const res = await fetch(`/api/something?${params}`);
 ```
 
-Зависимости `useEffect`: `[period.preset, period.customFrom, period.customTo]`.
+Проверяйте `ready` и включайте его в зависимости вместе с периодом, магазином и областью доступа. Для блоков Ozon передавайте `configMode: cfg.periodMode` и `configOverride: ozonPeriodOverride(cfg)`, сохраняйте через `ozonPeriodPatch`. Параметры источников ссылок собирайте через `dashboardPeriodSearch` и проверяйте на сервере перед чтением раскладок. Для связей с другими страницами передаются их календарные периоды в пределах 512 символов и 16 дополнительных страниц. При превышении лимита периоды, которые не удалось передать, считаются неизвестными. Если старая ссылка на блок с другой страницы была сохранена без ключа страницы, выберите источник повторно.
 
 ### 4. Inline UI: PeriodPicker + lock-badge
 
@@ -91,13 +85,9 @@ const res = await fetch(`/api/something?${params}`);
 
 ---
 
-## Mass-reset: «Сбросить локальные периоды (N)»
+## Как снять закреплённые даты
 
-`useBlockPeriod` автоматически регистрирует блок в `PagePeriodContext.registerBlock(...)`. Когда блок в override-режиме (`override !== null`) — он попадает в counter `countOverridden()`. `PagePeriodHeader` показывает кнопку **«Сбросить локальные (N)»**, по клику вызывается `resetAllOverrides()` — все блоки получают `setOverride(null)` синхронно.
-
-`unregisterBlock(instanceId)` вызывается автоматически при unmount.
-
----
+Для отдельного блока вызовите `resetToGlobal()`. «Применить ко всем» вызывает массовый сброс через `PagePeriodContext`. При сохранении раскладки изменяются только параметры периода у блоков с `usesPeriod`. Источники, формулы, настройки, позиции и идентификаторы других рабочих пространств остаются прежними. Проверки находятся в `test-analytics-period.ts` и `test-analytics-formulas.ts`.
 
 ## Архитектура (упрощённая диаграмма)
 
@@ -145,6 +135,7 @@ flowchart TB
 
 ## История
 
+- **v0.63.0** — единый календарь Ozon, изоляция по рабочим пространствам, общий сброс и ссылки между страницами.
 - **v0.23** — введён `useBlockPeriod`, registry + mass-reset, warning chip, `usesPeriod` flag.
 - **v0.22.x** — `usePersistedPeriodValue` (local), `usePersistedPeriodWithGlobal` (hybrid).
 - **v0.20.x** — введён `PagePeriodProvider`.

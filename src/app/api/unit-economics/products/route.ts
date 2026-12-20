@@ -1,27 +1,28 @@
 // PURPOSE: API для unit_products — list/create. Tenant-scoped.
 // GET ?marketplace=ozon[&accountId=...][&include=aggregates]
-//   include=aggregates → JOIN ozon_orders, считаем salesPerMonth (delivered за 30д)
-//   и buyoutPct (delivered / (delivered+cancelled+returned)) per article/sku.
-
+//   include=aggregates uses buyer payments for DRR and sold units for sales/month.
 import { NextResponse, type NextRequest } from 'next/server';
 import { sql } from 'drizzle-orm';
-import { auth } from '@/lib/auth';
+import { requireTenantRoute } from '@/lib/auth/guards';
+import { analyticsAccountIds } from '@/lib/marketplaces/ozon/analytics-scope';
+import { getProductAnalytics } from '@/lib/marketplaces/ozon/product-analytics';
+import { resolveOzonQueryPeriod, validSalesRequest } from '@/lib/marketplaces/ozon/query-period';
+import { productKey } from '@/lib/metrics/ozon-sales';
 import { db } from '@/lib/db/client';
 import {
   listUnitProducts,
   upsertUnitProduct,
 } from '@/lib/unit-economics/queries';
 import type { UnitMarketplace } from '@/lib/db/schema/unit-economics';
-import { ozonOrders, ozonTransactions } from '@/lib/db/schema/marketplaces';
+import { ozonOrders } from '@/lib/db/schema/marketplaces';
 
 const ALLOWED_MP: UnitMarketplace[] = ['ozon', 'yandex'];
 
 export async function GET(req: NextRequest) {
   try {
-    const session = await auth();
-    if (!session?.tenantId) {
-      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-    }
+    const tenant = await requireTenantRoute();
+    if (!tenant.ok) return tenant.response;
+    const session = tenant.ctx;
     const url = new URL(req.url);
     const mp = url.searchParams.get('marketplace');
     const marketplace =
@@ -31,181 +32,52 @@ export async function GET(req: NextRequest) {
     const accountId = url.searchParams.get('accountId');
     const includeAggregates = url.searchParams.get('include') === 'aggregates';
 
-    // Базовая выборка через существующий helper. accountId уточняет фильтр
-    // отдельным запросом, чтобы не плодить специализированных функций.
-    let products = await listUnitProducts({
-      tenantId: session.tenantId,
-      marketplace,
-      limit,
-    });
-
-    if (accountId) {
-      products = products.filter((p) => p.marketplaceAccountId === accountId);
+    const period = resolveOzonQueryPeriod('30d');
+    if (!validSalesRequest(period, accountId)) {
+      return NextResponse.json({ ok: false, error: 'Некорректный магазин.' }, { status: 400 });
     }
-
+    const products = await listUnitProducts({ tenantId: session.tenantId, marketplace, limit, accountId });
     if (!includeAggregates || marketplace !== 'ozon' || products.length === 0) {
       return NextResponse.json({ ok: true, products });
     }
 
-    // Агрегаты из ozon_orders. Группируем по offer_id (lateral) — в items
-    // JSONB лежат массивы; раскрываем через jsonb_array_elements.
-    // НИЖЕ: явный tenant_id фильтр в обоих местах — обязательное правило.
-    // postgres.js не сериализует Date в raw sql-template'ах — передаём ISO-строки.
-    const since30Iso = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString();
-    const since90Iso = new Date(Date.now() - 90 * 24 * 3600 * 1000).toISOString();
-    const accountConds = accountId
-      ? sql`AND o.account_id = ${accountId}`
-      : sql``;
-    // Делаем один SQL: по offer_id из items[].offerId считаем delivered за 30 дней
-    // и total/cancelled/returned за 90 дней.
-    type AggRow = {
-      offer_id: string;
-      delivered_30d: number;
-      delivered_90d: number;
-      cancelled_90d: number;
-      returned_90d: number;
-      revenue_30d_kopecks: number | string;
-      ads_30d_kopecks: number | string;
-    };
-    const accountCondsTx = accountId
-      ? sql`AND tx.account_id = ${accountId}`
-      : sql``;
-    const rawResult = await db.execute<AggRow>(sql`
-      WITH item_rows AS (
-        SELECT
-          o.id,
-          o.status,
-          o.order_created_at,
-          o.delivered_at,
-          o.cancelled_at,
-          o.returned_at,
-          (it->>'offerId')::text AS offer_id,
-          COALESCE(NULLIF(it->>'price', '')::numeric, 0) AS item_price_rub,
-          COALESCE(NULLIF(it->>'quantity', '')::numeric, 0) AS item_qty
-        FROM ${ozonOrders} o
-        CROSS JOIN LATERAL jsonb_array_elements(o.items) AS it
-        WHERE o.tenant_id = ${session.tenantId}
-          ${accountConds}
-          AND o.order_created_at >= ${since90Iso}::timestamp
-      ),
-      agg_ads AS (
-        SELECT
-          tx.sku,
-          SUM(ABS(tx.amount_kopecks)) AS ads_kopecks
-        FROM ${ozonTransactions} tx
-        WHERE tx.tenant_id = ${session.tenantId}
-          ${accountCondsTx}
-          AND tx.operation_date >= ${since30Iso}::timestamp
-          AND tx.sku IS NOT NULL
-          AND (
-            lower(tx.operation_type) LIKE '%promot%'
-            OR lower(tx.operation_type) LIKE '%advertis%'
-            OR lower(tx.operation_type) LIKE '%marketing%'
-          )
-        GROUP BY tx.sku
-      )
-      SELECT
-        ir.offer_id,
-        -- "delivered" здесь = заказы кроме отмен/возвратов (см. analytics route)
-        COUNT(DISTINCT ir.id) FILTER (
-          WHERE ir.cancelled_at IS NULL
-            AND ir.returned_at IS NULL
-            AND lower(ir.status) NOT LIKE '%cancel%'
-            AND lower(ir.status) NOT LIKE '%return%'
-            AND ir.order_created_at >= ${since30Iso}::timestamp
-        ) AS delivered_30d,
-        COUNT(DISTINCT ir.id) FILTER (
-          WHERE ir.cancelled_at IS NULL
-            AND ir.returned_at IS NULL
-            AND lower(ir.status) NOT LIKE '%cancel%'
-            AND lower(ir.status) NOT LIKE '%return%'
-        ) AS delivered_90d,
-        COUNT(DISTINCT ir.id) FILTER (
-          WHERE ir.cancelled_at IS NOT NULL OR lower(ir.status) LIKE '%cancel%'
-        ) AS cancelled_90d,
-        COUNT(DISTINCT ir.id) FILTER (
-          WHERE ir.returned_at IS NOT NULL OR lower(ir.status) LIKE '%return%'
-        ) AS returned_90d,
-        COALESCE(SUM(ir.item_qty * ir.item_price_rub * 100) FILTER (
-          WHERE ir.cancelled_at IS NULL
-            AND ir.returned_at IS NULL
-            AND lower(ir.status) NOT LIKE '%cancel%'
-            AND lower(ir.status) NOT LIKE '%return%'
-            AND ir.order_created_at >= ${since30Iso}::timestamp
-        ), 0) AS revenue_30d_kopecks,
-        0 AS ads_30d_kopecks
-      FROM item_rows ir
-      WHERE ir.offer_id IS NOT NULL AND ir.offer_id <> ''
-      GROUP BY ir.offer_id
-    `);
-    // Drizzle's db.execute возвращает разные структуры в зависимости от драйвера:
-    // node-postgres → { rows: [...] }, postgres-js → массив напрямую.
-    // Поддерживаем обе формы.
-    const aggregateRows: AggRow[] = Array.isArray(rawResult)
-      ? (rawResult as AggRow[])
-      : (((rawResult as unknown) as { rows: AggRow[] }).rows ?? []);
-
-    // Build ads map by sku (separate query — can't LEFT JOIN in the grouped CTE easily)
-    type AdsRow = { sku: string; ads_kopecks: number | string };
-    const adsResult = await db.execute<AdsRow>(sql`
-      SELECT
-        tx.sku,
-        SUM(ABS(tx.amount_kopecks)) AS ads_kopecks
-      FROM ${ozonTransactions} tx
-      WHERE tx.tenant_id = ${session.tenantId}
-        ${accountId ? sql`AND tx.account_id = ${accountId}` : sql``}
-        AND tx.operation_date >= ${since30Iso}::timestamp
-        AND tx.sku IS NOT NULL
-        AND (
-          lower(tx.operation_type) LIKE '%promot%'
-          OR lower(tx.operation_type) LIKE '%advertis%'
-          OR lower(tx.operation_type) LIKE '%marketing%'
+    // Keep the 90-day buyout window separate. An order still in transit has no final outcome.
+    const eligible = analyticsAccountIds(session.tenantId, accountId);
+    const [metrics, outcomes] = await Promise.all([
+      getProductAnalytics(session.tenantId, accountId, period),
+      db.execute<{ account_id: string; article: string; buyout: number | null }>(sql`
+        WITH resolved AS (
+          SELECT DISTINCT o.account_id, o.id, coalesce(it->>'offerId', it->>'offer_id') AS article,
+            CASE
+              WHEN o.cancelled_at IS NOT NULL OR o.returned_at IS NOT NULL
+                OR lower(o.status) LIKE '%cancel%' OR lower(o.status) LIKE '%return%' THEN 0
+              WHEN o.delivered_at IS NOT NULL OR lower(o.status) = 'delivered' THEN 1
+            END AS kept
+          FROM ${ozonOrders} o CROSS JOIN LATERAL jsonb_array_elements(o.items) AS it
+          WHERE o.tenant_id = ${session.tenantId} AND o.account_id IN (${eligible})
+            AND o.order_created_at >= ${period.toDateExclusive}::timestamp - interval '90 days 3 hours'
+            AND o.order_created_at < ${period.toDateExclusive}::timestamp - interval '3 hours'
         )
-      GROUP BY tx.sku
-    `);
-    const adsRows: AdsRow[] = Array.isArray(adsResult)
-      ? (adsResult as AdsRow[])
-      : (((adsResult as unknown) as { rows: AdsRow[] }).rows ?? []);
-    const adsBySku = new Map<string, number>();
-    for (const a of adsRows) adsBySku.set(a.sku, Number(a.ads_kopecks ?? 0));
-
-    const aggregatesByArticle = new Map<string, {
-      salesPerMonth: number;
-      buyoutPct: number | null;
-      revenueKopecks30d: number;
-    }>();
-    for (const row of aggregateRows) {
-      const delivered30 = Number(row.delivered_30d ?? 0);
-      const delivered90 = Number(row.delivered_90d ?? 0);
-      const cancelled90 = Number(row.cancelled_90d ?? 0);
-      const returned90 = Number(row.returned_90d ?? 0);
-      const total = delivered90 + cancelled90 + returned90;
-      const buyoutPct = total >= 5 ? (delivered90 / total) * 100 : null;
-      aggregatesByArticle.set(row.offer_id, {
-        salesPerMonth: delivered30,
-        buyoutPct,
-        revenueKopecks30d: Number(row.revenue_30d_kopecks ?? 0),
-      });
-    }
-
+        SELECT account_id, article, CASE WHEN count(kept) >= 5 THEN (100 * avg(kept))::float8 END AS buyout
+        FROM resolved WHERE article <> '' GROUP BY account_id, article
+      `),
+    ]);
+    const byProduct = new Map(metrics.rows.map((r) => [r.productId, r]));
+    const byOffer = new Map(outcomes.map((r) => [productKey(r.account_id, r.article), r.buyout]));
     const enriched = products.map((p) => {
-      const agg = p.article ? aggregatesByArticle.get(p.article) : undefined;
-      const adsKop = p.sku ? (adsBySku.get(p.sku) ?? 0) : 0;
-      const revKop = agg?.revenueKopecks30d ?? 0;
-      const drrPct = revKop > 0 && adsKop > 0
-        ? Math.round(((adsKop / revKop) * 100) * 10) / 10
-        : null;
+      const row = byProduct.get(p.id);
       return {
         ...p,
-        salesPerMonth: agg?.salesPerMonth ?? null,
-        buyoutPct: agg?.buyoutPct ?? null,
-        drrPct,
+        salesPerMonth: row && metrics.coverage.salesComplete && !metrics.coverage.unmatched ? row.soldUnits : null,
+        buyoutPct: p.marketplaceAccountId && p.article ?
+          byOffer.get(productKey(p.marketplaceAccountId, p.article)) ?? null : null,
+        drrPct: row?.drrPct == null ? null : Math.round(row.drrPct * 10) / 10,
       };
     });
 
     return NextResponse.json({ ok: true, products: enriched });
-  } catch (e) {
-    console.error('[unit-economics] GET /products failed:', e);
+  } catch {
+    console.error('[unit-economics] GET /products failed');
     return NextResponse.json(
       { ok: false, error: 'Internal error' },
       { status: 500 },
@@ -215,10 +87,9 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const session = await auth();
-    if (!session?.tenantId || !session.userId) {
-      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-    }
+    const tenant = await requireTenantRoute();
+    if (!tenant.ok) return tenant.response;
+    const session = tenant.ctx;
     const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
     if (!body) return NextResponse.json({ ok: false, error: 'Invalid body' }, { status: 400 });
     const mp = String(body.marketplace ?? '');
@@ -245,8 +116,8 @@ export async function POST(req: NextRequest) {
         : {}),
     });
     return NextResponse.json({ ok: true, product });
-  } catch (e) {
-    console.error('[unit-economics] POST /products failed:', e);
+  } catch {
+    console.error('[unit-economics] POST /products failed');
     return NextResponse.json(
       { ok: false, error: 'Internal error' },
       { status: 500 },

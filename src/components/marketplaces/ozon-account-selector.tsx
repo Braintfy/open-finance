@@ -6,6 +6,7 @@
 'use client';
 
 import Link from 'next/link';
+import { useId } from 'react';
 import { Label } from '@/components/ui/label';
 import { useMarketplaceAccounts } from '@/lib/marketplaces/use-accounts';
 
@@ -25,7 +26,8 @@ export function OzonAccountSelector({
   label = 'Магазин Ozon',
   showPerfStatus = false,
 }: OzonAccountSelectorProps) {
-  const { accounts, loading } = useMarketplaceAccounts({ marketplace: 'ozon' });
+  const id = useId();
+  const { accounts, loading, error, reload } = useMarketplaceAccounts({ marketplace: 'ozon' });
 
   if (loading) {
     return (
@@ -34,6 +36,15 @@ export function OzonAccountSelector({
         <div className="rounded-md border border-dashed border-border/60 p-2 text-[11px] text-muted-foreground">
           Загрузка магазинов…
         </div>
+      </div>
+    );
+  }
+
+  if (error && accounts.length === 0) {
+    return (
+      <div role="status" className="text-xs">
+        Не удалось получить магазины.{' '}
+        <button type="button" className="text-primary underline" onClick={() => void reload()}>Повторить</button>
       </div>
     );
   }
@@ -59,8 +70,9 @@ export function OzonAccountSelector({
 
   return (
     <div className="space-y-1">
-      <Label>{label}</Label>
+      <Label htmlFor={id}>{label}</Label>
       <select
+        id={id}
         value={value ?? ''}
         onChange={(e) => onChange(e.target.value || null)}
         className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
@@ -69,7 +81,7 @@ export function OzonAccountSelector({
         {accounts.map((a) => (
           <option key={a.id} value={a.id}>
             {a.name || a.clientId}
-            {a.perfConnected ? ' · Perf API ✓' : ''}
+            {a.perfConnected ? (a.perfStatus === 'error' ? ' · Проверьте рекламу' : ' · Performance') : ''}
           </option>
         ))}
       </select>
@@ -77,9 +89,11 @@ export function OzonAccountSelector({
         <div className="text-[10px] text-muted-foreground">
           {active.perfConnected ? (
             <>
-              Performance API подключён. Реклама/CTR/CPC/CPO доступны.
+              {active.perfStatus === 'error'
+                ? 'Последняя загрузка рекламы не удалась. Проверьте подключение Performance API.'
+                : 'Performance API подключён.'}
               {active.perfLastSyncAt &&
-                ` Последний perf-sync: ${new Date(active.perfLastSyncAt).toLocaleString('ru-RU')}.`}
+                ` Последняя успешная загрузка рекламы · ${new Date(active.perfLastSyncAt).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' })} МСК.`}
             </>
           ) : (
             <>

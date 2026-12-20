@@ -27,7 +27,7 @@ updated: 2026-12-20
    ```
 
 2. Require exit 0. The tool compares health version with the first release in `CHANGELOG.md`, checks DB health, migration count and latest timestamp/SHA-256, app, awake, Postgres, Caddy, both timers and their last exits. It expects same-origin 307 redirects retaining each Ozon and transfer path and 200 login pages. This covers anonymous access only. The journal check covers the tip, so historical SQL edits still require review.
-3. Read every WARN. Wait for the deploy lock, pending or running sync and active timers to clear. Recheck just before release. The server checks current jobs but a new timer can start later. Avoid the 04:15 backup and 05:45 Ozon windows (Moscow time) and hourly catch-up runs. Investigate logs above 1.2 GiB (normal cap 1 GiB or 14 days), enabled Xray spool warnings, backups older than 36 hours or over retention. Never delete a lock or run `install.sh` as a probe.
+3. Read every WARN. A zero timer exit can be a no-op. Check the last due Ozon stamp and the retry count. The deploy script checks the timer and jobs before pull and again before stopping the app. Wait for the deploy lock, pending or running sync and active timers to clear. Recheck just before release. The server checks current jobs but a new timer can start later. Avoid the 04:15 backup and 05:45 Ozon windows (Moscow time) and hourly catch-up runs. Investigate logs above 1.2 GiB (normal cap 1 GiB or 14 days), enabled Xray spool warnings, backups older than 36 hours or over retention. Never delete a lock or run `install.sh` as a probe.
 4. For a health request stop here. Return only safe metadata and failures. Never paste environment files, archives, DB rows, raw logs, service dumps or credentials.
 
 ## Before a release

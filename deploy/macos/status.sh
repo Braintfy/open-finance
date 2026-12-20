@@ -74,6 +74,28 @@ check_service() {
   fi
 }
 
+# A successful hourly no-op does not mean yesterday's scheduled sync succeeded.
+check_sync_date() {
+  local due stamp day attempts
+  due="$(node -e '
+    // The due time is 05:45 Moscow (02:45 UTC).
+    console.log(new Date(Date.now() - 165 * 60000).toISOString().slice(0, 10))
+  ')" || { warn "Ozon daily sync date unavailable"; return; }
+  if [ -f "$OF_STATE_DIR/ozon-sync.last" ] && IFS= read -r stamp < "$OF_STATE_DIR/ozon-sync.last" &&
+     [ "$stamp" = "$due" ]; then
+    ok "Ozon daily sync complete for last due day"
+  else
+    warn "Ozon daily sync not confirmed for last due day"
+    if [ -f "$OF_STATE_DIR/ozon-sync.attempts" ] &&
+       read -r day attempts < "$OF_STATE_DIR/ozon-sync.attempts" && [ "$day" = "$due" ]; then
+      case "$attempts" in
+        1|2|3) warn "Ozon unsuccessful scheduled attempts $attempts of 3" ;;
+        *) warn "Ozon attempt count invalid" ;;
+      esac
+    fi
+  fi
+}
+
 check_container() {
   local running
   running="$(docker inspect -f '{{.State.Running}}' "$1")" || return 1
@@ -162,6 +184,7 @@ main() {
   check_journal || fail "migration count, latest timestamp/hash or database query"
   for name in app awake; do check_service "$name" active || fail "$name inactive"; done
   for name in ozon-sync backup; do check_service "$name" timer || fail "$name unloaded or last exit not zero"; done
+  check_sync_date
   if [ "$(of_db_mode)" = brew ]; then
     check_service postgres active || fail "postgres inactive"
   else

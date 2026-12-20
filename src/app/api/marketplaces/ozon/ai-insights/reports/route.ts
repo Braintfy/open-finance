@@ -1,11 +1,9 @@
-// PURPOSE: GET /api/marketplaces/ozon/ai-insights/reports?blockId= — список
-// сохранённых ИИ-отчётов блока (история до 10).
-// POST — сохранить новый отчёт. При достижении лимита 10 без overwriteOldest
-// возвращает 409 { needsOverwrite, oldest } — UI спросит подтверждение.
+// PURPOSE: Read and explicitly save Ozon AI reports for a single authorized shop.
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
-import { auth } from '@/lib/auth';
-import { listReports, saveReport } from '@/lib/marketplaces/ozon/ai-insights-queries';
+import { requireTenantRoute } from '@/lib/auth/guards';
+import { validReportPeriodKey } from '@/lib/blocks/catalog/unit-ozon-ai-insights-types';
+import { hasOzonAccount, listReports, saveReport } from '@/lib/marketplaces/ozon/ai-insights-queries';
 
 export const runtime = 'nodejs';
 
@@ -29,71 +27,50 @@ const InsightSchema = z.object({
     .optional(),
 });
 
-const SaveSchema = z.object({
-  blockId: z.string().min(1).max(64),
-  accountId: z.string().max(64).nullable().optional(),
-  periodKey: z.string().max(64).nullable().optional(),
-  model: z.string().max(120).nullable().optional(),
-  summary: z.string().max(4000).default(''),
-  insights: z.array(InsightSchema).max(40),
-  overwriteOldest: z.boolean().optional(),
+const ScopeSchema = z.object({
+  blockId: z.string().trim().min(1).max(64),
+  accountId: z.string().uuid(),
 });
 
+const SaveSchema = ScopeSchema.extend({
+  periodKey: z.string().max(64).refine(validReportPeriodKey),
+  model: z.string().max(120).nullable(),
+  summary: z.string().max(4000),
+  insights: z.array(InsightSchema).max(40),
+  overwriteId: z.string().uuid().optional(),
+}).strict().refine((v) => !!v.summary.trim() || v.insights.length > 0);
+
 export async function GET(req: NextRequest) {
-  const session = await auth();
-  if (!session?.tenantId || !session.userId) {
-    return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+  const auth = await requireTenantRoute();
+  if (!auth.ok) return auth.response;
+  const { tenantId, userId } = auth.ctx;
+  const params = new URL(req.url).searchParams;
+  const scope = ScopeSchema.safeParse({ blockId: params.get('blockId'), accountId: params.get('accountId') });
+  if (!scope.success) return NextResponse.json({ ok: false }, { status: 400 });
+  try {
+    if (!await hasOzonAccount(tenantId, scope.data.accountId)) {
+      return NextResponse.json({ ok: false }, { status: 404 });
+    }
+    const reports = await listReports({ tenantId, userId, ...scope.data });
+    return NextResponse.json({ ok: true, reports }, { headers: { 'Cache-Control': 'private, no-store' } });
+  } catch {
+    return NextResponse.json({ ok: false }, { status: 500 });
   }
-  const blockId = new URL(req.url).searchParams.get('blockId');
-  if (!blockId) {
-    return NextResponse.json({ ok: false, error: 'blockId required' }, { status: 400 });
-  }
-  const reports = await listReports({
-    tenantId: session.tenantId,
-    userId: session.userId,
-    blockId,
-  });
-  return NextResponse.json({ ok: true, reports });
 }
 
 export async function POST(req: NextRequest) {
-  const session = await auth();
-  if (!session?.tenantId || !session.userId) {
-    return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-  }
-  let json: unknown;
+  const auth = await requireTenantRoute();
+  if (!auth.ok) return auth.response;
+  const { tenantId, userId } = auth.ctx;
+  const body = SaveSchema.safeParse(await req.json().catch(() => null));
+  if (!body.success) return NextResponse.json({ ok: false }, { status: 400 });
   try {
-    json = await req.json();
+    if (!await hasOzonAccount(tenantId, body.data.accountId)) {
+      return NextResponse.json({ ok: false }, { status: 404 });
+    }
+    const result = await saveReport({ tenantId, userId, ...body.data });
+    return NextResponse.json(result, { status: result.ok ? 201 : 409 });
   } catch {
-    return NextResponse.json({ ok: false, error: 'Invalid JSON' }, { status: 400 });
+    return NextResponse.json({ ok: false }, { status: 500 });
   }
-  const body = SaveSchema.safeParse(json);
-  if (!body.success) {
-    return NextResponse.json(
-      { ok: false, error: body.error.issues[0]?.message ?? 'Bad request' },
-      { status: 400 },
-    );
-  }
-
-  const result = await saveReport({
-    tenantId: session.tenantId,
-    userId: session.userId,
-    blockId: body.data.blockId,
-    accountId: body.data.accountId ?? null,
-    periodKey: body.data.periodKey ?? null,
-    model: body.data.model ?? null,
-    summary: body.data.summary,
-    insights: body.data.insights,
-    overwriteOldest: body.data.overwriteOldest,
-  });
-
-  if (!result.ok) {
-    // Лимит достигнут — нужно подтверждение перезаписи самого старого.
-    return NextResponse.json(
-      { ok: false, needsOverwrite: true, oldest: result.oldest },
-      { status: 409 },
-    );
-  }
-
-  return NextResponse.json({ ok: true, report: result.report }, { status: 201 });
 }

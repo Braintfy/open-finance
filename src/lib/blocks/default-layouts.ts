@@ -23,11 +23,12 @@ import type { BlockInstance, PageLayout } from './types';
  * → ABC + здоровье данных → примеры «своих» блоков (custom.data + excel.cell).
  */
 const SELLER_OZON_DASHBOARD_BLOCKS: BlockInstance[] = [
-  { id: 'dash-ozon-kpi', type: 'unit.ozon-kpi', x: 0, y: 0, w: 12, h: 4 },
-  { id: 'dash-ozon-chart', type: 'unit.ozon-chart', x: 0, y: 4, w: 12, h: 6 },
+  { id: 'dash-ozon-kpi', type: 'unit.ozon-kpi', x: 0, y: 0, w: 12, h: 4, config: { periodMode: 'global' } },
+  { id: 'dash-ozon-chart', type: 'unit.ozon-chart', x: 0, y: 4, w: 12, h: 6, config: { periodMode: 'global' } },
   {
     id: 'dash-ozon-analytics',
     type: 'unit.ozon-analytics',
+    config: { periodMode: 'global' },
     x: 0,
     y: 10,
     w: 12,
@@ -42,9 +43,9 @@ const SELLER_OZON_DASHBOARD_BLOCKS: BlockInstance[] = [
     h: 6,
     // Разрез «по складам» (а не по кластерам) — основной сценарий селлера:
     // видно каждый склад, включая выбитые в ноль (см. Этап 2a).
-    config: { groupBy: 'warehouse' },
+    config: { groupBy: 'warehouse', periodMode: 'global' },
   },
-  { id: 'dash-ozon-abc', type: 'unit.ozon-abc', x: 0, y: 26, w: 6, h: 7 },
+  { id: 'dash-ozon-abc', type: 'unit.ozon-abc', x: 0, y: 26, w: 6, h: 7, config: { periodMode: 'global' } },
   {
     id: 'dash-ozon-data-health',
     type: 'unit.ozon-data-health',
@@ -190,17 +191,17 @@ export const DEFAULT_LAYOUTS: Record<string, PageLayout> = {
   'marketplaces-ozon-dashboard': {
     pageKey: 'marketplaces-ozon-dashboard',
     blocks: [
-      { id: 'mp-ozon-kpi', type: 'unit.ozon-kpi', x: 0, y: 0, w: 12, h: 4 },
-      { id: 'mp-ozon-chart', type: 'unit.ozon-chart', x: 0, y: 4, w: 12, h: 6 },
-      { id: 'mp-ozon-analytics', type: 'unit.ozon-analytics', x: 0, y: 10, w: 12, h: 10 },
-      { id: 'mp-ozon-warehouse-clusters', type: 'unit.ozon-warehouse-clusters', x: 0, y: 20, w: 12, h: 6 },
-      { id: 'mp-ozon-top-ads', type: 'unit.ozon-top-ads', x: 0, y: 26, w: 8, h: 6 },
-      { id: 'mp-ozon-data-health', type: 'unit.ozon-data-health', x: 8, y: 26, w: 4, h: 6 },
-      { id: 'mp-ozon-campaigns', type: 'unit.ozon-campaigns', x: 0, y: 32, w: 6, h: 6 },
-      { id: 'mp-ozon-search-phrases', type: 'unit.ozon-search-phrases', x: 6, y: 32, w: 6, h: 6 },
-      { id: 'mp-ozon-stock-clusters', type: 'unit.ozon-stock-clusters', x: 0, y: 38, w: 6, h: 5 },
-      { id: 'mp-ozon-abc', type: 'unit.ozon-abc', x: 6, y: 38, w: 6, h: 7 },
-      { id: 'mp-ozon-ai-insights', type: 'unit.ozon-ai-insights', x: 0, y: 45, w: 6, h: 6 },
+      { id: 'mp-ozon-kpi', type: 'unit.ozon-kpi', x: 0, y: 0, w: 12, h: 6, config: { periodMode: 'global' } },
+      { id: 'mp-ozon-chart', type: 'unit.ozon-chart', x: 0, y: 6, w: 12, h: 6, config: { periodMode: 'global' } },
+      { id: 'mp-ozon-analytics', type: 'unit.ozon-analytics', x: 0, y: 12, w: 12, h: 10, config: { periodMode: 'global' } },
+      { id: 'mp-ozon-warehouse-clusters', type: 'unit.ozon-warehouse-clusters', x: 0, y: 22, w: 12, h: 6, config: { periodMode: 'global' } },
+      { id: 'mp-ozon-top-ads', type: 'unit.ozon-top-ads', x: 0, y: 28, w: 8, h: 6, config: { periodMode: 'global' } },
+      { id: 'mp-ozon-data-health', type: 'unit.ozon-data-health', x: 8, y: 28, w: 4, h: 6 },
+      { id: 'mp-ozon-campaigns', type: 'unit.ozon-campaigns', x: 0, y: 34, w: 6, h: 6, config: { periodMode: 'global' } },
+      { id: 'mp-ozon-search-phrases', type: 'unit.ozon-search-phrases', x: 6, y: 34, w: 6, h: 6, config: { periodMode: 'global' } },
+      { id: 'mp-ozon-stock-clusters', type: 'unit.ozon-stock-clusters', x: 0, y: 40, w: 6, h: 5 },
+      { id: 'mp-ozon-abc', type: 'unit.ozon-abc', x: 6, y: 40, w: 6, h: 7, config: { periodMode: 'global' } },
+      { id: 'mp-ozon-ai-insights', type: 'unit.ozon-ai-insights', x: 0, y: 47, w: 6, h: 6, config: { periodMode: 'global' } },
     ],
     hiddenSections: [],
   },

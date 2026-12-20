@@ -1,4 +1,5 @@
 # // PURPOSE: Exercise both Mac status entry points offline with synthetic files and command mocks.
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -95,6 +96,9 @@ class MacStatus(unittest.TestCase):
         self.digest = hashlib.sha256(sql).hexdigest()
         self.archive = self.root / "archives/of-backup-20250101-010000.tar.gpg"
         self.archive.write_bytes(b"synthetic")
+        self.due = (datetime.now(timezone.utc) - timedelta(minutes=165)).date().isoformat()
+        self.stamp = self.root / "state/ozon-sync.last"
+        self.stamp.write_bytes((self.due + "\n").encode())
 
     def probe(self, streamed=False, expected=0, **overrides):
         env = {k: v for k, v in os.environ.items() if k.upper() in {
@@ -156,6 +160,15 @@ class MacStatus(unittest.TestCase):
         self.assertIn("export cache contains expired",result)
         self.assertIn("export in progress",result)
         self.assertEqual(part.read_bytes(),b"PRIVATE_SENTINEL")
+
+    def test_missed_sync_is_visible_after_successful_hourly_tick(self):
+        self.stamp.write_bytes(b"1999-12-31\n")
+        (self.root / "state/ozon-sync.attempts").write_bytes((self.due + " 3\n").encode())
+        result = self.probe()
+        self.assertIn("daily sync not confirmed", result)
+        self.assertIn("unsuccessful scheduled attempts 3 of 3", result)
+        self.stamp.write_bytes((self.due + "\n").encode())
+        self.assertNotIn("unsuccessful scheduled attempts", self.probe())
 
     def test_warnings(self):
         (self.root / "state/deploy.lock").mkdir()

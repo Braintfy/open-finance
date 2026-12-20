@@ -1,12 +1,13 @@
 // PURPOSE: XLSX-адаптер для `excel.cell`. Одна ячейка экспортируется в A1
 // (как formula `cell.f` или literal). Настройки — в `_meta`.
 
-import * as XLSX from 'xlsx';
+import type { CellObject, WorkBook, WorkSheet } from 'xlsx';
 import type { BlockDef, BlockInstance } from '../../types';
 import { buildWorkbook, metaFromSheet, metaToSheet, readWorkbook } from '../xlsx-utils';
 import { buildJsonPayload, buildJsonPreview } from '../json-adapter';
 import { blockHasUserData, scrubCrossRefs } from '../refs-scrubber';
-import { containsAtRef, substituteAtRefs } from '../formula-utils';
+import { bindFormula, formulaValues, type FormulaValues } from '../../source-values';
+import { evaluateExcelCell } from '../../sheet-formulas';
 import type {
   BlockImportExportAdapter,
   ExportXlsxOptions,
@@ -25,22 +26,19 @@ function exportXlsx(
   const cfg = readCfg(instance);
   const value = typeof cfg.value === 'string' ? cfg.value : '';
 
-  const ws: XLSX.WorkSheet = {};
+  const ws: WorkSheet = {};
   if (value.startsWith('=')) {
-    // Подставляем @-refs из snapshot (cfg.blockRefs) + live values.
-    const snapshot = (cfg.blockRefs ?? {}) as Record<string, number | string | null>;
-    const merged = { ...snapshot, ...(opts?.liveValues ?? {}) };
-    const body = value.slice(1);
-    const formula = containsAtRef(body)
-      ? substituteAtRefs(body, merged).result
-      : body;
-    ws['A1'] = { t: 'n', f: formula, v: 0 } as XLSX.CellObject;
+    const links = formulaValues(opts?.liveValues ?? {}, [], (cfg.blockRefs ?? {}) as FormulaValues);
+    const { expression, missing } = bindFormula(value.slice(1), links);
+    const result = missing ? null : evaluateExcelCell(value, links).value;
+    ws['A1'] = missing ? { t: 'e', f: expression, v: 0x2a }
+      : { t: 'n', f: expression, v: typeof result === 'number' ? result : 0 };
   } else if (value.trim() !== '') {
     const num = Number(value);
     if (Number.isFinite(num)) {
-      ws['A1'] = { t: 'n', v: num } as XLSX.CellObject;
+      ws['A1'] = { t: 'n', v: num };
     } else {
-      ws['A1'] = { t: 's', v: value } as XLSX.CellObject;
+      ws['A1'] = { t: 's', v: value };
     }
   }
   ws['!ref'] = 'A1:A1';
@@ -58,7 +56,7 @@ function exportXlsx(
 }
 
 function importXlsx(buffer: ArrayBuffer, current: BlockInstance): ImportPreview {
-  let wb: XLSX.WorkBook;
+  let wb: WorkBook;
   try {
     wb = readWorkbook(buffer);
   } catch (err) {
@@ -67,7 +65,7 @@ function importXlsx(buffer: ArrayBuffer, current: BlockInstance): ImportPreview 
   const ws = wb.Sheets[wb.SheetNames[0] ?? ''];
   if (!ws) return { ok: false, error: 'В файле нет листов' };
 
-  const cell = ws['A1'] as XLSX.CellObject | undefined;
+  const cell = ws['A1'] as CellObject | undefined;
   let value = '';
   let isFormula = false;
   if (cell) {

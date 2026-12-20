@@ -17,6 +17,7 @@
 //   - @blockId.field или @blockId — cross-block (резолвится через liveValues)
 
 import FormulaParser, { MAX_ROW, MAX_COLUMN } from 'fast-formula-parser';
+import { formulaMoney, liveOnly, moneyReference, ozonReference, replaceRefs } from './source-values';
 
 // ============================================================================
 // Public types
@@ -49,6 +50,8 @@ export type FormulaEvalContext = {
   liveValues?: Record<string, number | string | null>;
   /** Money-флаги для @-ссылок (ключ совпадает с ключом liveValues). */
   moneyRefs?: Record<string, boolean>;
+  /** Only the currently authorized fields are available to the server-side resolver. */
+  strictLinks?: boolean;
 };
 
 export type FormulaResult = {
@@ -60,6 +63,8 @@ export type FormulaResult = {
   kind: 'literal' | 'formula' | 'binding' | 'empty';
   /** Ошибка вычисления, если есть. */
   error?: '#CYCLE' | '#ERR';
+  /** A missing live link differs from an empty cell when evaluating dependent formulas. */
+  missing?: boolean;
 };
 
 // ============================================================================
@@ -159,6 +164,7 @@ export function preprocessNamedRefs(
   formula: string,
   ctx: FormulaEvalContext,
 ): { transformed: string; resolvedCoords: Array<{ rowIdx: number; colIdx: number }> } {
+  if (!formula.includes('[')) return { transformed: formula, resolvedCoords: [] };
   const rowLabelMap = new Map<string, number>();
   const rowIdMap = new Map<string, number>();
   ctx.rows.forEach((row, idx) => {
@@ -198,28 +204,43 @@ export function preprocessNamedRefs(
 // Pre-process: @blockId.field → numeric value
 // ============================================================================
 
-/**
- * Заменяет @-токены на числовые значения из liveValues. Возвращает
- * преобразованную формулу + признак, есть ли money-ссылки внутри.
- */
-export function preprocessBlockRefs(
-  formula: string,
-  ctx: FormulaEvalContext,
-): { transformed: string; hasMoneyRef: boolean } {
-  const liveValues = ctx.liveValues ?? {};
-  const moneyRefs = ctx.moneyRefs ?? {};
+type LinkContext = Pick<FormulaEvalContext, 'liveValues' | 'moneyRefs' | 'strictLinks'>;
+
+/** custom.data stores rubles. Ozon blocks publish integer kopecks.
+ * Older generic bindings retain their own value convention and snapshot behavior. */
+export function customLinkedValue(ref: string, ctx: LinkContext, cell?: FormulaCell) {
+  const values = ctx.liveValues ?? {};
+  const id = ref.split('.')[0];
+  const ozon = values[id + '.__ozon'] === 1 || ozonReference(ref);
+  // A published null is an explicit gap, even if a custom table or sheet
+  // sits between this table and Ozon. Only absent legacy links may fall back.
+  const requireLive = ctx.strictLinks || ozon || liveOnly(ref) || Object.hasOwn(values, ref);
+  const money = moneyReference(ref, values, ctx.moneyRefs, cell?.isMoney ?? false);
+  const live = Object.hasOwn(values, ref) ? values[ref] : undefined;
+  const raw = live ?? (requireLive ? null : cell?.v ?? null);
+  const missing = requireLive && (raw == null || (typeof raw === 'number' && !Number.isFinite(raw)));
+  // Only verified publisher metadata identifies a money field on a generic
+  // block. A legacy saved isMoney flag alone never changes the cached unit.
+  const kopecks = ozon || ctx.strictLinks || (live != null && typeof values[id + '.__money'] === 'string');
+  const value = missing ? null : money && kopecks && typeof raw === 'number' ? raw / 100 : raw;
+  return { value, money, missing };
+}
+
+export function preprocessBlockRefs(formula: string, ctx: LinkContext) {
   let hasMoneyRef = false;
-
-  const transformed = formula.replace(/@([A-Za-z0-9_.:-]+)/g, (_match, ref: string) => {
-    const val = liveValues[ref];
-    if (moneyRefs[ref]) hasMoneyRef = true;
-    if (val === null || val === undefined) return '0';
-    if (typeof val === 'number') return Number.isFinite(val) ? String(val) : '0';
-    const parsed = parseNumberLoose(String(val));
-    return parsed === null ? '0' : String(parsed);
+  let missing = false;
+  const transformed = replaceRefs(formula, ctx.liveValues ?? {}, (ref) => {
+    const link = customLinkedValue(ref, ctx);
+    hasMoneyRef ||= link.money;
+    if (link.missing) {
+      missing = true;
+      return 'NA()';
+    }
+    const n = typeof link.value === 'number' ? link.value : parseNumberLoose(String(link.value));
+    if (n === null || !Number.isFinite(n)) return '0';
+    return n < 0 ? '(' + n + ')' : String(n);
   });
-
-  return { transformed, hasMoneyRef };
+  return { transformed, hasMoneyRef, missing };
 }
 
 // ============================================================================
@@ -316,13 +337,10 @@ function evaluateCellInternal(
     return { value: null, money: columnIsMoney, kind: 'empty' };
   }
 
-  // Binding (ref) — приоритет над v, но v используется как fallback (cached value)
   if (cell.ref) {
-    const liveValues = ctx.liveValues ?? {};
-    const live = liveValues[cell.ref];
-    const value = live !== undefined && live !== null ? live : cell.v;
-    const money = cell.isMoney ?? columnIsMoney;
-    return { value: value ?? null, money, kind: 'binding' };
+    const link = customLinkedValue(cell.ref, ctx, cell);
+    const money = cell.isMoney ?? (link.money || columnIsMoney);
+    return { value: link.value, money, kind: 'binding', ...(link.missing && { missing: true }) };
   }
 
   // Literal (число/строка без =)
@@ -359,37 +377,27 @@ function evaluateFormulaString(
     // 2) @blockId.field → numbers
     const blockSub = preprocessBlockRefs(named.transformed, ctx);
 
-    // Money detection — формула денежная, если:
-    //   а) задействует хоть один @-ref с money: true,
-    //   б) задействует ячейку из rubles-колонки (через A1 или [row].col),
-    //   в) сама колонка хранения денежная.
-    let money = blockSub.hasMoneyRef || columnIsMoney;
-    if (!money) {
-      // Поверхностный сканер A1-адресов в формуле — ищем "BUKVA(N)"
-      const a1Re = /\b([A-Z]+)(\d+)\b/g;
-      let m: RegExpExecArray | null;
-      while ((m = a1Re.exec(blockSub.transformed)) !== null) {
-        const cIdx = colIndex(m[1]);
-        const refCol = ctx.columns[cIdx];
-        if (refCol?.format === 'rubles') {
-          money = true;
-          break;
-        }
-      }
-      // resolvedCoords из named (уже преобразованы в A1, но мы и так пройдём по a1Re)
-      for (const c of named.resolvedCoords) {
-        const refCol = ctx.columns[c.colIdx];
-        if (refCol?.format === 'rubles') {
-          money = true;
-          break;
-        }
-      }
+    let missing = blockSub.missing;
+    const moneyCells = new Set<string>();
+    const unavailable = (): FormulaResult => ({ value: null, money: columnIsMoney, kind: 'formula', missing: true });
+    if (missing) return unavailable();
+    const unit = () => columnIsMoney || formulaMoney(
+      named.transformed, blockSub.hasMoneyRef || moneyCells.size > 0, ctx.liveValues ?? {},
+      (ref) => customLinkedValue(ref, ctx).money, moneyCells,
+    );
+    function read(row: number, col: number) {
+      const n = evaluateA1Address(row - 1, col - 1, ctx, cache, visiting);
+      const addr = cellAddress(row - 1, col - 1);
+      const result = cache.get(addr);
+      if (result?.missing) missing = true;
+      if (result?.money || ctx.columns[col - 1]?.format === 'rubles') moneyCells.add(addr);
+      return n;
     }
 
     // 3) Fast path — простая математика без cell-refs
     const simple = simpleMathEval(blockSub.transformed);
     if (simple !== null) {
-      return { value: simple, money, kind: 'formula' };
+      return { value: simple, money: unit(), kind: 'formula' };
     }
 
     // 4) fast-formula-parser с onCell/onRange callbacks
@@ -398,15 +406,16 @@ function evaluateFormulaString(
 
     const parser = new FormulaParser({
       onCell: ({ row, col }: { sheet: string; row: number; col: number }) =>
-        evaluateA1Address(row - 1, col - 1, ctx, cache, visiting),
+        read(row, col),
       onRange: (ref: { from: { row: number; col: number }; to: { row: number; col: number } }) => {
         const maxRow = ref.to.row >= maxRowConst ? ctx.rows.length : ref.to.row;
         const maxCol = ref.to.col >= maxColConst ? ctx.columns.length : ref.to.col;
+        if ((maxRow - ref.from.row + 1) * (maxCol - ref.from.col + 1) > 10000) throw new RangeError('Sheet range too large');
         const arr: number[][] = [];
         for (let r = ref.from.row; r <= maxRow; r++) {
           const inner: number[] = [];
           for (let c = ref.from.col; c <= maxCol; c++) {
-            inner.push(evaluateA1Address(r - 1, c - 1, ctx, cache, visiting));
+            inner.push(read(r, c));
           }
           arr.push(inner);
         }
@@ -420,6 +429,8 @@ function evaluateFormulaString(
       sheet: 'CustomData',
     };
     const parsed = parser.parse(blockSub.transformed, position);
+    if (missing) return unavailable();
+    const money = unit();
 
     if (typeof parsed === 'number') {
       if (!Number.isFinite(parsed)) return { value: '#ERR', money, kind: 'formula', error: '#ERR' };
@@ -496,6 +507,32 @@ export function resultAsNumber(result: FormulaResult): number | null {
     return parseNumberLoose(result.value);
   }
   return null;
+}
+
+/** Keep a missing linked amount distinct from an intentionally empty column. */
+export function customColumnTotal(
+  cache: EvalCache, rows: number, colIdx: number, mode: 'sum' | 'avg' | 'count' | 'last',
+) {
+  let count = 0;
+  let sum = 0;
+  let last = 0;
+  for (let row = 0; row < rows; row++) {
+    const cell = cache.get(cellAddress(row, colIdx));
+    if (!cell) continue;
+    if (cell.missing) return null;
+    const n = resultAsNumber(cell);
+    if (n === null) continue;
+    count++;
+    sum += n;
+    last = n;
+  }
+  if (mode === 'count') return count;
+  if (mode === 'avg') return count ? sum / count : 0;
+  return mode === 'last' ? last : sum;
+}
+
+export function customPublished(value: number | null, format: CellFormat) {
+  return value !== null && format === 'rubles' ? Math.round(value * 100) : value;
 }
 
 /** Удобный хелпер: вернуть строку для отображения (без форматирования). */

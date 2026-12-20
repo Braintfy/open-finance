@@ -89,22 +89,22 @@ const FIELD_DESCRIPTORS: FieldDescriptor[] = [
   {
     key: 'buyoutPct',
     label: 'Выкуп %',
-    source: 'delivered / (delivered + cancelled + returned) за 90 дней',
-    note: 'Требует ≥5 заказов в окне 90 дней, иначе пусто (статистически нерепрезентативно).',
+    source: 'Доставленные / завершённые отправления за 90 дней',
+    note: 'Минимум 5 завершённых отправлений. Отправления в пути исключены.',
     category: 'advanced',
   },
   {
     key: 'drrPct',
     label: 'ДРР %',
-    source: 'Расход на рекламу / Выручка за 30 дней',
-    note: 'Рассчитывается на основе ozon_transactions (рекламных) и заказов за 30 дней.',
+    source: 'Реклама / оплаты покупателей за 30 дней',
+    note: 'По начислениям до возвратов. CPO распределяется пропорционально оплатам в магазине. При пропусках дней поле остаётся пустым.',
     category: 'advanced',
   },
   {
     key: 'salesPerMonth',
     label: 'Продаж/мес',
-    source: 'COUNT(ozon_orders WHERE status=delivered AND order_created_at > 30d)',
-    note: 'Считается только при включённом стейдже «Заказы» в /app/settings/integrations.',
+    source: 'Количество проданных штук за 30 дней по начислениям',
+    note: 'С учётом сторно, до возвратов, только при полном покрытии начислений.',
     category: 'advanced',
   },
 ];

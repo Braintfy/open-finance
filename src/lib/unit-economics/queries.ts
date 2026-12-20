@@ -16,6 +16,7 @@ import {
 } from '@/lib/db/schema/unit-economics';
 
 export type ListProductsArgs = {
+  accountId?: string | null;
   tenantId: string;
   marketplace?: UnitMarketplace;
   limit?: number;
@@ -25,6 +26,7 @@ export type ListProductsArgs = {
 export async function listUnitProducts(args: ListProductsArgs): Promise<UnitProduct[]> {
   const conds = [eq(unitProducts.tenantId, args.tenantId)];
   if (args.marketplace) conds.push(eq(unitProducts.marketplace, args.marketplace));
+  if (args.accountId) conds.push(eq(unitProducts.marketplaceAccountId, args.accountId));
   return db
     .select()
     .from(unitProducts)

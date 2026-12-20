@@ -22,6 +22,7 @@ STATUSES = ('live', 'done', 'historical', 'research')
 # Only reviewed offline scripts may appear in a suggested Python command.
 PYTHON_TESTS = {
     'tools/test_mac_status.py': ('operations', 'release'),
+    'tools/test_mac_sync.py': ('operations', 'release', 'ozon', 'sellers'),
     'tools/test_export_zip.py': ('ozon-export',),
     'tools/test_kb.py': ('harness',),
     'tools/test_staged.py': ('harness','finish'),

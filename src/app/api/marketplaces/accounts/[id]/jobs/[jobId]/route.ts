@@ -2,7 +2,8 @@
 // конкретного job-а (для polling прогресса).
 
 import { NextResponse } from 'next/server';
-import { auth } from '@/lib/auth';
+import { z } from 'zod';
+import { requireTenantRoute } from '@/lib/auth/guards';
 import { getSyncJob } from '@/lib/marketplaces/queries';
 
 export const runtime = 'nodejs';
@@ -11,13 +12,14 @@ type RouteCtx = { params: Promise<{ id: string; jobId: string }> };
 
 export async function GET(_req: Request, ctx: RouteCtx) {
   try {
-    const { jobId } = await ctx.params;
-    const session = await auth();
-    if (!session?.tenantId) {
-      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+    const { id, jobId } = await ctx.params;
+    const tenant = await requireTenantRoute();
+    if (!tenant.ok) return tenant.response;
+    if (!z.string().uuid().safeParse(id).success || !z.string().uuid().safeParse(jobId).success) {
+      return NextResponse.json({ ok: false, error: 'Проверьте магазин и номер загрузки.' }, { status: 400 });
     }
-    const job = await getSyncJob({ tenantId: session.tenantId, jobId });
-    if (!job) {
+    const job = await getSyncJob({ tenantId: tenant.ctx.tenantId, jobId });
+    if (!job || job.accountId !== id) {
       return NextResponse.json({ ok: false, error: 'Not found' }, { status: 404 });
     }
     return NextResponse.json({
@@ -35,9 +37,8 @@ export async function GET(_req: Request, ctx: RouteCtx) {
         createdAt: job.createdAt.toISOString(),
         updatedAt: job.updatedAt.toISOString(),
       },
-    });
-  } catch (e) {
-    console.error('[marketplaces] GET /accounts/[id]/jobs/[jobId] failed:', e);
+    }, { headers: { 'Cache-Control': 'private, no-store' } });
+  } catch {
     return NextResponse.json(
       { ok: false, error: 'Internal error' },
       { status: 500 },

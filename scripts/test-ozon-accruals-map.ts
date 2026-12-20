@@ -15,6 +15,7 @@ import {
   TOTAL_COMPOSING_KINDS,
   assertNonOverlappingKinds,
   collectLastIdPages,
+  containsKnownAccruals,
   decideAccrualDayWrite,
   mapAccrualDay,
   mapAccrualTypes,
@@ -401,7 +402,7 @@ async function main() {
     // Обе формы встречаются в одной выборке. sale_price уже за всё количество.
     const run = (total: string, ...commissions: unknown[]) => {
       const page = parseAccrualByDayPage({
-        accruals: [{
+        last_id: '', accruals: [{
           accrued_category: 'POSTING', date: DAY, total_amount: rub(total),
           posting: { products: commissions.map((commission, i) => ({ sku: i + 1, quantity: 3, commission })) },
         }],
@@ -520,15 +521,15 @@ async function main() {
   expect(accrualSourcePart(total!) === 'total:0', 'source_part без sku');
 
   console.log('\n# Схема: денежные и ключевые поля обязательны');
-  const noTotal = parseAccrualByDayPage({ accruals: [{ ...STORAGE, total_amount: undefined }] });
+  const noTotal = parseAccrualByDayPage({ last_id: '', accruals: [{ ...STORAGE, total_amount: undefined }] });
   expect(!noTotal.shapeOk, 'нет total_amount → форма не та');
-  const noAmount = parseAccrualByDayPage({ accruals: [{ ...STORAGE, total_amount: { currency: 'RUB' } }] });
+  const noAmount = parseAccrualByDayPage({ last_id: '', accruals: [{ ...STORAGE, total_amount: { currency: 'RUB' } }] });
   expect(!noAmount.shapeOk, 'нет total_amount.amount → форма не та');
-  const noType = parseAccrualByDayPage({ accruals: [{ ...STORAGE, type_id: undefined }] });
+  const noType = parseAccrualByDayPage({ last_id: '', accruals: [{ ...STORAGE, type_id: undefined }] });
   expect(noType.shapeOk, 'верхний type_id необязателен (в живом ответе его нет)');
-  const noDate = parseAccrualByDayPage({ accruals: [{ ...STORAGE, date: undefined }] });
+  const noDate = parseAccrualByDayPage({ last_id: '', accruals: [{ ...STORAGE, date: undefined }] });
   expect(!noDate.shapeOk, 'нет date → форма не та');
-  const feeNoAccrued = parseAccrualByDayPage({
+  const feeNoAccrued = parseAccrualByDayPage({ last_id: '',
     accruals: [{ ...SALE, item_fees: { fees: [{ sku: 1, fees: [{ type_id: 1 }] }] } }],
   });
   expect(!feeNoAccrued.shapeOk, 'сбор без accrued → форма не та');
@@ -544,6 +545,17 @@ async function main() {
     expect(!page.shapeOk, `${label} → форма не та`);
     const d = decideAccrualDayWrite({ complete: false, shapeOk: page.shapeOk, fatal: [] });
     expect(!d.replace, `${label} → день не заменяется`);
+  }
+  expect(!parseAccrualByDayPage({ accruals: [STORAGE] }).shapeOk, 'пропущенный last_id не завершает день');
+  expect(!parseAccrualByDayPage({ accruals: [STORAGE], last_id: null }).shapeOk, 'null вместо курсора не завершает день');
+  const prior = [{ accrualId: 1 }, { accrualId: 2 }];
+  const totals = [1,2,3].map((accrualId) => ({ accrualId, lineKind: 'total' }));
+  expect(containsKnownAccruals(prior, totals), 'можно дополнить день');
+  expect(!containsKnownAccruals(prior, totals.slice(1)), 'пропуск события без изменения количества');
+  expect(!containsKnownAccruals(prior, [totals[0], { ...totals[1], lineKind: 'item_fee' }]), 'строка платы не заменяет событие');
+  for (const bad of [{ ...LIVE_POSTING, posting: { products: null } }, { ...STORAGE, date: '2024-01-01' }]) {
+    expect(mapAccrualDay({tenantId: TENANT, accountId: ACCOUNT, day: DAY,
+      accruals: [bad as AccrualByDay], offerBySku}).fatal.length > 0, 'пропущенные товары или чужой день');
   }
   const emptyPage = parseAccrualByDayPage({ accruals: [], last_id: '' });
   expect(
@@ -571,6 +583,8 @@ async function main() {
     };
   };
   const ok = (items: number[], lastId: string): LastIdPage<number> => ({ items, lastId, shapeOk: true, problems: [] });
+  expect(!(await pages([ok([1], 'a'), ok([], 'b')]).run()).complete, 'пустая страница с продолжением');
+  expect(!(await pages([ok([1], 'a'), ok([2], 'b'), ok([3], 'a')]).run()).complete, 'цикл курсоров');
   {
     const p = pages([ok([1, 2], 'a'), ok([3], 'b'), ok([], 'b')]);
     const r = await p.run();

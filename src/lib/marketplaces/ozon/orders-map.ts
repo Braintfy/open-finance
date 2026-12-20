@@ -5,6 +5,8 @@
 // Формат дат по справочнику Ozon: RFC3339 date-time в UTC («2026-05-04T06:44:37Z»).
 // Способ записи времени в БД здесь НЕ меняется (отдельная задача): Date из строки как есть.
 
+import { SyncStageError } from './sync/types';
+import { addDays, mskDayOf } from '../../metrics/period';
 import type { FbsPosting, FboPosting } from './types';
 
 /** Позиция в ozon_orders.items (jsonb). `price` — строка-число в рублях (читают SQL `it->>'price'`). */
@@ -65,6 +67,16 @@ export function parseIntLike(v: unknown, min: number): number | null {
   else if (typeof v === 'string' && /^\d+$/.test(v.trim())) n = Number(v.trim());
   else return null;
   return Number.isSafeInteger(n) && n >= min ? n : null;
+}
+
+// Use the store calendar (MSK) for both schemes, including the first three hours of the first day.
+export function postingWindow(now: Date, days: number, fromDate?: string, toDate?: string) {
+  const custom = Boolean(fromDate && toDate);
+  const first = custom ? fromDate : addDays(mskDayOf(now), -days);
+  return {
+    since: new Date(first + 'T00:00:00+03:00'),
+    to: custom ? new Date(toDate + 'T23:59:59.999+03:00') : now,
+  };
 }
 
 /** Максимальная длина окна дат у методов списков отправлений (год). */
@@ -191,21 +203,21 @@ export async function forEachPostingPage<T>(
   while (true) {
     const res = await fetchPage(cursor);
     if (!res || !Array.isArray(res.postings)) {
-      throw new Error('ответ без массива postings (контракт метода изменился?)');
+      throw new SyncStageError('ответ без массива postings (контракт метода изменился?)');
     }
     if (typeof res.has_next !== 'boolean') {
-      throw new Error('в ответе нет has_next (boolean) — полнота выборки неизвестна (контракт изменился?)');
+      throw new SyncStageError('в ответе нет has_next (boolean) — полнота выборки неизвестна (контракт изменился?)');
     }
     pages += 1;
     await onPage(res.postings);
     if (!res.has_next || res.postings.length === 0) break;
     const next = res.cursor ?? '';
-    if (next === '') throw new Error('has_next=true, но cursor пуст — данные неполные');
+    if (next === '') throw new SyncStageError('has_next=true, но cursor пуст — данные неполные');
     if (seen.has(next) || next === cursor) {
-      throw new Error('cursor не продвигается (has_next=true, cursor повторился)');
+      throw new SyncStageError('cursor не продвигается (has_next=true, cursor повторился)');
     }
     if (pages >= MAX_POSTING_PAGES) {
-      throw new Error(`превышен лимит страниц (${MAX_POSTING_PAGES})`);
+      throw new SyncStageError(`превышен лимит страниц (${MAX_POSTING_PAGES})`);
     }
     seen.add(next);
     cursor = next;

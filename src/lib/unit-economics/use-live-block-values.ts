@@ -4,6 +4,7 @@
 'use client';
 
 import { useContext, useEffect, useMemo, useState } from 'react';
+import { useBlockSources } from '@/lib/blocks/use-block-sources';
 import { BlockValuesContext } from '@/lib/blocks/values';
 
 export type SourceField = {
@@ -70,26 +71,5 @@ export function useRemoteBlockSources(open: boolean): {
   pages: SourcePage[];
   loading: boolean;
 } {
-  const [pages, setPages] = useState<SourcePage[]>([]);
-  const [loading, setLoading] = useState(false);
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    setLoading(true);
-    fetch('/api/blocks/sources')
-      .then((r) => r.json())
-      .then((data) => {
-        if (!cancelled && data.ok && Array.isArray(data.pages)) setPages(data.pages);
-      })
-      .catch(() => {
-        if (!cancelled) setPages([]);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open]);
-  return { pages, loading };
+  return useBlockSources(open);
 }

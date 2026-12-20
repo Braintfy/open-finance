@@ -1,17 +1,10 @@
-// PURPOSE: Server endpoint для импорта данных из блока unit.ozon-analytics
-// в блок unit.my-store-table (v0.22.0).
-//
-// POST { sourceBlockId, sourcePageKey }
-//   1. Загружает source-layout, находит блок (тип unit.ozon-analytics).
-//   2. Парсит config (accountId + period preset/custom dates).
-//   3. Резолвит период через resolvePeriod() в fromDate/toDateExclusive.
-//   4. Зовёт существующий endpoint /api/marketplaces/analytics/ozon
-//      (через absolute URL fetch на самого себя — Next.js routes
-//      isolated; вызвать handler напрямую без mock'а Request тяжело).
-//   5. Возвращает { rows, source: { accountId, periodPreset, ... } }.
-
+// PURPOSE: Return the same shop-scoped product rows as the selected analytics block without proxying cookies.
+import { dashboardPeriodSelector, effectiveOzonConfig } from '@/lib/blocks/analytics-period';
+import { OZON_DASHBOARD } from '@/lib/blocks/analytics-layout';
+import { getProductAnalytics } from '@/lib/marketplaces/ozon/product-analytics';
+import { validSalesRequest } from '@/lib/marketplaces/ozon/query-period';
 import { NextResponse, type NextRequest } from 'next/server';
-import { auth } from '@/lib/auth';
+import { requireTenantRoute } from '@/lib/auth/guards';
 import { loadLayout } from '@/lib/blocks/queries';
 import { getPageWorkspaceScope } from '@/lib/workspaces/active';
 import {
@@ -20,10 +13,22 @@ import {
 } from '@/lib/blocks/catalog/unit-ozon-analytics-types';
 
 export async function POST(req: NextRequest) {
-  const session = await auth();
-  if (!session?.tenantId || !session?.userId) {
-    return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+  const tenant = await requireTenantRoute();
+  if (!tenant.ok) return tenant.response;
+  const selectPeriod = dashboardPeriodSelector(req.nextUrl.search, OZON_DASHBOARD);
+  if (!selectPeriod) return NextResponse.json({ ok: false, error: 'Проверьте даты Ozon.' }, { status: 400 });
+  try {
+    return await readProducts(req, tenant.ctx, selectPeriod);
+  } catch {
+    return NextResponse.json({ ok: false, error: 'Не удалось получить данные Ozon.' }, { status: 500 });
   }
+}
+
+async function readProducts(
+  req: NextRequest,
+  session: { tenantId: string; userId: string },
+  selectPeriod: NonNullable<ReturnType<typeof dashboardPeriodSelector>>,
+) {
 
   let body: unknown;
   try {
@@ -38,7 +43,8 @@ export async function POST(req: NextRequest) {
     sourceBlockId?: string;
     sourcePageKey?: string;
   };
-  if (!sourceBlockId || !sourcePageKey) {
+  if (typeof sourceBlockId !== 'string' || !sourceBlockId || sourceBlockId.length > 200 ||
+      typeof sourcePageKey !== 'string' || !sourcePageKey || sourcePageKey.length > 200) {
     return NextResponse.json(
       { ok: false, error: 'sourceBlockId and sourcePageKey required' },
       { status: 400 },
@@ -69,7 +75,9 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const cfgParse = OzonAnalyticsBlockConfigSchema.safeParse(sourceBlock.config ?? {});
+  const cfgParse = OzonAnalyticsBlockConfigSchema.safeParse(effectiveOzonConfig(
+    sourceBlock.type, sourceBlock.config ?? {}, selectPeriod(sourcePageKey),
+  ));
   if (!cfgParse.success) {
     return NextResponse.json(
       { ok: false, error: 'Source block config invalid' },
@@ -86,36 +94,25 @@ export async function POST(req: NextRequest) {
 
   const period = resolvePeriod(cfg.periodPreset, cfg.customFrom, cfg.customTo);
 
-  // Strict same-origin fetch на собственный endpoint аналитики.
-  const origin = new URL(req.url).origin;
-  const params = new URLSearchParams({
-    accountId: cfg.accountId,
-    fromDate: period.msc.fromDate,
-    toDateExclusive: period.msc.toDateExclusive,
-  });
-  const upstream = await fetch(`${origin}/api/marketplaces/analytics/ozon?${params}`, {
-    // Передаём cookies сессии для аутентификации.
-    headers: {
-      cookie: req.headers.get('cookie') ?? '',
-    },
-  });
-  if (!upstream.ok) {
-    return NextResponse.json(
-      { ok: false, error: `Analytics fetch failed: ${upstream.status}` },
-      { status: 502 },
-    );
+  if (!validSalesRequest(period.msc, cfg.accountId)) {
+    return NextResponse.json({ ok: false, error: 'Проверьте магазин и даты Ozon.' }, { status: 400 });
   }
-  const data = (await upstream.json()) as { ok: boolean; rows?: unknown[]; error?: string };
-  if (!data.ok || !Array.isArray(data.rows)) {
-    return NextResponse.json(
-      { ok: false, error: data.error ?? 'Analytics response invalid' },
-      { status: 502 },
-    );
+  const data = await getProductAnalytics(session.tenantId, cfg.accountId, period.msc);
+  if (!data.coverage.salesComplete && data.coverage.days === 0) {
+    return NextResponse.json({ ok: false, error: 'В выбранном периоде нет начислений Ozon.' }, { status: 422 });
   }
 
   return NextResponse.json({
     ok: true,
     rows: data.rows,
+    measures: {
+      periodDays: data.coverage.requested,
+      totalRevenue: data.totals.revenueRub,
+      hasPaymentsData: data.coverage.salesComplete && !data.coverage.unmatched,
+      hasAdsData: data.coverage.productAdsComplete,
+      hasDrrData: data.coverage.comparable,
+      useOzonTurnover: cfg.useOzonTurnover,
+    },
     source: {
       accountId: cfg.accountId,
       periodPreset: cfg.periodPreset,
@@ -123,5 +120,5 @@ export async function POST(req: NextRequest) {
       customTo: cfg.customTo,
     },
     fetchedAt: new Date().toISOString(),
-  });
+  }, { headers: { 'Cache-Control': 'private, no-store' } });
 }

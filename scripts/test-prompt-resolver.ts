@@ -102,6 +102,9 @@ test('6. Known block type gets skill prompt', () => {
     pageKey: 'marketplaces-ozon-dashboard',
   });
   assertContains(result.systemPrompt, 'ДРР');
+  assertContains(result.systemPrompt, 'оплаты покупателей');
+  assertContains(result.systemPrompt, 'проданные штуки');
+  assertContains(result.systemPrompt, 'исторической себестоимости');
   assert(result.meta.layers.includes('block-skill'), 'block-skill layer missing');
 });
 

@@ -9,6 +9,7 @@ import {
   mapFbsPosting,
   moneyToAmountString,
   parseIntLike,
+  postingWindow,
   splitDateWindow,
 } from '../src/lib/marketplaces/ozon/orders-map';
 import {
@@ -28,6 +29,13 @@ function expect(cond: boolean, name: string, hint?: string) {
     console.log(`  FAIL  ${name}${hint ? ' — ' + hint : ''}`);
   }
 }
+
+const anchor = new Date('2026-12-31T21:05:00Z');
+const custom = postingWindow(anchor, 30, '2026-11-01', '2026-11-30');
+expect(custom.since.toISOString() === '2026-10-31T21:00:00.000Z', 'Начало ноября по Москве');
+expect(custom.to.toISOString() === '2026-11-30T20:59:59.999Z', 'Конец ноября по Москве');
+const recent = postingWindow(anchor, 1);
+expect(recent.since.toISOString() === '2026-12-30T21:00:00.000Z' && recent.to === anchor, 'Вчера целиком и начало текущих суток МСК');
 
 // Пример ответа /v4/posting/fbs/list из справочника (сокращён до используемых полей).
 const FBS_RESPONSE = {

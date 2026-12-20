@@ -31,6 +31,8 @@ export type ResolveOzonQueryPeriodOptions = {
    * toDateExclusive = today(MSC), последний включённый = вчера.
    */
   excludeToday?: boolean;
+  /** Only legacy picker wrappers support partially edited bounds. Dashboard inputs are validated first. */
+  legacyPartial?: boolean;
 };
 
 /**
@@ -49,8 +51,11 @@ export function resolveOzonQueryPeriod(
   const endExclusive = options.excludeToday ? todayMsc : tomorrowMsc;
 
   if (preset === 'custom') {
-    const fromDate = customFrom?.slice(0, 10) ?? shiftIsoDate(todayMsc, -29);
-    const inclusiveTo = customTo?.slice(0, 10) ?? (options.excludeToday ? shiftIsoDate(todayMsc, -1) : todayMsc);
+    const fromDate = customFrom?.slice(0, 10) ?? (options.legacyPartial ? shiftIsoDate(todayMsc, -29) : null);
+    const inclusiveTo = customTo?.slice(0, 10) ?? (options.legacyPartial ? shiftIsoDate(endExclusive, -1) : null);
+    if (!isIsoDate(fromDate) || !isIsoDate(inclusiveTo) || inclusiveTo < fromDate) {
+      throw new RangeError('Укажите обе даты периода в правильном порядке.');
+    }
     const toDateExclusive = shiftIsoDate(inclusiveTo, 1);
     return { fromDate, toDateExclusive, timezone: OZON_QUERY_TIMEZONE };
   }
@@ -65,7 +70,7 @@ export function resolveOzonQueryPeriod(
   }
 
   const dayCounts: Record<'7d' | '14d' | '30d', number> = { '7d': 7, '14d': 14, '30d': 30 };
-  if (preset in dayCounts) {
+  if (Object.hasOwn(dayCounts, preset)) {
     const days = dayCounts[preset as '7d' | '14d' | '30d'];
     const fromDate = shiftIsoDate(todayMsc, -(days - 1));
     return { fromDate, toDateExclusive: endExclusive, timezone: OZON_QUERY_TIMEZONE };
@@ -108,24 +113,31 @@ export function shiftOzonQueryPeriod(
 
 /**
  * Сдвиг периода на N календарных месяцев назад (для compareMode=month-ago).
- * Те же даты, но на месяц(ы) раньше. Edge-case с 31-м числом обрабатывается
- * нативным `Date.setUTCMonth` (переполнение откатывается к следующему месяцу),
- * что для периодов week/month-aligned достаточно точно.
+ * Конец месяца привязываем к последнему дню целевого месяца.
+ * Так 31 марта не превращается в 3 марта и полный месяц остаётся полным.
  */
 export function shiftOzonQueryPeriodMonths(
   period: OzonQueryPeriod,
   deltaMonths: number,
 ): OzonQueryPeriod {
-  const shift = (iso: string): string => {
+  const shift = (iso: string, alignEnd = false): string => {
     const d = new Date(iso + 'T00:00:00Z');
-    d.setUTCMonth(d.getUTCMonth() + deltaMonths);
-    return d.toISOString().slice(0, 10);
+    const day = d.getUTCDate();
+    const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+    const end = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + deltaMonths + 1, 0));
+    if (!alignEnd || day !== last) end.setUTCDate(Math.min(day, end.getUTCDate()));
+    return end.toISOString().slice(0, 10);
   };
-  return {
-    fromDate: shift(period.fromDate),
-    toDateExclusive: shift(period.toDateExclusive),
-    timezone: OZON_QUERY_TIMEZONE,
-  };
+  const first = shift(period.fromDate);
+  const last = shift(shiftIsoDate(period.toDateExclusive, -1), period.fromDate.endsWith('-01'));
+  return { fromDate: first, toDateExclusive: shiftIsoDate(last, 1), timezone: OZON_QUERY_TIMEZONE };
+}
+
+/** Use the same comparison period in KPI and linked cells. */
+export function comparisonPeriod(period: OzonQueryPeriod, mode: string) {
+  if (mode === 'week-ago') return shiftOzonQueryPeriod(period, -7);
+  if (mode === 'month-ago') return shiftOzonQueryPeriodMonths(period, -1);
+  return getPreviousOzonQueryPeriod(period);
 }
 
 /** Человеко-читаемый label периода в MSC. */
@@ -135,8 +147,8 @@ export function describeOzonQueryPeriod(period: OzonQueryPeriod): string {
     const [y, m, d] = iso.split('-');
     return `${d}.${m}.${y}`;
   };
-  if (period.fromDate === inclusiveTo) return `${fmt(period.fromDate)} MSC`;
-  return `${fmt(period.fromDate)} — ${fmt(inclusiveTo)} MSC`;
+  if (period.fromDate === inclusiveTo) return `${fmt(period.fromDate)} МСК`;
+  return `${fmt(period.fromDate)} — ${fmt(inclusiveTo)} МСК`;
 }
 
 /** Query params для fetch к Ozon API routes. */
@@ -176,7 +188,7 @@ export function parseOzonPeriodFromRequest(
   if (fromDateParam && toDateExclusiveParam) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDateParam)) return null;
     if (!/^\d{4}-\d{2}-\d{2}$/.test(toDateExclusiveParam)) return null;
-    if (fromDateParam >= toDateExclusiveParam) return null;
+    if (!isIsoDate(fromDateParam) || !isIsoDate(toDateExclusiveParam) || fromDateParam >= toDateExclusiveParam) return null;
     return {
       fromDate: fromDateParam,
       toDateExclusive: toDateExclusiveParam,

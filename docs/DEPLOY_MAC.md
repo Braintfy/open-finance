@@ -41,7 +41,7 @@ launchd local.openfinance.awake     ──> caffeinate -s (не засыпать
 | Логи | `~/Library/Logs/open-finance/<служба>-ГГГГММДД.log` (14 дней, не больше 1 ГБ); ранние ошибки launchd — `launchd-<служба>.err` |
 | Логи Docker | У каждого контейнера до пяти файлов по 20 МБ. При изменении лимитов проверить тома и бэкап до деплоя. Compose при обновлении пересоздаст контейнеры с прежними именованными томами. |
 | Бэкапы | `~/of-backups/of-backup-*.tar[.gpg]`, 14 последних |
-| Состояние | `~/.openfinance/`: отметки `ozon-sync.last`, `backup.last`, блокировка деплоя, spool Xray |
+| Состояние | `~/.openfinance/`: отметки `ozon-sync.last`, `ozon-sync.attempts`, `backup.last`, блокировка деплоя, spool Xray |
 | Бизнес-файлы | `~/of-private` — клон приватного `Braintfy/open-finance-private` (700) |
 | Node, pnpm | Volta (`~/.volta/bin`), Node 22 |
 | Часовой пояс | системный пояс Mac не важен: службы и Postgres работают с `TZ=Europe/Moscow`, расписания считаются по московскому часу |
@@ -190,7 +190,8 @@ Caddy (`caddy:2-alpine`) выпускает сертификат на `of-server
 
 ## 8. Синк Ozon
 
-Раз в сутки после 05:00 МСК: launchd будит `of-run.sh ozon-sync` каждый час в :45; отметка `~/.openfinance/ozon-sync.last`; `--take-over-stale`, таймаут 1 час, `nice 10`. Код 2 (не запустился) — повтор через час. Логика и коды — `deploy/ozon-sync/README.md`.
+Планировщик проверяет задачу в 45 минут каждого часа. С 05:45 МСК `of-run.sh ozon-sync` запускает `--strict --take-over-stale`. Отметка `~/.openfinance/ozon-sync.last` пишется при успехе. Частичная загрузка и ошибки после старта учитываются в `ozon-sync.attempts`, максимум три попытки в сутки. Если все магазины заняты или CLI вернул код 2 до запуска, следующий час доступен без расхода попытки. После 58 минут не начинаем новые этапы, через час срабатывает ограничение процесса. Ручной `--now` не меняет отметки планировщика. `status.sh` проверяет дату последней ожидаемой загрузки и счётчик неудачных попыток. Во время деплоя загрузка откладывается. См. [коды и диагностику](../deploy/ozon-sync/README.md).
+
 ```bash
 bash deploy/macos/of-run.sh ozon-sync --now              # сейчас, без проверки времени
 bash deploy/macos/of-run.sh ozon-sync --now --dry-run    # план без записи

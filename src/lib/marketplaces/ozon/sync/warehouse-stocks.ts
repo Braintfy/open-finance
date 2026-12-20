@@ -21,8 +21,9 @@ import {
   ozonWarehouseStocks,
   type OzonStockSource,
 } from '@/lib/db/schema/marketplaces';
+import { guardSyncWrite } from './job-scope';
 import { analyticsStockOnWarehouses } from '../endpoints';
-import { runStageWithTiming, type StageContext, type StageResult } from './types';
+import { SyncStageError, runStageWithTiming, type StageContext, type StageResult } from './types';
 import { loadWarehouseClusterMap } from './clusters';
 import { normalizeWarehouseName } from '../cluster-agg';
 
@@ -49,18 +50,23 @@ type WarehouseStockInsert = typeof ozonWarehouseStocks.$inferInsert;
 export async function replaceWarehouseStocksWindow(args: {
   tenantId: string;
   accountId: string;
+  jobId?: string;
   source: OzonStockSource;
   rows: WarehouseStockInsert[];
   onProgress?: (processed: number, total: number) => void;
 }): Promise<{ inserted: number; duplicatesCollapsed: number }> {
   const deduped = new Map<string, WarehouseStockInsert>();
   for (const row of args.rows) {
+    if (row.tenantId !== args.tenantId || row.accountId !== args.accountId || row.source !== args.source) {
+      throw new SyncStageError('Строка не принадлежит выбранному магазину или схеме склада.');
+    }
     deduped.set(`${row.sku}\x00${row.warehouseName}`, row);
   }
   const rows = Array.from(deduped.values());
   const duplicatesCollapsed = args.rows.length - rows.length;
 
   await db.transaction(async (tx) => {
+    await guardSyncWrite(tx, args);
     await tx
       .delete(ozonWarehouseStocks)
       .where(
@@ -75,17 +81,7 @@ export async function replaceWarehouseStocksWindow(args: {
       const chunk = rows.slice(i, i + WAREHOUSE_STOCKS_INSERT_BATCH);
       await tx
         .insert(ozonWarehouseStocks)
-        .values(chunk)
-        // Страховка от параллельного sync того же аккаунта: DELETE выше уже
-        // очистил окно, поэтому конфликт возможен только с чужой транзакцией.
-        .onConflictDoNothing({
-          target: [
-            ozonWarehouseStocks.accountId,
-            ozonWarehouseStocks.sku,
-            ozonWarehouseStocks.warehouseName,
-            ozonWarehouseStocks.source,
-          ],
-        });
+        .values(chunk);
       args.onProgress?.(Math.min(i + chunk.length, rows.length), rows.length);
     }
   });
@@ -115,11 +111,10 @@ export async function syncWarehouseStocksStage(
         limit: PAGE_LIMIT,
         offset: page * PAGE_LIMIT,
       });
-      const rows = res.rows ?? [];
+      const rows = res.rows;
       for (const r of rows) {
         const sku = r.sku !== undefined ? String(r.sku) : '';
         const warehouseName = (r.warehouse_name ?? '').trim();
-        if (!sku || !warehouseName) continue;
         // Нормализация только в JS: SQL `lower()` в C-локали БД кириллицу
         // не приводит к нижнему регистру (см. cluster-agg.ts).
         const cluster = clusterMap.get(normalizeWarehouseName(warehouseName)) ?? null;
@@ -148,16 +143,13 @@ export async function syncWarehouseStocksStage(
     }
 
     if (hitPageLimit) {
-      warnings.push(
-        `Достигнут лимит пагинации: ${MAX_PAGES} страниц × ${PAGE_LIMIT} строк ` +
-          `(${MAX_PAGES * PAGE_LIMIT}). Остатки FBO загружены не полностью — ` +
-          'увеличьте MAX_PAGES в sync/warehouse-stocks.ts.',
-      );
+      throw new SyncStageError('Достигнут лимит страниц остатков FBO. Предыдущие остатки сохранены.');
     }
 
     const { inserted, duplicatesCollapsed } = await replaceWarehouseStocksWindow({
       tenantId: ctx.tenantId,
       accountId: ctx.accountId,
+      jobId: ctx.jobId,
       source: 'FBO',
       rows: all,
       onProgress: ctx.onProgress,

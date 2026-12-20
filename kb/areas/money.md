@@ -5,7 +5,7 @@ read_when: Costs, inventory, taxes, prices and money
 owns: ["src/lib/metrics/**","src/lib/stock/**","src/lib/unit-economics/**","src/app/api/stock/**","src/app/api/unit-economics/**","src/app/app/warehouse/**","src/app/app/unit-economics/**","src/components/stock/**","src/components/unit-economics/**","src/lib/blocks/catalog/unit-*","src/lib/blocks/catalog/stock-*","src/lib/db/schema/stock*.ts","src/lib/db/schema/metrics.ts","src/lib/db/schema/unit-*.ts","scripts/test-metrics-*.ts","scripts/test-stock-*.ts","scripts/test-unit-*.ts"]
 sources: [".cursor/rules/unit-economics.mdc","docs/UNIT_ECONOMICS_TABS.md","src/lib/stock/posting.ts","src/lib/metrics/lines.ts"]
 guides: ["finance"]
-tests: ["metrics-*","stock-*","unit-*","my-store-*","yandex-*","ozon-sales","ozon-perf-expense"]
+tests: ["metrics-*","stock-*","unit-*","my-store-*","yandex-*","ozon-sales","ozon-perf-expense","ozon-finance-reports","analytics-products","analytics-overview"]
 tags: ["stock","warehouse","inventory","unit-economics","finance","yandex","taxes","metrics","склад","цены","себестоимость","метрики","остатки","юнит","экономика"]
 updated: 2026-12-20
 ---

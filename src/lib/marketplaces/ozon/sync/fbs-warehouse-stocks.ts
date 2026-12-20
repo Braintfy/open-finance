@@ -38,7 +38,7 @@ import {
   type FbsWarehouseItem,
   type WarehouseStockInsert,
 } from '../fbs-stocks-map';
-import { runStageWithTiming, type StageContext, type StageResult } from './types';
+import { SyncStageError, runStageWithTiming, safeStageError, type StageContext, type StageResult } from './types';
 import { replaceWarehouseStocksWindow } from './warehouse-stocks';
 
 const CATALOG_PAGE_LIMIT = 1000;
@@ -73,13 +73,17 @@ async function scanCatalog(ctx: StageContext): Promise<CatalogScan> {
   let hadItemsKey = false;
 
   let cursor = '';
+  const cursors = new Set<string>();
   for (let page = 0; page < CATALOG_MAX_PAGES; page += 1) {
     const res = await productInfoStocks(ctx.client, {
       cursor,
       limit: CATALOG_PAGE_LIMIT,
     });
-    if (page === 0) hadItemsKey = Array.isArray(res.items);
-    const items = res.items ?? [];
+    if (!Array.isArray(res?.items) || res.items.length > CATALOG_PAGE_LIMIT) {
+      throw new SyncStageError('Неполный ответ каталога Ozon. Предыдущие остатки FBS сохранены.');
+    }
+    hadItemsKey = true;
+    const items = res.items;
     itemsSeen += items.length;
     for (const item of items) {
       // SKU берём из каждой записи `stocks[]` (живой ответ: у товара верхнего
@@ -106,6 +110,8 @@ async function scanCatalog(ctx: StageContext): Promise<CatalogScan> {
       }
     }
     if (!res.cursor || items.length === 0) break;
+    if (cursors.has(res.cursor)) throw new SyncStageError('Ozon повторил страницу каталога. Предыдущие остатки FBS сохранены.');
+    cursors.add(res.cursor);
     cursor = res.cursor;
     if (page === CATALOG_MAX_PAGES - 1) hitPageLimit = true;
   }
@@ -140,7 +146,7 @@ export async function syncFbsWarehouseStocksStage(
       warehouseListOk = false;
       warnings.push(
         `Справочник складов недоступен (POST /v2/warehouse/list): ${
-          e instanceof Error ? e.message : String(e)
+          safeStageError(e)
         }. Остатки сохранятся с типом FBS по умолчанию.`,
       );
     }
@@ -152,6 +158,7 @@ export async function syncFbsWarehouseStocksStage(
     // справочника (warehouseListOk=false) окно НЕ чистим.
     if (warehouseListOk && warehouses.length === 0) {
       await replaceWarehouseStocksWindow({
+        jobId: ctx.jobId,
         tenantId: ctx.tenantId,
         accountId: ctx.accountId,
         source: 'FBS',
@@ -174,18 +181,18 @@ export async function syncFbsWarehouseStocksStage(
     // искали не в том поле). Пустое окно допустимо только если каталог
     // действительно пуст или у всех SKU FBS-остаток 0.
     if (catalog.hitPageLimit) {
-      throw new Error(
+      throw new SyncStageError(
         `Достигнут лимит пагинации каталога: ${CATALOG_MAX_PAGES} страниц × ${CATALOG_PAGE_LIMIT} SKU — ` +
           'выборка неполная, снапшот FBS не заменён. Увеличьте CATALOG_MAX_PAGES в sync/fbs-warehouse-stocks.ts.',
       );
     }
     if (!catalog.hadItemsKey) {
-      throw new Error(
+      throw new SyncStageError(
         'POST /v4/product/info/stocks: в ответе нет `items` — форма ответа изменилась, снапшот FBS не заменён.',
       );
     }
     if (catalog.itemsSeen > 0 && catalog.allSkus.length === 0) {
-      throw new Error(
+      throw new SyncStageError(
         `POST /v4/product/info/stocks: ${catalog.itemsSeen} товаров, но ни одного SKU — ` +
           'поле sku переехало, снапшот FBS не заменён.',
       );
@@ -208,14 +215,14 @@ export async function syncFbsWarehouseStocksStage(
       for (const w of part.warnings) if (!warnings.includes(w)) warnings.push(w);
       if (!part.complete) {
         // Обрыв пагинации: заменять окно частью строк нельзя — старый снапшот остаётся.
-        throw new Error(
+        throw new SyncStageError(
           'POST /v2/product/info/stocks-by-warehouse/fbs: выборка остатков неполная: ' +
             part.warnings.join('; '),
         );
       }
       if (!part.shapeOk) {
         // Не заменяем окно пустым/неполным снапшотом: старые данные остаются.
-        throw new Error(
+        throw new SyncStageError(
           'POST /v2/product/info/stocks-by-warehouse/fbs вернул неожиданную форму ответа (нет products или массовый пропуск строк): ' +
             part.warnings.join('; '),
         );
@@ -233,6 +240,7 @@ export async function syncFbsWarehouseStocksStage(
     }
 
     const { inserted, duplicatesCollapsed } = await replaceWarehouseStocksWindow({
+      jobId: ctx.jobId,
       tenantId: ctx.tenantId,
       accountId: ctx.accountId,
       source: 'FBS',

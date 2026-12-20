@@ -1,5 +1,6 @@
 // PURPOSE: Проверка пагинации Ozon без сети. Запускать через pnpm tsx scripts/test-ozon-analytics-window.ts.
 import assert from 'node:assert/strict';
+import { analyticsStockOnWarehouses } from '../src/lib/marketplaces/ozon/endpoints';
 import { loadAnalyticsWindow } from '../src/lib/marketplaces/ozon/analytics-window';
 import { OzonApiError, OzonClient } from '../src/lib/marketplaces/ozon/client';
 
@@ -80,7 +81,17 @@ async function main() {
   assert.equal(result.tier, 'basic');
   assert.equal(result.rows.length, 1001);
   assert.deepEqual(calls, [5, 2, 2]);
-  console.log('OK: 16 analytics window cases');
+  await assert.rejects(loadAnalyticsWindow(full, range, undefined, noDelay, Date.now() + 500), /времени/);
+  const stock = { sku: 42, warehouse_name: 'Склад', free_to_sell_amount: 2, reserved_amount: 0, promised_amount: 1 };
+  const load = (response: unknown) => analyticsStockOnWarehouses(mockPage(() => response), { limit: 1 });
+  for (const response of [
+    {}, { result: {} }, { rows: [stock, stock] }, { rows: [{ ...stock, sku: 0 }] },
+    { rows: [{ ...stock, warehouse_name: ' ' }] }, { rows: [{ ...stock, promised_amount: undefined }] },
+    { rows: [{ ...stock, sku: Number.MAX_SAFE_INTEGER + 1 }] }, { rows: [{ ...stock, reserved_amount: 0.5 }] },
+  ]) await assert.rejects(load(response), /FBO/);
+  assert.deepEqual((await load({ result: { rows: [stock] } })).rows, [stock]);
+  assert.deepEqual((await load({ rows: [] })).rows, []);
+  console.log('OK: analytics pagination and FBO snapshots');
 }
 
 main().catch((error) => {

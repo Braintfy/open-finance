@@ -26,16 +26,18 @@ export type DateRangePreset =
   | 'last3'
   | 'last7'
   | 'last30'
+  | 'previousMonth'
   | 'window'
   | 'custom';
 
 export const PRESET_LABELS: Record<DateRangePreset, string> = {
-  auto: 'Авто (с последнего sync)',
+  auto: 'С последней загрузки',
   yesterday: 'Вчера',
   last3: 'Последние 3 дня',
   last7: 'Последние 7 дней',
   last30: 'Последние 30 дней',
-  window: 'Полное окно (настройки)',
+  previousMonth: 'Прошлый месяц',
+  window: 'По настройкам магазина',
   custom: 'Произвольный диапазон',
 };
 
@@ -139,6 +141,10 @@ export function resolvePresetRange(
       return { from: shiftIsoDate(yesterday, -2), to: yesterday };
     case 'last7':
       return { from: shiftIsoDate(yesterday, -6), to: yesterday };
+    case 'previousMonth': {
+      const to = shiftIsoDate(today.slice(0, 7) + '-01', -1);
+      return { from: to.slice(0, 7) + '-01', to };
+    }
     case 'last30':
       return { from: shiftIsoDate(yesterday, -29), to: yesterday };
     case 'auto': {
@@ -194,16 +200,16 @@ export function describePreset(
 
   let text =
     !lastSyncAtIso && !r.gapDetected
-      ? `Без истории sync → загрузим ${days} дней (${r.from} → ${r.to})`
-      : `Догрузим ${days} дн.: ${r.from} → ${r.to}`;
+      ? `Первая загрузка · ${days} дн. (${r.from} → ${r.to})`
+      : `Догрузим ${days} дн. · ${r.from} → ${r.to}`;
 
   if (r.gapDetected) {
     const covered = (coveredThroughIso ?? '').slice(0, 10);
-    text += ` · дыра в данных: аналитика есть только по ${covered}`;
+    text += ` · статистика заказов есть только по ${covered}`;
   }
   if (r.clamped) {
     text +=
-      ` · окно урезано до ${MAX_AUTO_WINDOW_DAYS} дн. (лимит аналитики Ozon)` +
+      ` · окно ограничено до ${MAX_AUTO_WINDOW_DAYS} дн.` +
       ' — более ранние дни догрузите пресетом «Произвольный диапазон»';
   }
   return text;

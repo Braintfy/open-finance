@@ -18,6 +18,8 @@
 //     в Excel-режиме. Формульные КОЛОНКИ остаются column-driven (read-only).
 'use client';
 
+import { useDashboardSearch } from '../use-block-sources';
+
 import {
   memo,
   useCallback,
@@ -105,6 +107,7 @@ import type {
   TargetColumn,
   TargetRow,
 } from '@/lib/unit-economics/table-import';
+import type { AnalyticsContext } from '@/lib/marketplaces/ozon/product-measures';
 import type { OzonAnalyticsRow } from '@/lib/blocks/catalog/unit-ozon-analytics-types';
 import type { TableColumnKey } from '@/components/unit-economics/ozon-analytics-table';
 import {
@@ -815,8 +818,10 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
    *    перед merge.
    */
   const mergeOzonRowsIntoConfig = useCallback(
-    (rows: OzonAnalyticsRow[], settingsArg: OzonImportSettings) => {
-      const importedKeys = settingsArg.columns.filter(
+    (rows: OzonAnalyticsRow[], settingsArg: OzonImportSettings, measures: AnalyticsContext) => {
+      const selected = new Set(settingsArg.columns);
+      if (settingsArg.matchBy === 'sku') selected.add('sku');
+      const importedKeys = Array.from(selected).filter(
         (k): k is TableColumnKey => k in OZON_TO_MY_STORE_COLUMN_MAP,
       );
 
@@ -838,47 +843,41 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
 
       // 2. Подготовим merge-карту: ключ → существующая строка.
       const baseRows = settingsArg.mode === 'replace' ? [] : config.rows.slice();
-      const byKey = new Map<string, Row>();
-      const keyOf = (article: string | null | undefined, sku: string | null | undefined) =>
-        (settingsArg.matchBy === 'sku' ? sku ?? '' : article ?? '').toLowerCase().trim();
-      for (const row of baseRows) {
-        const k = keyOf(row.article, row.values['ozonSku'] as string | undefined);
-        if (k) byKey.set(k, row);
+      const byKey = new Map<string, number>();
+      const keyOf = (article: string | null | undefined, sku: string | number | null | undefined) =>
+        String((settingsArg.matchBy === 'sku' ? sku : article) ?? '').toLowerCase().trim();
+      const ambiguous = () => new Error('Найдены повторы. Для сопоставления выберите уникальный артикул или SKU.');
+      const nextRows = baseRows.slice();
+      for (const [index, row] of baseRows.entries()) {
+        const key = keyOf(row.article, row.values['ozonSku']);
+        if (!key) continue; // Keep manual rows without an Ozon key in merge mode.
+        if (byKey.has(key)) throw ambiguous();
+        byKey.set(key, index);
       }
-
-      // 3. Применяем impore.
+      const seen = new Set<string>();
       for (const ozon of rows) {
-        const k = keyOf(ozon.article, ozon.sku);
-        if (!k) continue;
-        const existing = byKey.get(k);
-        if (existing) {
-          // Обновляем только импортируемые колонки, не трогаем остальные.
-          const nextValues = { ...existing.values };
-          for (const colKey of importedKeys) {
-            const def = OZON_TO_MY_STORE_COLUMN_MAP[colKey];
-            const value = extractOzonValue(ozon, colKey);
-            if (value !== null) nextValues[def.id] = value;
-          }
-          byKey.set(k, { ...existing, values: nextValues });
-        } else {
-          // Новая строка
-          const nextValues: Record<string, number | string> = {};
-          for (const colKey of importedKeys) {
-            const def = OZON_TO_MY_STORE_COLUMN_MAP[colKey];
-            const value = extractOzonValue(ozon, colKey);
-            if (value !== null) nextValues[def.id] = value;
-          }
-          byKey.set(k, {
-            id: makeId('r'),
-            article: ozon.article ?? '',
-            name: ozon.name ?? '',
-            values: nextValues,
-            bindings: {},
-          });
+        const key = keyOf(ozon.article, ozon.sku);
+        if (!key) {
+          if (settingsArg.mode === 'replace') throw new Error('Часть товаров без ключа. Проверьте артикулы или SKU.');
+          continue;
         }
+        if (seen.has(key)) throw ambiguous();
+        seen.add(key);
+        const i = byKey.get(key) ?? nextRows.length;
+        const existing = nextRows[i];
+        const values: Record<string, number | string> = { ...existing?.values };
+        for (const colKey of importedKeys) {
+          const def = OZON_TO_MY_STORE_COLUMN_MAP[colKey];
+          const value = extractOzonValue(ozon, colKey, measures);
+          // A missing figure must not keep the previous period's amount.
+          if (value === null) delete values[def.id];
+          else values[def.id] = value;
+        }
+        nextRows[i] = existing ? { ...existing, values } : {
+          id: makeId('r'), article: ozon.article ?? '', name: ozon.name ?? '', values, bindings: {},
+        };
       }
-
-      const nextRows = Array.from(byKey.values());
+      if (seen.size === 0) throw new Error('Нет товаров с выбранным ключом. Проверьте артикулы или SKU.');
 
       persist({
         columns: nextColumns,
@@ -899,11 +898,12 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
     [config.columns, config.rows, persist],
   );
 
+  const dashboardSearch = useDashboardSearch();
   const runOzonImport = useCallback(
     async (settingsArg: OzonImportSettings): Promise<void> => {
       setImportInProgress(true);
       try {
-        const res = await fetch('/api/unit-economics/import/ozon-analytics', {
+        const res = await fetch('/api/unit-economics/import/ozon-analytics' + dashboardSearch, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -916,7 +916,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
           throw new Error(data.error ?? `HTTP ${res.status}`);
         }
         const rows = (data.rows ?? []) as OzonAnalyticsRow[];
-        const stats = mergeOzonRowsIntoConfig(rows, settingsArg);
+        const stats = mergeOzonRowsIntoConfig(rows, settingsArg, data.measures);
         lastSyncRef.current = Date.now();
         setImportNotice(
           `Импортировано ${stats.rowsCount} товаров` +
@@ -927,7 +927,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
         setImportInProgress(false);
       }
     },
-    [mergeOzonRowsIntoConfig],
+    [mergeOzonRowsIntoConfig, dashboardSearch],
   );
 
   /** Live-sync: при mount/изменении importSource.syncOnMount тихо обновляем. */

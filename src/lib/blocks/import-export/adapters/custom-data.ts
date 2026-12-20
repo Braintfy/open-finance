@@ -17,6 +17,10 @@ import {
 import { buildJsonPayload, buildJsonPreview } from '../json-adapter';
 import { blockHasUserData, scrubCrossRefs } from '../refs-scrubber';
 import { shiftA1Addresses, substituteAtRefs } from '../formula-utils';
+import { formulaRefs, liveOnly } from '../../source-values';
+import {
+  cellAddress, evaluateAllCells, preprocessBlockRefs, preprocessNamedRefs, type FormulaEvalContext,
+} from '../../custom-data-formulas';
 import type {
   BlockImportExportAdapter,
   ExportXlsxOptions,
@@ -83,6 +87,20 @@ function exportXlsx(
   const columns = Array.isArray(cfg.columns) ? (cfg.columns as RawColumn[]) : [];
   const rows = Array.isArray(cfg.rows) ? (cfg.rows as RawRow[]) : [];
   const liveValues = opts?.liveValues;
+  // Preserve the existing round trip for independent workbooks. Ozon-linked
+  // tables need the very same unit conversion and missing-link propagation as the grid.
+  const needsLive = (name: string) => liveOnly(name) || liveValues?.[name.split('.')[0] + '.__ozon'] === 1 ||
+    (liveValues && Object.hasOwn(liveValues, name));
+  const linked = rows.some((r) => Object.values(r.cells ?? {}).some((c) => c?.ref ? needsLive(c.ref) :
+    typeof c?.v === 'string' && c.v.startsWith('=') && formulaRefs(c.v, liveValues).some(needsLive)));
+  const ctx: FormulaEvalContext = {
+    liveValues,
+    columns: columns.map((c) => ({
+      id: c.id, label: c.label, format: c.format === 'number' || c.format === 'text' || c.format === 'percent' ? c.format : 'rubles',
+    })),
+    rows,
+  };
+  const evaluated = linked ? evaluateAllCells(ctx) : null;
 
   // Header row: первая колонка = «Строка» (row label), остальные — column labels.
   // Excel-A1 = «Строка», Excel-B1 = первая user-колонка. Поэтому при экспорте
@@ -94,24 +112,27 @@ function exportXlsx(
   const headers: string[] = ['Строка', ...columns.map((c) => c.label || c.id)];
   const aoa: unknown[][] = [headers];
 
-  for (const row of rows) {
+  for (const [r, row] of rows.entries()) {
     const tuple: unknown[] = [row.label ?? ''];
-    for (const col of columns) {
+    for (const [c, col] of columns.entries()) {
       const cell = row.cells?.[col.id];
-      if (!cell || cell.v === null || cell.v === undefined) {
+      const result = evaluated?.get(cellAddress(r, c));
+      if (!cell || (cell.v == null && !(cell.ref && result))) {
         tuple.push('');
         continue;
       }
-      const v = cell.v;
+      const v = cell.ref && result ? result.value : cell.v;
       const cellShowKopecks = resolveShowKopecks(row.showKopecks, col.showKopecks, blockShowKopecks);
       const fmtCode = getExcelFormatCode(col.format ?? 'rubles', cellShowKopecks);
-      if (typeof v === 'string' && v.startsWith('=')) {
-        // 1) Подставляем @-refs из liveValues (Excel их не понимает).
+      if (cell.ref && result?.missing) {
+        tuple.push({ __formula: 'NA()', missing: true });
+      } else if (!cell.ref && typeof v === 'string' && v.startsWith('=')) {
         const raw = v.slice(1);
-        const sub = substituteAtRefs(raw, liveValues);
-        // 2) Сдвигаем A1-адреса +1 +1 (label col + header row).
-        const shifted = shiftA1Addresses(sub.result, 1, 1);
-        tuple.push({ __formula: shifted, __formatCode: fmtCode });
+        const formula = linked
+          ? preprocessBlockRefs(preprocessNamedRefs(raw, ctx).transformed, ctx).transformed
+          : substituteAtRefs(raw, liveValues).result;
+        const shifted = shiftA1Addresses(formula, 1, 1);
+        tuple.push({ __formula: shifted, __formatCode: fmtCode, value: result?.value, missing: result?.missing });
       } else if (typeof v === 'number') {
         tuple.push({ __value: v, __formatCode: fmtCode });
       } else {
@@ -132,8 +153,9 @@ function exportXlsx(
       const addr = XLSX.utils.encode_cell({ r, c });
       if (val === '' || val === null || val === undefined) continue;
       if (typeof val === 'object' && val !== null && '__formula' in val) {
-        const fv = val as { __formula: string; __formatCode?: string };
-        const cell: XLSX.CellObject = { t: 'n', f: fv.__formula, v: 0 };
+        const fv = val as { __formula: string; __formatCode?: string; value?: unknown; missing?: boolean };
+        const cell: XLSX.CellObject = fv.missing ? { t: 'e', f: fv.__formula, v: 0x2a }
+          : { t: 'n', f: fv.__formula, v: typeof fv.value === 'number' ? fv.value : 0 };
         if (fv.__formatCode) cell.z = fv.__formatCode;
         ws[addr] = cell;
       } else if (typeof val === 'object' && val !== null && '__value' in val) {
