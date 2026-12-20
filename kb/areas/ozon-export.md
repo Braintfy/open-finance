@@ -6,7 +6,7 @@ owns: ["src/instrumentation.ts","src/lib/ozon-export/**","src/components/ozon-ex
 sources: ["docs/OZON_EXPORT.md","src/lib/ozon-export/archive.ts","src/lib/ozon-export/jobs.ts","src/lib/ozon-export/media.ts","src/app/api/ozon-export/route.ts","src/components/ozon-export/export-page.tsx"]
 guides: ["transfer","testing"]
 tests: ["ozon-export-*"]
-tags: ["export","ozon-export","photo","csv","reviews","cards","zip","отзывы","сайт","выгрузка","фото","фотографии","рич-контент"]
+tags: ["export","ozon-export","photo","csv","reviews","cards","zip","отзывы","отзывы с фото","выгрузка отзывов","выгрузка отзывов с фото","сайт","выгрузка","выгрузка ozon для сайта","выгрузка из озон","выгрузка товаров","выгрузка карточек","все карточки","фото","фотографии","рич-контент"]
 updated: 2026-12-20
 ---
 <!-- // PURPOSE: Ozon products, reviews and website drafts. -->

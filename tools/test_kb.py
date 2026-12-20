@@ -89,6 +89,9 @@ class RoutingTests(unittest.TestCase):
             ('deploy/macos/status.sh', ['test_mac_status'], 'transfer-credentials'),
             ('release', ['test_mac_status'], 'ozon-sync-diff'),
             ('src/lib/ozon-export/zip.ts', ['test_export_zip'], 'ozon-export-csv'),
+            ('выгрузка отзывов', ['test_export_zip'], 'ozon-export-reviews'),
+            ('Отзывы с фото', ['test_export_zip'], 'ozon-export-media'),
+            ('все карточки', ['test_export_zip'], 'ozon-export-products'),
             ('harness', ['test_kb', 'test_staged', 'test_run_tests'], None),
             ('tools/test_kb.py', ['test_kb'], None),
         ]:

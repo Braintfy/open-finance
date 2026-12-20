@@ -6,7 +6,7 @@
 
 0.62.0 went live at 70a9135. The first real ZIP passed CRC, HTML references, catalog, JPEG and MP4 container checks. Duplicate CDN responses motivated per-scope file reuse with per-gallery aliases. No schema change or marketplace write.
 
-- Checked Production build, 72 offline scripts, 46 harness tests, isolated authenticated API and browser checks, offline ZIP and both settings for restricted reviews. Compare both real archives by ordered product media content after deployment.
+- Checked Production build, 72 offline scripts, 46 harness tests, isolated authenticated API and browser checks, offline ZIP and both settings for restricted reviews. Mac deployed f3f500c. LAN HTTPS and migration journal passed. The protected archives matched by ordered unique photo and video contents per product. A transient FBO failure was checked separately against a successful request and both sets of saved warehouse records. The review service correctly reported an access limitation.
 - Recovery · A reviewed application revert to 0.62.0 retains existing private archives. Serve them until the original expiry. Verify health with the Mac release runbook.
 
 ## 2026-12-20 · Ozon website export and project workflow · 0.62.0

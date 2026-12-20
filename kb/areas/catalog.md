@@ -6,7 +6,7 @@ owns: ["src/lib/product-transfer/**","src/components/product-transfer/**","src/a
 sources: ["docs/PRODUCT_TRANSFER.md",".cursor/rules/marketplaces.mdc","src/app/api/product-transfer/route.ts","src/lib/product-transfer/service.ts","src/lib/product-transfer/workflow.ts","src/components/product-transfer/transfer-page.tsx"]
 guides: ["transfer"]
 tests: ["transfer-*"]
-tags: ["wb","wildberries","ozon-wb","ozon → wb","ozon→wb","ozon -> wb","ozon->wb","template","migration","product-transfer","export","declaration","fbs","перенос","декларация","шаблон","товар","вб","маркировка"]
+tags: ["wb","wildberries","ozon-wb","ozon → wb","ozon→wb","ozon -> wb","ozon->wb","template","migration","product-transfer","export","declaration","fbs","перенос","перенос товаров","миграция товаров","озон → вб","озон на вб","декларация","номер декларации","шаблон","товар","вб","маркировка"]
 updated: 2026-12-20
 ---
 <!-- // PURPOSE: Transfer and seller catalog. -->
