@@ -2,7 +2,7 @@
 // ALL_SKU_PROMO — async-отчёт all_sku_promo/products/generate.
 // SEARCH_PROMO («выбранные товары») дополняется из expense_daily (эталон).
 
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { ozonPerfCampaigns, ozonPerfCpoDaily } from '@/lib/db/schema/marketplaces';
 import {
@@ -14,6 +14,7 @@ import {
   isCpoDailyHeader,
   getExpenseDaily,
 } from '../performance/endpoints';
+import { expenseTypeResolver, resolveCpoDay, type ExpensePart } from '../perf-expense';
 import { OzonPerfApiError } from '../performance/client';
 import { rublesToKopecks } from '@/lib/unit-economics/types';
 import { runStageWithTiming, type StageContext, type StageResult } from './types';
@@ -36,18 +37,6 @@ const MAX_WINDOW_DAYS = 62;
 const RETRY_WINDOWS = [30, 14, 7] as const;
 const RETRY_END_LAGS = [1, 2, 3, 4, 7] as const;
 
-function aggregateCpoFromExpense(
-  rows: Awaited<ReturnType<typeof getExpenseDaily>>,
-): Map<string, number> {
-  const byDate = new Map<string, number>();
-  for (const r of rows) {
-    const type = (r.advObjectType ?? '').toUpperCase();
-    if (!CPO_ADV_TYPES.includes(type as (typeof CPO_ADV_TYPES)[number])) continue;
-    byDate.set(r.date, (byDate.get(r.date) ?? 0) + r.totalSpentRub);
-  }
-  return byDate;
-}
-
 export async function syncPerfCpoDailyStage(ctx: StageContext): Promise<StageResult> {
   return runStageWithTiming(async () => {
     if (!ctx.perfClient) {
@@ -67,7 +56,7 @@ export async function syncPerfCpoDailyStage(ctx: StageContext): Promise<StageRes
       requestedWindow = MAX_WINDOW_DAYS;
     }
 
-    const cpoCampaigns = await db
+    const campaigns = await db
       .select({
         campaignId: ozonPerfCampaigns.campaignId,
         state: ozonPerfCampaigns.state,
@@ -78,15 +67,17 @@ export async function syncPerfCpoDailyStage(ctx: StageContext): Promise<StageRes
         and(
           eq(ozonPerfCampaigns.tenantId, ctx.tenantId),
           eq(ozonPerfCampaigns.accountId, ctx.accountId),
-          inArray(ozonPerfCampaigns.advObjectType, [...CPO_ADV_TYPES]),
         ),
       );
 
-    const activeCpo = cpoCampaigns.filter(
-      (c) => !c.state || (SUPPORTED_STATES as readonly string[]).includes(c.state),
+    // Справочник нужен для всех типов, в том числе для исключения CPC и баннеров.
+    const resolveType = expenseTypeResolver(campaigns);
+    const activeCpo = campaigns.filter(
+      (c) => (CPO_ADV_TYPES as readonly string[]).includes(resolveType(c) ?? '') &&
+        (!c.state || (SUPPORTED_STATES as readonly string[]).includes(c.state)),
     );
-    const hasAllSkuPromo = activeCpo.some((c) => c.advObjectType === 'ALL_SKU_PROMO');
-    const hasSearchPromo = activeCpo.some((c) => c.advObjectType === 'SEARCH_PROMO');
+    const hasAllSkuPromo = activeCpo.some((c) => resolveType(c) === 'ALL_SKU_PROMO');
+    const hasSearchPromo = activeCpo.some((c) => resolveType(c) === 'SEARCH_PROMO');
 
     // v0.22.1: override-режим — один attempt без retry, явные даты.
     const hasOverride = !!(ctx.overrideFromDate && ctx.overrideToDate);
@@ -117,31 +108,6 @@ export async function syncPerfCpoDailyStage(ctx: StageContext): Promise<StageRes
         'Нет активных CPO кампаний (ALL_SKU_PROMO / SEARCH_PROMO). Пробуем только expense breakdown.',
       );
     }
-
-    // Окно sync (retry). В override-режиме period фиксирован — retry не меняет окно.
-    for (const [index, attempt] of attempts.entries()) {
-      if (!hasOverride) {
-        period = buildPerfPeriod(attempt.windowDays, new Date(), attempt.lagDays);
-      }
-      try {
-        await getExpenseDaily(ctx.perfClient, {
-          dateFrom: period.dateFrom,
-          dateTo: period.dateTo,
-        });
-        break;
-      } catch (e) {
-        const is400 = e instanceof OzonPerfApiError && e.status === 400;
-        if (!is400 || index === attempts.length - 1) break;
-      }
-    }
-
-    await db.execute(sql`
-      DELETE FROM ${ozonPerfCpoDaily}
-      WHERE tenant_id = ${ctx.tenantId}
-        AND account_id = ${ctx.accountId}
-        AND date >= ${period.dateFrom}::date
-        AND date <= ${period.dateTo}::date
-    `);
 
     const reportByDate = new Map<string, ReturnType<typeof parseCpoDailyRow>>();
 
@@ -196,7 +162,7 @@ export async function syncPerfCpoDailyStage(ctx: StageContext): Promise<StageRes
       }
     }
 
-    // Expense — эталон для SEARCH_PROMO + дополнение ALL_SKU_PROMO.
+    // Берём расход за то же окно, что и полученный отчёт, после возможного retry.
     let expenseRows: Awaited<ReturnType<typeof getExpenseDaily>> = [];
     try {
       expenseRows = await getExpenseDaily(ctx.perfClient, {
@@ -208,70 +174,69 @@ export async function syncPerfCpoDailyStage(ctx: StageContext): Promise<StageRes
         `CPO expense supplement: ${e instanceof Error ? e.message : String(e)}`,
       );
     }
-    const expenseCpoByDate = aggregateCpoFromExpense(expenseRows);
+    const partsByDate = new Map<string, ExpensePart[]>();
+    for (const row of expenseRows) {
+      const parts = partsByDate.get(row.date) ?? [];
+      parts.push({ advObjectType: resolveType(row), kopecks: rublesToKopecks(row.totalSpentRub) });
+      partsByDate.set(row.date, parts);
+    }
 
-    if (hasSearchPromo && expenseCpoByDate.size === 0) {
+    const allDates = new Set([...reportByDate.keys(), ...partsByDate.keys()]);
+    if ([...allDates].some((date) => date < period.dateFrom || date > period.dateTo)) {
+      throw new Error('В отчёте CPO есть дата вне запрошенного периода');
+    }
+
+    // Дни без достоверной строки не затираем. Явный ноль обновляем наравне с расходом.
+    let expenseDays = 0;
+    let expenseSum = 0;
+    await db.transaction(async (tx) => {
+      for (const date of allDates) {
+        const report = reportByDate.get(date);
+        const result = resolveCpoDay(
+          partsByDate.get(date) ?? [],
+          report ? rublesToKopecks(report.expenseRub) : undefined,
+        );
+        if (!result) continue;
+        if (result.source === 'expense') {
+          expenseDays += 1;
+          expenseSum += result.kopecks;
+        }
+        const values = {
+          expenseKopecks: result.kopecks,
+          ...(report ? {
+            salesSearchKopecks: rublesToKopecks(report.salesSearchRub),
+            salesRecoKopecks: rublesToKopecks(report.salesRecoRub),
+            ordersSearch: report.ordersSearch,
+            ordersReco: report.ordersReco,
+            promotionStatus: report.status || null,
+          } : {}),
+          raw: {
+            source: result.source,
+            expenseRub: result.kopecks / 100,
+            reportRub: report?.expenseRub ?? null,
+            expenseRubOnly: result.source === 'expense' ? result.kopecks / 100 : null,
+          },
+        };
+        await tx
+          .insert(ozonPerfCpoDaily)
+          .values({ tenantId: ctx.tenantId, accountId: ctx.accountId, date, ...values })
+          .onConflictDoUpdate({
+            target: [ozonPerfCpoDaily.accountId, ozonPerfCpoDaily.date],
+            set: { ...values, updatedAt: new Date() },
+          });
+        processed += 1;
+        ctx.onProgress?.(processed);
+      }
+    });
+
+    if (hasSearchPromo && expenseDays === 0) {
       warnings.push(
-        'SEARCH_PROMO кампании есть, но expense не вернул CPO-расход. Запустите perfExpenseDaily.',
+        'Для кампаний SEARCH_PROMO нет разбивки расхода. Проверьте синхронизацию кампаний и отчёта expense.',
       );
     }
-
-    const allDates = new Set<string>([
-      ...reportByDate.keys(),
-      ...expenseCpoByDate.keys(),
-    ]);
-
-    for (const date of allDates) {
-      const fromReport = reportByDate.get(date);
-      const expenseRub = expenseCpoByDate.get(date) ?? 0;
-      const reportRub = fromReport?.expenseRub ?? 0;
-      const finalRub = Math.max(expenseRub, reportRub);
-
-      if (finalRub <= 0 && !fromReport) continue;
-
-      const raw: Record<string, unknown> = {
-        source: expenseRub >= reportRub ? 'expense' : 'all_sku_report',
-        expenseRub: finalRub,
-        reportRub,
-        expenseRubOnly: expenseRub,
-      };
-
-      await db
-        .insert(ozonPerfCpoDaily)
-        .values({
-          tenantId: ctx.tenantId,
-          accountId: ctx.accountId,
-          date,
-          expenseKopecks: rublesToKopecks(finalRub),
-          salesSearchKopecks: rublesToKopecks(fromReport?.salesSearchRub ?? 0),
-          salesRecoKopecks: rublesToKopecks(fromReport?.salesRecoRub ?? 0),
-          ordersSearch: fromReport?.ordersSearch ?? 0,
-          ordersReco: fromReport?.ordersReco ?? 0,
-          promotionStatus: fromReport?.status || null,
-          raw,
-        })
-        .onConflictDoUpdate({
-          target: [ozonPerfCpoDaily.accountId, ozonPerfCpoDaily.date],
-          set: {
-            expenseKopecks: rublesToKopecks(finalRub),
-            salesSearchKopecks: rublesToKopecks(fromReport?.salesSearchRub ?? 0),
-            salesRecoKopecks: rublesToKopecks(fromReport?.salesRecoRub ?? 0),
-            ordersSearch: fromReport?.ordersSearch ?? 0,
-            ordersReco: fromReport?.ordersReco ?? 0,
-            promotionStatus: fromReport?.status || null,
-            raw,
-            updatedAt: new Date(),
-          },
-        });
-
-      processed += 1;
-      ctx.onProgress?.(processed, allDates.size);
-    }
-
-    if (expenseCpoByDate.size > 0) {
-      const expenseSum = [...expenseCpoByDate.values()].reduce((a, b) => a + b, 0);
+    if (expenseDays > 0) {
       warnings.push(
-        `CPO expense (SEARCH_PROMO+ALL_SKU): ${Math.round(expenseSum).toLocaleString('ru-RU')} ₽ / ${expenseCpoByDate.size} дн.`,
+        `CPO expense (SEARCH_PROMO+ALL_SKU): ${Math.round(expenseSum / 100).toLocaleString('ru-RU')} ₽ / ${expenseDays} дн.`,
       );
     }
 
@@ -280,6 +245,6 @@ export async function syncPerfCpoDailyStage(ctx: StageContext): Promise<StageRes
       warnings.push(`Analytics cache: удалено ${cacheDeleted} ключ(ей).`);
     }
 
-    return { itemsProcessed: processed, itemsTotal: Math.max(totalRows, allDates.size), warnings };
+    return { itemsProcessed: processed, itemsTotal: Math.max(totalRows, processed), warnings };
   });
 }

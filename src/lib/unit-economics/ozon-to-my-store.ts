@@ -21,9 +21,12 @@ export const OZON_TO_MY_STORE_COLUMN_MAP: Record<TableColumnKey, MyStoreColumnDe
   article: { id: 'ozonArticle', label: 'Артикул Ozon', type: 'text', width: 120 },
   name: { id: 'ozonName', label: 'Название Ozon', type: 'text', width: 200 },
   sku: { id: 'ozonSku', label: 'SKU Ozon', type: 'text', width: 110 },
-  priceRub: { id: 'ozonPriceRub', label: 'Цена Ozon', type: 'money', unit: '₽', width: 100 },
+  sellerPriceRub: { id: 'ozonSellerPriceRub', label: 'Цена продавца', type: 'money', unit: '₽', width: 130 },
+  soldUnits: { id: 'ozonSoldUnits', label: 'Продано Ozon', type: 'number', unit: 'шт', width: 90 },
+  refundsRub: { id: 'ozonRefundsRub', label: 'Сумма возвратов Ozon', type: 'money', unit: '₽', width: 132 },
+  priceRub: { id: 'ozonPriceRub', label: 'Цена покупки Ozon', type: 'money', unit: '₽', width: 100 },
   costRub: { id: 'ozonCostRub', label: 'Себест. Ozon', type: 'money', unit: '₽', width: 100 },
-  marginRub: { id: 'ozonMarginRub', label: 'Маржа Ozon', type: 'money', unit: '₽', width: 100 },
+  marginRub: { id: 'ozonMarginRub', label: 'Цена минус себестоимость', type: 'money', unit: '₽', width: 100 },
   delivered: { id: 'ozonDelivered', label: 'Заказы Ozon', type: 'number', unit: 'шт', width: 80 },
   deliveredFbo: { id: 'ozonDeliveredFbo', label: 'FBO', type: 'number', unit: 'шт', width: 70 },
   deliveredFbs: { id: 'ozonDeliveredFbs', label: 'FBS', type: 'number', unit: 'шт', width: 70 },
@@ -37,7 +40,7 @@ export const OZON_TO_MY_STORE_COLUMN_MAP: Record<TableColumnKey, MyStoreColumnDe
   cancelled: { id: 'ozonCancelled', label: 'Отмены', type: 'number', unit: 'шт', width: 80 },
   returned: { id: 'ozonReturned', label: 'Возвраты', type: 'number', unit: 'шт', width: 80 },
   returnPct: { id: 'ozonReturnPct', label: '% возвратов', type: 'percent', width: 90 },
-  revenueRub: { id: 'ozonRevenueRub', label: 'Выручка Ozon', type: 'money', unit: '₽', width: 120 },
+  revenueRub: { id: 'ozonRevenueRub', label: 'Оплаты Ozon', type: 'money', unit: '₽', width: 120 },
   adsRub: { id: 'ozonAdsRub', label: 'Реклама Ozon', type: 'money', unit: '₽', width: 100 },
   drrPct: { id: 'ozonDrrPct', label: 'ДРР Ozon', type: 'percent', width: 80 },
   stock: { id: 'ozonStock', label: 'Остаток Ozon', type: 'number', unit: 'шт', width: 80 },
@@ -67,12 +70,16 @@ export function extractOzonValue(
       return row.name;
     case 'sku':
       return row.sku ?? null;
+    case 'sellerPriceRub':
+    case 'soldUnits':
+    case 'refundsRub':
+      return row[key];
     case 'priceRub':
-      return row.priceRub;
+      return row.soldUnits ? row.priceRub : null;
     case 'costRub':
       return row.costRub;
     case 'marginRub':
-      return row.priceRub - row.costRub;
+      return row.soldUnits && row.costRub > 0 ? row.priceRub - row.costRub : null;
     case 'delivered':
       return row.delivered;
     case 'deliveredFbo':

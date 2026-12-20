@@ -42,12 +42,12 @@ const COLUMN_GROUPS: Array<{
     keys: ['article', 'name', 'sku'],
   },
   {
-    title: 'Цена и маржа',
-    keys: ['priceRub', 'costRub', 'marginRub'],
+    title: 'Оплаты и цены',
+    keys: ['priceRub', 'soldUnits', 'revenueRub', 'refundsRub', 'sellerPriceRub', 'costRub', 'marginRub'],
   },
   {
     title: 'Продажи',
-    keys: ['delivered', 'deliveredFbo', 'deliveredFbs', 'qtyDelivered', 'cancelled', 'returned', 'returnPct', 'revenueRub', 'buyoutPct', 'salesPerDay', 'salesShare'],
+    keys: ['delivered', 'deliveredFbo', 'deliveredFbs', 'qtyDelivered', 'cancelled', 'returned', 'returnPct', 'buyoutPct', 'salesPerDay', 'salesShare'],
   },
   {
     title: 'Реклама',
@@ -249,7 +249,7 @@ export function OzonAnalyticsSettingsForm({
           <ToggleRow
             icon={<Sigma className="h-3.5 w-3.5" />}
             label="Строка «Итог»"
-            hint="Закреплённая снизу строка со сводными суммами (выручка, реклама, заказы, остатки…). Проценты и ₽-за-единицу считаются из сумм."
+            hint="Закреплённая снизу строка со сводными суммами (оплаты, реклама, заказы, остатки…). Проценты и ₽-за-единицу считаются из сумм."
             checked={value.showTotalsRow}
             onChange={(on) => onChange({ ...value, showTotalsRow: on })}
           />
@@ -306,7 +306,7 @@ export function OzonAnalyticsSettingsForm({
           <ToggleRow
             icon={<TrendingUp className="h-3.5 w-3.5" />}
             label="Использовать Ozon Turnover"
-            hint="Колонка «Дней хватит остатка» берётся из Seller /v1/analytics/turnover/stocks (как в кабинете Ozon). Если данных нет — fallback на расчёт stock / salesPerDay."
+            hint="Колонка «Дней хватит остатка» берётся из Seller /v1/analytics/turnover/stocks (как в кабинете Ozon). Если данных нет — используется остаток и среднее количество заказанных штук в день."
             checked={value.useOzonTurnover}
             onChange={(on) => onChange({ ...value, useOzonTurnover: on })}
           />
@@ -345,6 +345,7 @@ export function OzonAnalyticsSettingsForm({
                         )}
                       </div>
                       <Switch
+                        aria-label={col.label}
                         checked={enabled}
                         onCheckedChange={(on) => toggleColumn(key, on)}
                       />
@@ -380,7 +381,7 @@ function ToggleRow({
         <div className="text-[12px] font-medium">{label}</div>
         {hint && <div className="mt-0.5 text-[11px] text-muted-foreground">{hint}</div>}
       </div>
-      <Switch checked={checked} onCheckedChange={onChange} />
+      <Switch aria-label={label} checked={checked} onCheckedChange={onChange} />
     </div>
   );
 }

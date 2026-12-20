@@ -15,15 +15,16 @@
 //  - POSTING: `unit_number` = номер отправления; `products[{sku, quantity,
 //    delivery{total_accrued, services[]}, commission{...}}]`. `commission_ratio`
 //    приходит строкой вида `value:"0.51"` — не число, не парсим (остаётся в raw).
-//  - СВЕРКА с total_amount (проверено на примерах): ITEM = сумма item_fee;
-//    NON_ITEM = non_item_fee; POSTING = sale_amount + commission + delivery_total
-//    (delivery_total = сумма delivery_service; sale_commission == commission,
-//    а bonus/coinvestment в итог НЕ входят — это справочные компоненты,
-//    их складывать с остальным нельзя). Расхождение — не ошибка, а problems.
+//  - Сверка с total_amount по ответам за октябрь–декабрь 2026 года.
+//    ITEM = сумма item_fee, NON_ITEM = non_item_fee. Для каждого товара POSTING
+//    складываем sale_amount, commission и delivery_total. В части ответов
+//    bonus учитывается отдельно от sale_amount (см. separateBonusKopecks).
+//    Расхождение попадает в problems.
 //  - Деньги: `amount` — СТРОКА со знаком.
 // ЧЕГО ПО-ПРЕЖНЕМУ НЕ ЗНАЕМ: полный набор значений accrued_category, зону `date`,
 // есть ли у других POSTING (возвраты) иная арифметика итога.
 
+import type { z } from 'zod';
 import type { NewOzonAccrual, OzonAccrualLineKind } from '@/lib/db/schema/marketplaces';
 import {
   addDays,
@@ -37,6 +38,7 @@ import {
   AccrualByDayResponseSchema,
   AccrualTypesResponseSchema,
   type AccrualByDay,
+  type AccrualProductCommissionSchema,
 } from './types';
 
 export type AccrualInsert = NewOzonAccrual;
@@ -261,10 +263,9 @@ const MAX_PROBLEMS = 20;
 const KNOWN_CATEGORIES: ReadonlySet<string> = new Set(['ITEM', 'NON_ITEM', 'POSTING']);
 
 /**
- * Канонический набор видов строк, из которых складывается `total_amount`
- * (см. шапку файла). НЕ входят: delivery_service (раскладка delivery_total),
- * commission_sale_commission (повторяет commission_commission), а также
- * commission_bonus / commission_coinvestment (справочные, вне итога).
+ * Общие слагаемые `total_amount`. Услуги раскрывают delivery_total,
+ * sale_commission дублирует commission, coinvestment входит в sale_amount.
+ * Для bonus состав sale_amount проверяем по каждому товару отдельно.
  */
 export const TOTAL_COMPOSING_KINDS: ReadonlySet<OzonAccrualLineKind> = new Set<OzonAccrualLineKind>([
   'item_fee',
@@ -273,6 +274,26 @@ export const TOTAL_COMPOSING_KINDS: ReadonlySet<OzonAccrualLineKind> = new Set<O
   'commission_commission',
   'delivery_total',
 ]);
+
+function rubKopecks(money: AccrualByDay['total_amount'] | null | undefined): number | null {
+  if (!money || nonEmpty(money.currency)?.toUpperCase() !== 'RUB') return null;
+  return parseAmountKopecks(money.amount);
+}
+
+/**
+ * В старой форме sale_amount уже включает bonus. В новой sale_price за всё
+ * количество и coinvestment полностью объясняют sale_amount без bonus.
+ * Форму определяем по компонентам товара независимо от даты и total_amount.
+ */
+function separateBonusKopecks(c: z.infer<typeof AccrualProductCommissionSchema>): number {
+  if (c.sale_commission != null) return 0;
+  const bonus = rubKopecks(c.bonus);
+  if (bonus === null || bonus === 0 || rubKopecks(c.commission) === null) return 0;
+  const price = rubKopecks(c.sale_price);
+  const coinvestment = rubKopecks(c.coinvestment);
+  if (price === null || coinvestment === null) return 0;
+  return price + coinvestment === rubKopecks(c.sale_amount) ? bonus : 0;
+}
 
 /** Пары видов, дублирующих друг друга: вместе в одной сумме задваивают. */
 const OVERLAPPING_PAIRS: ReadonlyArray<readonly [OzonAccrualLineKind, OzonAccrualLineKind]> = [
@@ -283,9 +304,8 @@ const OVERLAPPING_PAIRS: ReadonlyArray<readonly [OzonAccrualLineKind, OzonAccrua
 /**
  * Бросает, если запрошенные виды пересекаются по смыслу: `total` с чем угодно
  * ещё (итог уже включает составляющие), delivery_service + delivery_total,
- * commission_commission + commission_sale_commission. Составляющие итога —
- * `TOTAL_COMPOSING_KINDS`; commission_bonus / commission_coinvestment В ИТОГ НЕ
- * ВХОДЯТ (справочные), их читают отдельным запросом.
+ * commission_commission + commission_sale_commission. Для суммы начислений
+ * запрашивайте `total`, так как состав sale_amount зависит от товара.
  */
 export function assertNonOverlappingKinds(kinds: readonly OzonAccrualLineKind[]): void {
   const set = new Set(kinds);
@@ -443,6 +463,7 @@ export function mapAccrualDay(args: {
       else push('non_item_fee', a.non_item_fee.accrued, { feeTypeId: feeType }, 'non_item_fee.accrued');
     }
 
+    let separateBonuses = 0;
     for (const [p, product] of (a.posting?.products ?? []).entries()) {
       const sku = parseIntId(product.sku, 1);
       if (sku === null) {
@@ -453,6 +474,9 @@ export function mapAccrualDay(args: {
       const qty = parseIntId(product.quantity, 0);
       const commission = product.commission;
       if (commission) {
+        if (category === 'POSTING' && lines[0]?.currency === 'RUB') {
+          separateBonuses += separateBonusKopecks(commission);
+        }
         for (const part of COMMISSION_PARTS) {
           const money = commission[part.field];
           if (money) push(part.kind, money, { sku: skuStr, qty }, `posting.products[${p}].commission.${part.field}`);
@@ -489,7 +513,7 @@ export function mapAccrualDay(args: {
     const totalRow = lines[0];
     const composed = lines.reduce(
       (acc, l) => (TOTAL_COMPOSING_KINDS.has(l.lineKind) ? acc + l.amountKopecks : acc),
-      0,
+      separateBonuses,
     );
     if (totalRow && composed !== totalRow.amountKopecks) {
       note(

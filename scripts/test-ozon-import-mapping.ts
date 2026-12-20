@@ -28,6 +28,7 @@ function ok(label: string, cond: boolean) {
 
 function row(overrides: Partial<OzonAnalyticsRow> = {}): OzonAnalyticsRow {
   return {
+    sellerPriceRub: 1500, soldUnits: 20, refundsRub: 300,
     productId: 'p1',
     article: 'ART1',
     sku: '1001',
@@ -62,7 +63,7 @@ function row(overrides: Partial<OzonAnalyticsRow> = {}): OzonAnalyticsRow {
 
 console.log('\n=== OZON_TO_MY_STORE_COLUMN_MAP completeness ===');
 const ALL_KEYS: TableColumnKey[] = [
-  'article', 'name', 'sku', 'priceRub', 'costRub', 'marginRub',
+  'article', 'name', 'sku', 'priceRub', 'sellerPriceRub', 'soldUnits', 'refundsRub', 'costRub', 'marginRub',
   'delivered', 'deliveredFbo', 'deliveredFbs', 'qtyDelivered',
   'cancelled', 'returned', 'returnPct', 'revenueRub', 'adsRub', 'drrPct',
   'stock', 'stockFbo', 'stockFbs', 'daysOfStock', 'buyoutPct',
@@ -91,6 +92,10 @@ console.log('\n=== unique target IDs ===');
 console.log('\n=== extractOzonValue ===');
 {
   const r = row();
+  ok('seller price stays separate', extractOzonValue(r, 'sellerPriceRub') === 1500);
+  ok('no purchases, no price', extractOzonValue(row({ soldUnits: 0 }), 'priceRub') === null);
+  ok('no costs, no margin', extractOzonValue(row({ costRub: 0 }), 'marginRub') === null);
+  ok('refunds stay separate', extractOzonValue(r, 'refundsRub') === 300);
   ok('priceRub = 1000', extractOzonValue(r, 'priceRub') === 1000);
   ok('marginRub = price - cost = 600', extractOzonValue(r, 'marginRub') === 600);
   ok('stock = fbo + fbs = 15', extractOzonValue(r, 'stock') === 15);

@@ -63,7 +63,7 @@ run_ozon_sync() {
   of_load_env
   export NODE_ENV=production
   echo "старт синка Ozon (сутки МСК $(of_msk_date))"
-  TIMEOUT_SEC=3600   # как TimeoutStartSec у systemd-юнита на Pi
+  TIMEOUT_SEC=3600   # ограничить фоновую задачу одним часом
   set +e
   # --take-over-stale: брошенный job (процесс умер при деплое) старше 90 минут
   # закрывается как error, иначе он навсегда заблокировал бы ежедневный запуск.

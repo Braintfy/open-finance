@@ -1,18 +1,18 @@
-// PURPOSE: KPI агрегаты Ozon (выручка/заказы/реклама/ДРР/AOV/CPO) за период
+// PURPOSE: Оплаты, проданные товары и реклама Ozon по дате начисления.
 // + delta vs прошлый период + sparkline по дням. Tenant-scoped.
 //
 // Период — MSC YYYY-MM-DD (`fromDate` / `toDateExclusive`).
 // Реклама — единый модуль `getOzonAdsTotals`.
 
 import { NextResponse, type NextRequest } from 'next/server';
-import { sql } from 'drizzle-orm';
-import { auth } from '@/lib/auth';
-import { db } from '@/lib/db/client';
-import { ozonOrders, ozonAnalyticsDaily } from '@/lib/db/schema/marketplaces';
+import { requireTenantRoute } from '@/lib/auth/guards';
+import { getOzonSales, type SalesRange } from '@/lib/metrics/ozon-sales-query';
+import { averageBuyerPrice } from '@/lib/metrics/ozon-sales';
 import { getOzonAdsTotals, type OzonAdsSource } from '@/lib/marketplaces/ozon/ads-totals';
 import {
   getPreviousOzonQueryPeriod,
   parseOzonPeriodFromRequest,
+  validSalesRequest,
   shiftOzonQueryPeriod,
   shiftOzonQueryPeriodMonths,
   type OzonQueryPeriod,
@@ -40,9 +40,12 @@ export type OzonKpiResponse = {
     aovRub: number | null;
     cpoRub: number | null;
   };
+  previousCoverage: Awaited<ReturnType<typeof getOzonSales>>['coverage'];
   byDay: Array<{ date: string; revenueRub: number; orders: number; adsRub: number }>;
   adsSource: OzonAdsSource;
-  ordersSource: 'analytics-api' | 'orders-fallback';
+  previousAdsSource: OzonAdsSource;
+  ordersSource: 'accruals';
+  coverage: Awaited<ReturnType<typeof getOzonSales>>['coverage'];
   compareMode: CompareMode;
   compareLabel: string;
   previousRange: { fromDate: string; toDateExclusive: string };
@@ -57,143 +60,33 @@ export type OzonKpiResponse = {
   reconciliationGapPct: number | null;
 };
 
-type DayAgg = {
-  date: string;
-  revenue_rub: number;
-  orders_count: number;
-};
-
-async function getOrdersForRange(args: {
-  tenantId: string;
-  accountId: string | null;
-  fromDate: string;
-  toDateExclusive: string;
-}): Promise<{
-  revenue: number;
-  orders: number;
-  byDay: DayAgg[];
-  ordersSource: 'analytics-api' | 'orders-fallback';
-}> {
-  const { tenantId, accountId, fromDate, toDateExclusive } = args;
-  const accountCondOrders = accountId ? sql`AND o.account_id = ${accountId}` : sql``;
-  const accountCondAnalytics = accountId ? sql`AND ad.account_id = ${accountId}` : sql``;
-
-  type CheckRow = { cnt: number };
-  const analyticsCheck = await db.execute<CheckRow>(sql`
-    SELECT COUNT(*)::int AS cnt FROM ${ozonAnalyticsDaily} ad
-    WHERE ad.tenant_id = ${tenantId}
-      ${accountCondAnalytics}
-      AND ad.date >= ${fromDate}::date
-      AND ad.date < ${toDateExclusive}::date
-    LIMIT 1
-  `);
-  const analyticsCheckRows: CheckRow[] = Array.isArray(analyticsCheck)
-    ? (analyticsCheck as CheckRow[])
-    : (((analyticsCheck as unknown) as { rows: CheckRow[] }).rows ?? []);
-  const hasAnalyticsData = (analyticsCheckRows[0]?.cnt ?? 0) > 0;
-  const ordersSource: 'analytics-api' | 'orders-fallback' = hasAnalyticsData
-    ? 'analytics-api'
-    : 'orders-fallback';
-
-  type Row = { day: string; revenue_rub: number; orders_count: number };
-  const ordersResult = await db.execute<Row>(
-    hasAnalyticsData
-      ? sql`
-        SELECT
-          to_char(ad.date, 'YYYY-MM-DD') AS day,
-          COALESCE(SUM(ad.revenue_kopecks), 0)::numeric / 100 AS revenue_rub,
-          COALESCE(SUM(ad.ordered_units), 0)::int AS orders_count
-        FROM ${ozonAnalyticsDaily} ad
-        WHERE ad.tenant_id = ${tenantId}
-          ${accountCondAnalytics}
-          AND ad.date >= ${fromDate}::date
-          AND ad.date < ${toDateExclusive}::date
-        GROUP BY ad.date
-        ORDER BY ad.date
-      `
-      : sql`
-        WITH order_items AS (
-          SELECT
-            o.id,
-            date_trunc('day', o.order_created_at AT TIME ZONE 'UTC') AS day,
-            COALESCE(NULLIF(it->>'price', '')::numeric, 0) AS price_rub,
-            COALESCE(NULLIF(it->>'quantity', '')::numeric, 0) AS qty
-          FROM ${ozonOrders} o
-          CROSS JOIN LATERAL jsonb_array_elements(o.items) AS it
-          WHERE o.tenant_id = ${tenantId}
-            ${accountCondOrders}
-            AND o.order_created_at >= ${fromDate}::timestamp
-            AND o.order_created_at < ${toDateExclusive}::timestamp
-            AND o.cancelled_at IS NULL
-            AND o.returned_at IS NULL
-            AND lower(o.status) NOT LIKE '%cancel%'
-            AND lower(o.status) NOT LIKE '%return%'
-        )
-        SELECT
-          to_char(day, 'YYYY-MM-DD') AS day,
-          COALESCE(SUM(price_rub * qty), 0) AS revenue_rub,
-          COUNT(DISTINCT id) AS orders_count
-        FROM order_items
-        GROUP BY day
-        ORDER BY day
-      `,
-  );
-  const ordersRows: Row[] = Array.isArray(ordersResult)
-    ? (ordersResult as Row[])
-    : (((ordersResult as unknown) as { rows: Row[] }).rows ?? []);
-
-  const byDay = ordersRows.map((r) => ({
-    date: r.day,
-    revenue_rub: Number(r.revenue_rub),
-    orders_count: Number(r.orders_count),
-  }));
-  const revenue = byDay.reduce((s, r) => s + r.revenue_rub, 0);
-  const orders = byDay.reduce((s, r) => s + r.orders_count, 0);
-  return { revenue, orders, byDay, ordersSource };
-}
-
-async function getAggregateForRange(args: {
-  tenantId: string;
-  accountId: string | null;
-  fromDate: string;
-  toDateExclusive: string;
-}) {
-  const [orders, ads] = await Promise.all([
-    getOrdersForRange(args),
-    getOzonAdsTotals(args),
-  ]);
-
-  const dayMap = new Map<
-    string,
-    { date: string; revenueRub: number; orders: number; adsRub: number }
-  >();
-  for (const r of orders.byDay) {
-    dayMap.set(r.date, {
-      date: r.date,
-      revenueRub: r.revenue_rub,
-      orders: r.orders_count,
-      adsRub: 0,
-    });
-  }
-  for (const r of ads.byDay) {
-    const existing = dayMap.get(r.date);
-    if (existing) existing.adsRub = r.adsRub;
-    else
-      dayMap.set(r.date, {
-        date: r.date,
-        revenueRub: 0,
-        orders: 0,
-        adsRub: r.adsRub,
-      });
-  }
-
+// Сохраняем ключи привязок блоков. orders — число проданных единиц,
+// aovRub и cpoRub рассчитаны на одну проданную единицу.
+async function getAggregateForRange(args: SalesRange) {
+  const [sales, ads] = await Promise.all([getOzonSales(args), getOzonAdsTotals(args)]);
+  const adsByDay = new Map(ads.byDay.map((r) => [r.date, r.adsRub]));
+  const byDay = Array.from(sales.byDay, ([date, day]) => ({
+    date,
+    revenueRub: day.gross / 100,
+    orders: day.units,
+    adsRub: adsByDay.get(date) ?? 0,
+  })).sort((a, b) => a.date.localeCompare(b.date));
+  const { gross, units } = sales.total;
+  const revenueRub = gross / 100;
+  const complete = sales.coverage.days === sales.coverage.requested && !sales.coverage.rejected;
+  const hasAds = ads.adsSource !== 'none';
   return {
-    revenue: orders.revenue,
-    orders: orders.orders,
-    ads: ads.adsRub,
-    byDay: Array.from(dayMap.values()).sort((a, b) => a.date.localeCompare(b.date)),
+    kpi: {
+      revenueRub,
+      orders: units,
+      adsRub: ads.adsRub,
+      drrPct: complete && hasAds && gross > 0 ? (ads.adsRub / revenueRub) * 100 : null,
+      aovRub: averageBuyerPrice(sales.total),
+      cpoRub: complete && hasAds && units > 0 ? ads.adsRub / units : null,
+    },
+    byDay,
+    coverage: sales.coverage,
     adsSource: ads.adsSource,
-    ordersSource: orders.ordersSource,
     adsBreakdown: ads.breakdown,
     reconciliationGapPct: ads.reconciliationGapPct,
   };
@@ -201,10 +94,9 @@ async function getAggregateForRange(args: {
 
 export async function GET(req: NextRequest) {
   try {
-    const session = await auth();
-    if (!session?.tenantId) {
-      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-    }
+    const tenant = await requireTenantRoute();
+    if (!tenant.ok) return tenant.response;
+    const { tenantId } = tenant.ctx;
     const url = new URL(req.url);
     const accountId = url.searchParams.get('accountId');
     const period = parseOzonPeriodFromRequest(
@@ -213,7 +105,7 @@ export async function GET(req: NextRequest) {
       url.searchParams.get('from'),
       url.searchParams.get('to'),
     );
-    if (!period) {
+    if (!validSalesRequest(period, accountId)) {
       return NextResponse.json(
         { ok: false, error: 'fromDate/toDateExclusive required (YYYY-MM-DD MSC)' },
         { status: 400 },
@@ -242,40 +134,29 @@ export async function GET(req: NextRequest) {
 
     const [current, previous] = await Promise.all([
       getAggregateForRange({
-        tenantId: session.tenantId,
+        tenantId,
         accountId,
         fromDate: period.fromDate,
         toDateExclusive: period.toDateExclusive,
       }),
       getAggregateForRange({
-        tenantId: session.tenantId,
+        tenantId,
         accountId,
         fromDate: prevPeriod.fromDate,
         toDateExclusive: prevPeriod.toDateExclusive,
       }),
     ]);
 
-    function deriveKpi(r: { revenue: number; orders: number; ads: number }) {
-      const drrPct = r.revenue > 0 ? (r.ads / r.revenue) * 100 : null;
-      const aovRub = r.orders > 0 ? r.revenue / r.orders : null;
-      const cpoRub = r.orders > 0 ? r.ads / r.orders : null;
-      return {
-        revenueRub: r.revenue,
-        orders: r.orders,
-        adsRub: r.ads,
-        drrPct,
-        aovRub,
-        cpoRub,
-      };
-    }
-
     const response: OzonKpiResponse = {
       ok: true,
-      current: deriveKpi(current),
-      previous: deriveKpi(previous),
+      current: current.kpi,
+      previous: previous.kpi,
       byDay: current.byDay,
       adsSource: current.adsSource,
-      ordersSource: current.ordersSource,
+      previousAdsSource: previous.adsSource,
+      ordersSource: 'accruals',
+      coverage: current.coverage,
+      previousCoverage: previous.coverage,
       compareMode,
       compareLabel,
       previousRange: {
@@ -290,9 +171,6 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(response);
   } catch (e) {
     console.error('[marketplaces] GET /ozon/kpi failed:', e);
-    return NextResponse.json(
-      { ok: false, error: 'Internal error' },
-      { status: 500 },
-    );
+    return NextResponse.json({ ok: false, error: 'Internal error' }, { status: 500 });
   }
 }

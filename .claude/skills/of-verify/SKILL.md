@@ -56,6 +56,8 @@ pnpm build
 pnpm tsx scripts/test-<name>.ts
 ```
 
+Для расчётов Ozon сверить таблицу, KPI, ABC и сумму точек графика на одинаковом завершённом периоде. Включить несколько штук, возврат в другой день, пустое окно и чужой кабинет. Проверить `test-ozon-sales.ts` и `test-ozon-perf-expense.ts`. Данные кабинета в git не сохранять.
+
 Все тест-скрипты возвращают exit code 1 при провале. **Грабля:** `pnpm tsx` в песочнице падает с `EPERM listen` — запускать без sandbox.
 
 При изменениях HTTPS на Mac проверить `bash deploy/macos/check-https.sh` на сервере и открыть закладку Ozon с ПК без сессии. См. `docs/DEPLOY_MAC.md` §7.

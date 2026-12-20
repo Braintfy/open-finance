@@ -37,5 +37,4 @@
 ## Где что лежит
 
 - Код — папка, куда склонирован репозиторий.
-- База — Docker-том `open-finance_openfinance_postgres_data`. Восстановлена из бэкапа старого сервера от 2026-11-18 (путь к бэкапу — в `SERVER.local.md`).
-- Старый Raspberry Pi выключен.
+- Копия базы на ПК хранится в Docker-томе `open-finance_openfinance_postgres_data`. Рабочая база и резервные копии находятся на Mac.

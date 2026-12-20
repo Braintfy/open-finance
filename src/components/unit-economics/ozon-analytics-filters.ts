@@ -34,13 +34,13 @@ export const ANALYTICS_FILTERS: Array<{
   {
     id: 'high-drr',
     label: 'ДРР > 20%',
-    hint: 'Высокая доля рекламных расходов — слив бюджета',
+    hint: 'Расходы на рекламу превышают 20% оплат',
     tone: 'warning',
   },
   {
     id: 'no-ads',
     label: 'Без рекламы, но с продажами',
-    hint: 'Органика — кандидат на масштабирование',
+    hint: 'Есть проданные товары без расходов на рекламу по данным за период',
     tone: 'success',
   },
   {
@@ -58,13 +58,13 @@ export const ANALYTICS_FILTERS: Array<{
   {
     id: 'no-orders',
     label: 'Без заказов',
-    hint: 'Нет ни одного delivered за период — кандидат на удаление',
+    hint: 'Нет активных отправлений по дате оформления',
     tone: 'warning',
   },
   {
     id: 'unprofitable',
-    label: 'Убыточные',
-    hint: 'Расход на рекламу больше выручки (drr > 100%)',
+    label: 'ДРР выше 100%',
+    hint: 'Расход на рекламу превышает оплаты покупателей',
     tone: 'danger',
   },
 ];
@@ -84,7 +84,7 @@ export function applyAnalyticsFilter(
     case 'high-drr':
       return rows.filter((r) => (r.drrPct ?? 0) > HIGH_DRR_THRESHOLD);
     case 'no-ads':
-      return rows.filter((r) => r.adsRub === 0 && r.delivered > 0);
+      return rows.filter((r) => r.adsRub === 0 && r.soldUnits > 0);
     case 'low-stock':
       return rows.filter(
         (r) =>

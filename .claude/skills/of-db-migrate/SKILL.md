@@ -15,7 +15,7 @@ allowed-tools:
 # Применение миграций Open Finance
 
 > Правила домена (multi-tenant, `workspace_id`-скоуп, postgres.js-грабли, JSONB merge) — `.cursor/rules/drizzle.mdc`. **Прочитать первым шагом.**
-> Проектирование схемы и генерация миграции — `.claude/skills/of-db-change/SKILL.md`. Прод-контур — `.claude/skills/of-deploy-mac/SKILL.md` (legacy Pi — `of-deploy-pi`).
+> Проектирование схемы и генерация миграции — `.claude/skills/of-db-change/SKILL.md`. Прод-контур — `.claude/skills/of-deploy-mac/SKILL.md`.
 > Первоисточник свежей грабли про журнал — `LEARNING_LOG.md`, запись **2026-08-12 «`db:push` в дев-БД ломает журнал Drizzle»**. Здесь — процедура, текст граблей не дублируем.
 
 ## Главное правило

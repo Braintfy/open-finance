@@ -4,10 +4,9 @@
 import { getRedis } from '@/lib/redis';
 
 /** Bump при изменении формы response analytics API.
- * v5 (0.18.24) — изменена семантика `delivered` (теперь = FBO+FBS) и
- * `qty_delivered` (теперь = SUM units из ozon_orders).
+ * v6 — суммы по цене реализации и отдельные возвраты.
  */
-export const OZON_ANALYTICS_CACHE_VERSION = 'v5';
+export const OZON_ANALYTICS_CACHE_VERSION = 'v6';
 
 export function ozonAnalyticsCacheKey(
   tenantId: string,

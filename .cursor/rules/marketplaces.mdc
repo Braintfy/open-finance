@@ -76,7 +76,7 @@ Settings → Integrations → AccountCard
 - **Схема реализации намеренно СТРОГАЯ + `{strict: true}`** — прошлая схема была вся `.optional()`, поэтому ответ v2 «парсился» в `undefined` и писал нули; таблица месяцами стояла пустой при зелёном синке. Денежные поля любых новых Ozon-схем оставлять обязательными.
 - **`ozon_orders.delivered_at` — псевдо-derived** из status. Точное delivery time нужен отдельный `/v3/posting/fbs/get` per posting.
 - **`/v1/analytics/data` rate-limit 1 req/min** + Premium Plus tier. `analyticsDataWithFallback()` graceful degradation.
-- **«Заказы»/выручка НЕ по `status='delivered'`** — иначе на 7d-окнах всё в пути. Учитывать `awaiting_deliver`/`delivering`, отмены по `lower(status) LIKE '%cancel%'`.
+- **Активные отправления** — по дате заказа МСК, включая товары в пути, исключая отмены и возвраты. Оплаты — отдельно, по дате начисления.
 
 ### Sync UI
 - **Sync settings в `BlockDef.SettingsForm`** (таб «Параметры»), НЕ toolbar.
@@ -86,8 +86,10 @@ Settings → Integrations → AccountCard
 - **Date-override** в `POST /sync`: `{fromDate, toDate, force}`. Date-aware стейджи honor. Catalog/snapshot игнорируют.
 
 ### Аналитика (per-product)
+- `src/lib/metrics/ozon-sales-query.ts` → `ozon-sales.ts`. Покупательские оплаты в ₽ берём из `commission.sale_price` по позиции целиком ровно один раз, возвраты отдельно. Нельзя подменять их `revenue` из Analytics API или ценой карточки. Методика и переход с прежних отчётов — `docs/OZON_PROFIT_PLAN.md`.
+- `getOzonAdsTotals` выбирает источник расхода на магазин и день. Недостающий тип кампании восстанавливается по `tenant_id + account_id + campaign_id`. Для прибыли учитывать только фактический денежный расход один раз.
 - **5 match-ключей в `agg_ads` JOIN**: `unit_products.sku`, legacy `metadata.productId`, `offer_id`, raw `Артикул`, `metadata->>'ozonSku'`. Lateral aggregate, не прямой OR-JOIN.
-- **FBO/FBS из `ozon_orders.scheme`** — CTE `agg_scheme` всегда над `ozon_orders`. `delivered = sch.delivered_fbo + sch.delivered_fbs`.
+- **FBO/FBS из `ozon_orders.scheme`** — CTE `scheme` всегда над `ozon_orders`. `delivered = sch.delivered_fbo + sch.delivered_fbs`.
 - **CPO распределение per-SKU в Node** (не SQL): `adsCpoAllocRub = cpoTotalRub * (revenue / totalRevenue)`.
 - **«Сегодня» исключается из чарта** (`unit-ozon-chart`) — partial data. Badge «Сегодня скрыт».
 - **`silentFailure` диагностика**: `SyncStageState.warnings?: string[]`. Если `ok=true && itemsTotal>0 && itemsProcessed=0` → красный banner.

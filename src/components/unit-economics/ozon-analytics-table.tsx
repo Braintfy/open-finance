@@ -6,6 +6,7 @@
 
 'use client';
 
+import { useBlockSize } from '@/components/blocks/block-size';
 import { useCallback, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -39,6 +40,9 @@ export type TableColumnKey =
   | 'article'
   | 'name'
   | 'sku'
+  | 'sellerPriceRub'
+  | 'soldUnits'
+  | 'refundsRub'
   | 'priceRub'
   | 'costRub'
   | 'marginRub'
@@ -89,17 +93,20 @@ export const COLUMN_DEFS: ColumnDef[] = [
   { key: 'article', label: 'Артикул', align: 'left', minPx: 80, defaultPx: 140, sortable: true },
   { key: 'name', label: 'Название', align: 'left', minPx: 120, defaultPx: 220, sortable: true },
   { key: 'sku', label: 'SKU', align: 'left', minPx: 80, defaultPx: 120, sortable: true },
-  { key: 'priceRub', label: 'Цена', align: 'right', minPx: 70, defaultPx: 90, sortable: true },
+  { key: 'priceRub', label: 'Цена покупки', hint: 'Оплачено покупателями ÷ продано штук. Взвешенная средняя за период, до возвратов.', align: 'right', minPx: 108, defaultPx: 130, sortable: true },
+  { key: 'soldUnits', label: 'Продано, шт.', hint: 'Положительные продажи по дате начисления Ozon', align: 'right', minPx: 102, defaultPx: 120, sortable: true },
+  { key: 'refundsRub', label: 'Возвраты, ₽', hint: 'Сумма возвращённых покупателям денег, показана отдельно от оплат', align: 'right', minPx: 100, defaultPx: 130, sortable: true },
+  { key: 'sellerPriceRub', label: 'Цена продавца', hint: 'Текущая цена из карточки товара, справочно. В расчёт оплат не входит.', align: 'right', minPx: 114, defaultPx: 140, sortable: true },
   { key: 'costRub', label: 'Себест.', align: 'right', minPx: 70, defaultPx: 90, sortable: true },
-  { key: 'marginRub', label: 'Маржа', hint: 'price − cost', align: 'right', minPx: 70, defaultPx: 90, sortable: true },
-  { key: 'delivered', label: 'Заказы', hint: 'количество заказов (= FBO + FBS)', align: 'right', minPx: 56, defaultPx: 72, sortable: true },
+  { key: 'marginRub', label: 'Разница, ₽', hint: 'Средняя цена покупки минус текущая себестоимость. Без учёта услуг, налогов и возвратов.', align: 'right', minPx: 70, defaultPx: 90, sortable: true },
+  { key: 'delivered', label: 'Заказы', hint: 'Отправления FBO и FBS по дате заказа без отмен и возвратов. Включают товары в пути.', align: 'right', minPx: 56, defaultPx: 72, sortable: true },
   { key: 'deliveredFbo', label: 'FBO', hint: 'FBO — заказов со склада Ozon', align: 'right', minPx: 50, defaultPx: 64, sortable: true },
   { key: 'deliveredFbs', label: 'FBS', hint: 'FBS — заказов со склада продавца', align: 'right', minPx: 50, defaultPx: 64, sortable: true },
-  { key: 'qtyDelivered', label: 'Товаров шт.', hint: 'сумма штук во всех заказах (в одном заказе может быть несколько штук)', align: 'right', minPx: 70, defaultPx: 90, sortable: true },
+  { key: 'qtyDelivered', label: 'В заказах, шт.', hint: 'сумма штук во всех заказах (в одном заказе может быть несколько штук)', align: 'right', minPx: 70, defaultPx: 90, sortable: true },
   { key: 'cancelled', label: 'Отмены', align: 'right', minPx: 56, defaultPx: 72, sortable: true },
   { key: 'returned', label: 'Возвраты', align: 'right', minPx: 56, defaultPx: 72, sortable: true },
   { key: 'returnPct', label: '% возвр.', hint: 'returned / (del+ret)', align: 'right', minPx: 56, defaultPx: 72, sortable: true },
-  { key: 'revenueRub', label: 'Выручка', align: 'right', minPx: 80, defaultPx: 110, sortable: true },
+  { key: 'revenueRub', label: 'Оплачено, ₽', hint: 'Цена реализации всей позиции из начислений Ozon. Возвраты показаны отдельно.', align: 'right', minPx: 103, defaultPx: 134, sortable: true },
   { key: 'adsRub', label: 'Расход', hint: 'Per-SKU расход: CPC + распределённый CPO (≅). Магазинный total (включая SEARCH_PROMO/BANNER) виден в шапке Реклама и обычно > Σ строк.', align: 'right', minPx: 70, defaultPx: 110, sortable: true },
   { key: 'drrPct', label: 'ДРР', hint: '%', align: 'right', minPx: 56, defaultPx: 72, sortable: true },
   { key: 'stock', label: 'Остаток', hint: 'сумма FBO + FBS', align: 'right', minPx: 60, defaultPx: 80, sortable: true },
@@ -113,8 +120,8 @@ export const COLUMN_DEFS: ColumnDef[] = [
   { key: 'cartAdds', label: 'В корзину', hint: 'из рекламы', align: 'right', minPx: 56, defaultPx: 80, sortable: true },
   { key: 'cpc', label: 'CPC', hint: '₽ за клик', align: 'right', minPx: 56, defaultPx: 72, sortable: true },
   { key: 'cpm', label: 'CPM', hint: '₽ за 1000 показов', align: 'right', minPx: 56, defaultPx: 72, sortable: true },
-  { key: 'salesPerDay', label: 'Прод/день', hint: 'среднее', align: 'right', minPx: 56, defaultPx: 72, sortable: true },
-  { key: 'salesShare', label: 'Доля %', hint: 'от общей выручки', align: 'right', minPx: 56, defaultPx: 72, sortable: true },
+  { key: 'salesPerDay', label: 'Прод/день', hint: 'Продано штук за период ÷ число дней', align: 'right', minPx: 56, defaultPx: 72, sortable: true },
+  { key: 'salesShare', label: 'Доля %', hint: 'от суммы оплат', align: 'right', minPx: 56, defaultPx: 72, sortable: true },
 ];
 
 function getCellValue(
@@ -129,12 +136,16 @@ function getCellValue(
       return row.name;
     case 'sku':
       return row.sku ?? '';
+    case 'sellerPriceRub':
+    case 'soldUnits':
+    case 'refundsRub':
+      return row[key];
     case 'priceRub':
-      return row.priceRub;
+      return row.soldUnits ? row.priceRub : null;
     case 'costRub':
       return row.costRub;
     case 'marginRub':
-      return row.priceRub - row.costRub;
+      return row.soldUnits && row.costRub > 0 ? row.priceRub - row.costRub : null;
     case 'delivered':
       return row.delivered;
     case 'deliveredFbo':
@@ -181,7 +192,7 @@ function getCellValue(
       return row.views > 0 ? (row.adsRub / row.views) * 1000 : null;
     case 'salesPerDay': {
       const days = ctx?.periodDays ?? 1;
-      return days > 0 ? row.qtyDelivered / days : 0;
+      return days > 0 ? row.soldUnits / days : 0;
     }
     case 'salesShare': {
       const total = ctx?.totalRevenue ?? 0;
@@ -241,6 +252,8 @@ export type AnalyticsTotals = {
   cancelled: number;
   returned: number;
   revenueRub: number;
+  soldUnits: number;
+  refundsRub: number;
   adsRub: number;
   views: number;
   clicks: number;
@@ -262,6 +275,8 @@ export function computeAnalyticsTotals(rows: OzonAnalyticsRow[]): AnalyticsTotal
     cancelled: 0,
     returned: 0,
     revenueRub: 0,
+    soldUnits: 0,
+    refundsRub: 0,
     adsRub: 0,
     views: 0,
     clicks: 0,
@@ -280,7 +295,9 @@ export function computeAnalyticsTotals(rows: OzonAnalyticsRow[]): AnalyticsTotal
     t.qtyDelivered += r.qtyDelivered;
     t.cancelled += r.cancelled;
     t.returned += r.returned;
-    t.revenueRub += r.revenueRub;
+    t.revenueRub += Math.round(r.revenueRub * 100);
+    t.refundsRub += Math.round(r.refundsRub * 100);
+    t.soldUnits += r.soldUnits;
     t.adsRub += r.adsRub;
     t.views += r.views;
     t.clicks += r.clicks;
@@ -293,6 +310,8 @@ export function computeAnalyticsTotals(rows: OzonAnalyticsRow[]): AnalyticsTotal
       buyoutCount += 1;
     }
   }
+  t.revenueRub /= 100;
+  t.refundsRub /= 100;
   t.buyoutPctAvg = buyoutCount > 0 ? Math.round((buyoutSum / buyoutCount) * 10) / 10 : null;
   return t;
 }
@@ -324,8 +343,14 @@ function totalCellContent(
       const denom = totals.delivered + totals.returned;
       return formatPct(denom > 0 ? (totals.returned / denom) * 100 : null);
     }
+    case 'soldUnits':
+      return formatInt(totals.soldUnits);
+    case 'refundsRub':
+      return formatRub(totals.refundsRub, false);
+    case 'sellerPriceRub':
+      return '—';
     case 'revenueRub':
-      return formatRub(totals.revenueRub);
+      return formatRub(totals.revenueRub, false);
     case 'adsRub':
       return formatRub(totals.adsRub);
     case 'drrPct':
@@ -351,7 +376,7 @@ function totalCellContent(
     case 'buyoutPct':
       return formatPct(totals.buyoutPctAvg);
     case 'salesPerDay':
-      return periodDays > 0 ? (totals.qtyDelivered / periodDays).toFixed(1) : '—';
+      return periodDays > 0 ? (totals.soldUnits / periodDays).toFixed(1) : '—';
     case 'salesShare':
       return totals.revenueRub > 0 ? '100%' : '—';
     // Per-unit / неагрегируемые колонки.
@@ -405,7 +430,7 @@ export function resolveEffectiveDays(
     return { days: row.daysOfStockOzon, source: 'Ozon Turnover (Seller API)' };
   }
   if (row.daysOfStock !== null) {
-    return { days: row.daysOfStock, source: 'расчёт stock / salesPerDay (тек. период)' };
+    return { days: row.daysOfStock, source: 'по заказам за выбранный период' };
   }
   if (row.daysOfStockFallback30d !== null && row.daysOfStockFallback30d !== undefined) {
     return { days: row.daysOfStockFallback30d, source: 'fallback: velocity за 30 дн.' };
@@ -533,6 +558,8 @@ export function OzonAnalyticsTable({
   showStockColor = true,
   useOzonTurnover = false,
   showTotalsRow = true,
+  hasPaymentsData = true,
+  hasDrrData = true,
 }: {
   rows: OzonAnalyticsRow[];
   enabledColumns: TableColumnKey[];
@@ -564,6 +591,8 @@ export function OzonAnalyticsTable({
   useOzonTurnover?: boolean;
   /** Показывать закреплённую снизу строку «Итог» со сводными суммами. Default true. */
   showTotalsRow?: boolean;
+  hasPaymentsData?: boolean;
+  hasDrrData?: boolean;
 }) {
   // Порядок колонок задаётся `enabledColumns` (это `config.visibleColumns`
   // блока). Закреплённые (`pinnedColumns`) всегда идут первыми в указанном
@@ -696,16 +725,19 @@ export function OzonAnalyticsTable({
 
   // Считаем cumulative left offset для каждой sticky-колонки.
   // Только подряд идущие в начале pinned-колонки получают sticky.
+  const { width: blockWidth } = useBlockSize();
   const stickyOffsets = useMemo(() => {
     const out = new Map<TableColumnKey, number>();
     let acc = 0;
     for (const col of columns) {
       if (!pinnedSet.has(col.key)) break;
+      // Оставляем хотя бы одну денежную колонку доступной при прокрутке.
+      if (blockWidth > 0 && acc + (colWidths[col.key] ?? col.defaultPx) > blockWidth - 150) break;
       out.set(col.key, acc);
       acc += colWidths[col.key] ?? col.defaultPx;
     }
     return out;
-  }, [columns, pinnedSet, colWidths]);
+  }, [columns, pinnedSet, colWidths, blockWidth]);
 
   return (
     // DndContext + SortableContext ВЫНЕСЕНЫ из <table>: dnd-kit рендерит
@@ -776,7 +808,7 @@ export function OzonAnalyticsTable({
               const cpcVal = row.clicks > 0 ? row.adsRub / row.clicks : null;
               const cpmVal = row.views > 0 ? (row.adsRub / row.views) * 1000 : null;
               const returnPctVal = (row.delivered + row.returned) > 0 ? (row.returned / (row.delivered + row.returned)) * 100 : null;
-              const salesPerDayVal = periodDays > 0 ? row.qtyDelivered / periodDays : 0;
+              const salesPerDayVal = periodDays > 0 ? row.soldUnits / periodDays : 0;
               const salesShareVal = totalRevenue > 0 ? (row.revenueRub / totalRevenue) * 100 : null;
               return (
                 <tr key={row.productId} className="hover:bg-accent/20">
@@ -829,14 +861,23 @@ export function OzonAnalyticsTable({
                         );
                         break;
                       case 'priceRub':
-                        body = row.priceRub > 0 ? formatRub(row.priceRub) : '—';
+                        body = row.soldUnits ? formatRub(row.priceRub, false) : '—';
+                        break;
+                      case 'soldUnits':
+                        body = formatInt(row.soldUnits);
+                        break;
+                      case 'refundsRub':
+                        body = row.refundsRub > 0 ? formatRub(row.refundsRub, false) : '—';
+                        break;
+                      case 'sellerPriceRub':
+                        body = row.sellerPriceRub > 0 ? formatRub(row.sellerPriceRub) : '—';
                         break;
                       case 'costRub':
                         body = row.costRub > 0 ? formatRub(row.costRub) : '—';
                         break;
                       case 'marginRub':
-                        body = row.costRub > 0 ? formatRub(margin) : '—';
-                        extraClass = margin <= 0 && row.costRub > 0 ? 'text-red-600' : '';
+                        body = row.soldUnits && row.costRub > 0 ? formatRub(margin) : '—';
+                        extraClass = row.soldUnits && margin <= 0 && row.costRub > 0 ? 'text-red-600' : '';
                         break;
                       case 'delivered':
                         body = formatInt(row.delivered);
@@ -860,7 +901,7 @@ export function OzonAnalyticsTable({
                         body = formatPct(returnPctVal);
                         break;
                       case 'revenueRub':
-                        body = row.revenueRub > 0 ? formatRub(row.revenueRub) : '—';
+                        body = row.revenueRub > 0 ? formatRub(row.revenueRub, false) : '—';
                         break;
                       case 'adsRub':
                         body = row.adsRub > 0 ? (
@@ -869,7 +910,7 @@ export function OzonAnalyticsTable({
                             {row.adsHasCpo && (
                               <span
                                 className="inline-flex h-4 items-center rounded-sm bg-blue-100 px-1 text-[9px] font-medium text-blue-800 dark:bg-blue-950/40 dark:text-blue-300"
-                                title={`CPC: ${formatRub(row.adsCpcRub)} + CPO: ${formatRub(row.adsCpoAllocRub)} (распределён пропорционально выручке)`}
+                                title={`CPC: ${formatRub(row.adsCpcRub)} + CPO: ${formatRub(row.adsCpoAllocRub)} (распределён пропорционально оплатам)`}
                               >
                                 ≅
                               </span>
@@ -894,7 +935,7 @@ export function OzonAnalyticsTable({
                             {row.adsHasCpo && (
                               <span
                                 className="inline-flex h-4 items-center rounded-sm bg-blue-100 px-1 text-[9px] font-medium text-blue-800 dark:bg-blue-950/40 dark:text-blue-300"
-                                title="ДРР включает CPO-расход (распределён пропорционально выручке — оценка)"
+                                title="ДРР включает CPO-расход (распределён пропорционально оплатам — оценка)"
                               >
                                 ≅
                               </span>
@@ -962,7 +1003,7 @@ export function OzonAnalyticsTable({
                                 TONE_BG[tone],
                                 TONE_CLASSES[tone],
                               )}
-                              title={`Остаток ${formatInt(stock)} шт, продаж/день ${(row.qtyDelivered / Math.max(periodDays, 1)).toFixed(1)}. Хватит на ${displayDays} дн. (${sourceLabel})`}
+                              title={`Остаток ${formatInt(stock)} шт, заказано шт. в день ${(row.qtyDelivered / Math.max(periodDays, 1)).toFixed(1)}. Хватит на ${displayDays} дн. (${sourceLabel})`}
                             >
                               {displayDays}
                               <span className="opacity-70">дн.</span>
@@ -1053,7 +1094,10 @@ export function OzonAnalyticsTable({
                         </span>
                       </span>
                     ) : (
-                      totalCellContent(col.key, totals, periodDays)
+                      (!hasPaymentsData && ['revenueRub', 'soldUnits', 'refundsRub', 'salesPerDay'].includes(col.key)) ||
+                      (!hasDrrData && col.key === 'drrPct')
+                        ? '—'
+                        : totalCellContent(col.key, totals, periodDays)
                     );
                     const cellStyle: React.CSSProperties = isPinned
                       ? {

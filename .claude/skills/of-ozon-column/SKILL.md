@@ -18,14 +18,16 @@ allowed-tools:
 
 ## Обновить ВСЕ 4 файла одновременно
 
-1. `src/lib/blocks/catalog/unit-ozon-analytics-types.ts` — тип строки + `visibleColumns` enum.
-2. `src/components/unit-economics/ozon-analytics-table.tsx` — `TableColumnKey` + `COLUMN_DEFS` + `getCellValue`.
+1. `src/lib/blocks/catalog/unit-ozon-analytics-types.ts` — тип строки, `visibleColumns`, `pinnedColumns` и порядок по умолчанию.
+2. `src/components/unit-economics/ozon-analytics-table.tsx` — `TableColumnKey` + `COLUMN_DEFS` + `getCellValue`, ячейки и итог.
 3. `src/components/unit-economics/ozon-analytics-settings-form.tsx` — `COLUMN_GROUPS`.
-4. `scripts/test-ozon-analytics.ts` — test row factory.
+4. `scripts/test-ozon-analytics.ts` — test row factory. Отдельно проверить фабрику в `scripts/test-ozon-import-mapping.ts`.
 
 Пропуск любого = TS error на required field или колонка молча не появляется.
 
 ## Дополнительно
+
+Источник строк — `src/lib/marketplaces/ozon/product-analytics.ts`. Обновить экспорт в `unit-ozon-analytics.tsx` и проверить [методику](../../../docs/OZON_PROFIT_PLAN.md).
 
 - **Bump `CACHE_VERSION`** в analytics-cache — иначе старые закэшированные строки без нового поля.
 - Деньги — копейки + money-конвенции; per-unit метрики в строке «Итого» → `—` (см. `computeAnalyticsTotals`).

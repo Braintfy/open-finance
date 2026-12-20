@@ -1,10 +1,15 @@
-// PURPOSE: ABC-анализ выручки Ozon. Группа A — 80% выручки, B — 15%, C — 5%.
+// PURPOSE: ABC-анализ артикулов по оплатам покупателей Ozon на дату начисления.
 
 import { NextResponse, type NextRequest } from 'next/server';
-import { sql } from 'drizzle-orm';
-import { auth } from '@/lib/auth';
+import { and, eq } from 'drizzle-orm';
+import { requireTenantRoute } from '@/lib/auth/guards';
+import { getOzonSales } from '@/lib/metrics/ozon-sales-query';
+import { productKey } from '@/lib/metrics/ozon-sales';
+import {
+  parseOzonPeriodFromRequest,
+  validSalesRequest,
+} from '@/lib/marketplaces/ozon/query-period';
 import { db } from '@/lib/db/client';
-import { ozonOrders } from '@/lib/db/schema/marketplaces';
 import { unitProducts } from '@/lib/db/schema/unit-economics';
 
 export const runtime = 'nodejs';
@@ -26,90 +31,79 @@ export type OzonAbcResponse = {
     group: 'A' | 'B' | 'C';
   }>;
   totalRevenueRub: number;
+  coverage: Awaited<ReturnType<typeof getOzonSales>>['coverage'];
 };
 
 export async function GET(req: NextRequest) {
   try {
-    const session = await auth();
-    if (!session?.tenantId) {
-      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-    }
+    const tenant = await requireTenantRoute();
+    if (!tenant.ok) return tenant.response;
+    const { tenantId } = tenant.ctx;
     const url = new URL(req.url);
     const accountId = url.searchParams.get('accountId');
-    const fromStr = url.searchParams.get('from');
-    const toStr = url.searchParams.get('to');
-    if (!fromStr || !toStr) {
-      return NextResponse.json({ ok: false, error: 'from/to required' }, { status: 400 });
+    const period = parseOzonPeriodFromRequest(
+      url.searchParams.get('fromDate'),
+      url.searchParams.get('toDateExclusive'),
+      url.searchParams.get('from'),
+      url.searchParams.get('to'),
+    );
+    if (!validSalesRequest(period, accountId)) {
+      return NextResponse.json({ ok: false, error: 'Invalid date range' }, { status: 400 });
     }
-    const from = new Date(fromStr);
-    const to = new Date(toStr);
-    if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime())) {
-      return NextResponse.json({ ok: false, error: 'Invalid date' }, { status: 400 });
+    const [sales, catalog] = await Promise.all([
+      getOzonSales({ tenantId, accountId, ...period }),
+      db
+        .select({
+          account: unitProducts.marketplaceAccountId,
+          sku: unitProducts.sku,
+          article: unitProducts.article,
+          name: unitProducts.name,
+        })
+        .from(unitProducts)
+        .where(
+          and(
+            eq(unitProducts.tenantId, tenantId),
+            eq(unitProducts.marketplace, 'ozon'),
+            accountId ? eq(unitProducts.marketplaceAccountId, accountId) : undefined,
+          ),
+        ),
+    ]);
+    const productByKey = new Map<string, (typeof catalog)[number] | null>();
+    for (const product of catalog) {
+      if (product.account && product.sku?.trim()) {
+        const key = productKey(product.account, product.sku.trim());
+        productByKey.set(key, productByKey.has(key) ? null : product);
+      }
     }
-    // postgres.js не сериализует Date в raw sql-template'ах — передаём ISO-строки.
-    const fromIso = from.toISOString();
-    const toIso = to.toISOString();
-
-    const accountCond = accountId ? sql`AND o.account_id = ${accountId}` : sql``;
-
-    type Row = { offer_id: string; revenue: number };
-    const result = await db.execute<Row>(sql`
-      WITH order_items AS (
-        SELECT
-          (it->>'offerId')::text AS offer_id,
-          COALESCE(NULLIF(it->>'price', '')::numeric, 0) AS price_rub,
-          COALESCE(NULLIF(it->>'quantity', '')::numeric, 0) AS qty
-        FROM ${ozonOrders} o
-        CROSS JOIN LATERAL jsonb_array_elements(o.items) AS it
-        WHERE o.tenant_id = ${session.tenantId}
-          ${accountCond}
-          AND o.order_created_at >= ${fromIso}::timestamp
-          AND o.order_created_at < ${toIso}::timestamp
-          AND o.status = 'delivered'
-      )
-      SELECT
-        offer_id,
-        SUM(price_rub * qty) AS revenue
-      FROM order_items
-      WHERE offer_id IS NOT NULL AND offer_id <> ''
-      GROUP BY offer_id
-      ORDER BY revenue DESC NULLS LAST
-    `);
-    const rawRows: Row[] = Array.isArray(result)
-      ? (result as Row[])
-      : (((result as unknown) as { rows: Row[] }).rows ?? []);
-    const ranked = rawRows
-      .map((r) => ({ offer_id: r.offer_id, revenue: Number(r.revenue ?? 0) }))
-      .filter((r) => r.revenue > 0);
-
-    // JOIN с unit_products чтобы получить name.
-    const nameConds = accountId
-      ? sql`AND up.marketplace_account_id = ${accountId}`
-      : sql``;
-    type NameRow = { article: string; name: string | null };
-    const nameResult = await db.execute<NameRow>(sql`
-      SELECT up.article, up.name
-      FROM ${unitProducts} up
-      WHERE up.tenant_id = ${session.tenantId}
-        AND up.marketplace = 'ozon'
-        ${nameConds}
-    `);
-    const nameRows: NameRow[] = Array.isArray(nameResult)
-      ? (nameResult as NameRow[])
-      : (((nameResult as unknown) as { rows: NameRow[] }).rows ?? []);
-    const nameByArticle = new Map(nameRows.map((n) => [n.article, n.name]));
-
-    const totalRevenue = ranked.reduce((s, r) => s + r.revenue, 0);
+    // Возвраты не уменьшают оплаты. Без артикула оставляем в разборе сам SKU.
+    const byArticle = new Map<string, { offerId: string; name: string | null; gross: number }>();
+    for (const [key, item] of sales.byProduct) {
+      if (item.gross <= 0) continue;
+      const product = productByKey.get(key);
+      const offerId = product?.article?.trim() || 'SKU ' + key.slice(key.indexOf(':') + 1);
+      const row = byArticle.get(offerId) ?? { offerId, name: product?.name ?? null, gross: 0 };
+      row.gross += item.gross;
+      byArticle.set(offerId, row);
+    }
+    const ranked = Array.from(byArticle.values()).sort(
+      (a, b) => b.gross - a.gross || a.offerId.localeCompare(b.offerId),
+    );
+    const totalRevenue = sales.total.gross;
     let cumulative = 0;
     const rows = ranked.map((r) => {
-      cumulative += r.revenue;
-      const share = totalRevenue > 0 ? (cumulative / totalRevenue) * 100 : 0;
-      const group: 'A' | 'B' | 'C' = share <= 80 ? 'A' : share <= 95 ? 'B' : 'C';
+      // Позиция, пересекающая порог, завершает текущую группу.
+      const group: 'A' | 'B' | 'C' =
+        cumulative * 100 < totalRevenue * 80
+          ? 'A'
+          : cumulative * 100 < totalRevenue * 95
+            ? 'B'
+            : 'C';
+      cumulative += r.gross;
       return {
-        offerId: r.offer_id,
-        name: nameByArticle.get(r.offer_id) ?? null,
-        revenueRub: r.revenue,
-        cumulativeSharePct: share,
+        offerId: r.offerId,
+        name: r.name,
+        revenueRub: r.gross / 100,
+        cumulativeSharePct: (cumulative / totalRevenue) * 100,
         group,
       };
     });
@@ -137,26 +131,28 @@ export async function GET(req: NextRequest) {
         sharePct: 0,
       },
     ];
+    const groupGross = { A: 0, B: 0, C: 0 };
     for (const r of rows) {
       const g = groups.find((x) => x.label === r.group);
       if (g) {
-        g.revenueRub += r.revenueRub;
+        groupGross[g.label] += Math.round(r.revenueRub * 100);
         g.productCount += 1;
       }
     }
-    for (const g of groups) g.sharePct = totalRevenue > 0 ? (g.revenueRub / totalRevenue) * 100 : 0;
+    for (const g of groups) {
+      g.revenueRub = groupGross[g.label] / 100;
+      g.sharePct = totalRevenue > 0 ? (groupGross[g.label] / totalRevenue) * 100 : 0;
+    }
 
     return NextResponse.json({
       ok: true,
       groups,
       rows,
-      totalRevenueRub: totalRevenue,
+      totalRevenueRub: totalRevenue / 100,
+      coverage: sales.coverage,
     });
   } catch (e) {
     console.error('[marketplaces] GET /ozon/abc failed:', e);
-    return NextResponse.json(
-      { ok: false, error: 'Internal error' },
-      { status: 500 },
-    );
+    return NextResponse.json({ ok: false, error: 'Internal error' }, { status: 500 });
   }
 }

@@ -138,8 +138,8 @@ trap cleanup EXIT
 
 VERIFY_TMPDIR="/run"
 [ -d "${VERIFY_TMPDIR}" ] && [ -w "${VERIFY_TMPDIR}" ] || VERIFY_TMPDIR="${TMPDIR:-/tmp}"
-# Расширение .json обязательно: Xray определяет формат конфига по нему, и без него
-# `xray run -test -c` падает с «Failed to get format of …» (проверено на Pi).
+# Xray определяет формат конфига по расширению. Без .json проверка
+# `xray run -test -c` падает с «Failed to get format of …».
 VERIFIED_CONFIG="$(mktemp --suffix=.json "${VERIFY_TMPDIR}/of-xray-config.XXXXXX" 2>/dev/null \
   || mktemp "${VERIFY_TMPDIR}/of-xray-config.XXXXXX.json")" \
   || { log "не удалось создать временный файл для проверки конфига"; exit 1; }

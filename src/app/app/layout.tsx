@@ -54,13 +54,13 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   const isAdmin = session.globalRole === 'admin' || session.globalRole === 'super_admin';
 
   return (
-    <div className="flex min-h-screen bg-muted/30">
-      <aside className="sticky top-0 z-30 flex h-screen w-56 shrink-0 flex-col self-start overflow-y-auto border-r border-border/60 bg-background px-2 py-3">
-        <div className="mb-4 px-2">
+    <div className="flex min-h-screen flex-col bg-muted/30 md:flex-row">
+      <aside className="z-30 flex w-full shrink-0 flex-col self-start border-b border-border/60 bg-background px-2 py-1 md:sticky md:top-0 md:h-screen md:w-56 md:overflow-y-auto md:border-b-0 md:border-r md:py-3">
+        <div className="mb-4 hidden px-2 md:block">
           <div className="text-sm font-semibold tracking-tight">Open Finance</div>
           <div className="text-[10px] text-muted-foreground">v{APP_VERSION}</div>
         </div>
-        <nav className="space-y-0.5">
+        <nav aria-label="Разделы" className="flex items-center overflow-x-auto whitespace-nowrap md:block md:space-y-0.5 md:overflow-visible md:whitespace-normal [&>*]:shrink-0">
           <Suspense fallback={<SidebarNavSkeleton isAdmin={isAdmin} />}>
             <SidebarNav session={session} isAdmin={isAdmin} />
           </Suspense>
@@ -79,7 +79,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
           </div>
           <LogoutButton />
         </header>
-        <main className="min-w-0 flex-1 p-4 md:p-5">{children}</main>
+        <main className="min-w-0 flex-1 p-2 sm:p-4 md:p-5">{children}</main>
       </div>
       <GlobalSyncIndicator />
     </div>

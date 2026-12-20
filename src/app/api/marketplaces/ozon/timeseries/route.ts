@@ -1,14 +1,15 @@
-// PURPOSE: Time-series Ozon (выручка/заказы/реклама/ДРР по дням или неделям/месяцам).
+// PURPOSE: Оплаты покупателей, проданные единицы, реклама и ДРР по дням, неделям и месяцам.
 // Tenant-scoped. Период — MSC YYYY-MM-DD. Реклама — getOzonAdsTotals.
 
 import { NextResponse, type NextRequest } from 'next/server';
-import { sql } from 'drizzle-orm';
-import { auth } from '@/lib/auth';
-import { db } from '@/lib/db/client';
-import { ozonOrders, ozonAnalyticsDaily } from '@/lib/db/schema/marketplaces';
+import { requireTenantRoute } from '@/lib/auth/guards';
+import { getOzonSales, type SalesRange } from '@/lib/metrics/ozon-sales-query';
+import { averageBuyerPrice, emptySales } from '@/lib/metrics/ozon-sales';
+import { eachDay } from '@/lib/metrics/period';
 import { getOzonAdsTotals, type OzonAdsSource } from '@/lib/marketplaces/ozon/ads-totals';
 import {
   parseOzonPeriodFromRequest,
+  validSalesRequest,
   type OzonQueryPeriod,
 } from '@/lib/marketplaces/ozon/query-period';
 
@@ -21,14 +22,15 @@ export type OzonTimeseriesResponse = {
   granularity: Granularity;
   points: Array<{
     date: string;
-    revenueRub: number;
-    orders: number;
-    adsRub: number;
+    revenueRub: number | null;
+    orders: number | null;
+    adsRub: number | null;
     drrPct: number | null;
     aovRub: number | null;
   }>;
   adsSource: OzonAdsSource;
-  ordersSource: 'analytics-api' | 'orders-fallback';
+  ordersSource: 'accruals';
+  coverage: Awaited<ReturnType<typeof getOzonSales>>['coverage'];
   period: OzonQueryPeriod;
   reconciliationGapPct: number | null;
 };
@@ -52,10 +54,9 @@ function bucketKey(isoDate: string, gran: Granularity): string {
 
 export async function GET(req: NextRequest) {
   try {
-    const session = await auth();
-    if (!session?.tenantId) {
-      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-    }
+    const tenant = await requireTenantRoute();
+    if (!tenant.ok) return tenant.response;
+    const { tenantId } = tenant.ctx;
     const url = new URL(req.url);
     const accountId = url.searchParams.get('accountId');
     const period = parseOzonPeriodFromRequest(
@@ -65,7 +66,7 @@ export async function GET(req: NextRequest) {
       url.searchParams.get('to'),
     );
     const gran = parseGranularity(url.searchParams.get('granularity'));
-    if (!period) {
+    if (!validSalesRequest(period, accountId)) {
       return NextResponse.json(
         { ok: false, error: 'fromDate/toDateExclusive required (YYYY-MM-DD MSC)' },
         { status: 400 },
@@ -73,136 +74,61 @@ export async function GET(req: NextRequest) {
     }
     const { fromDate, toDateExclusive } = period;
 
-    const accountCondOrders = accountId ? sql`AND o.account_id = ${accountId}` : sql``;
-    const accountCondAnalytics = accountId ? sql`AND ad.account_id = ${accountId}` : sql``;
-
-    type CheckRow = { cnt: number };
-    const analyticsCheck = await db.execute<CheckRow>(sql`
-      SELECT COUNT(*)::int AS cnt FROM ${ozonAnalyticsDaily} ad
-      WHERE ad.tenant_id = ${session.tenantId}
-        ${accountCondAnalytics}
-        AND ad.date >= ${fromDate}::date
-        AND ad.date < ${toDateExclusive}::date
-      LIMIT 1
-    `);
-    const analyticsCheckRows: CheckRow[] = Array.isArray(analyticsCheck)
-      ? (analyticsCheck as CheckRow[])
-      : (((analyticsCheck as unknown) as { rows: CheckRow[] }).rows ?? []);
-    const hasAnalyticsData = (analyticsCheckRows[0]?.cnt ?? 0) > 0;
-    const ordersSource: 'analytics-api' | 'orders-fallback' = hasAnalyticsData
-      ? 'analytics-api'
-      : 'orders-fallback';
-
-    type Row = { day: string; revenue: number; orders: number };
-    const ordersResult = await db.execute<Row>(
-      hasAnalyticsData
-        ? sql`
-          SELECT
-            to_char(ad.date, 'YYYY-MM-DD') AS day,
-            COALESCE(SUM(ad.revenue_kopecks), 0)::numeric / 100 AS revenue,
-            COALESCE(SUM(ad.ordered_units), 0)::int AS orders
-          FROM ${ozonAnalyticsDaily} ad
-          WHERE ad.tenant_id = ${session.tenantId}
-            ${accountCondAnalytics}
-            AND ad.date >= ${fromDate}::date
-            AND ad.date < ${toDateExclusive}::date
-          GROUP BY ad.date
-          ORDER BY ad.date
-        `
-        : sql`
-          WITH order_items AS (
-            SELECT
-              o.id,
-              date_trunc('day', o.order_created_at AT TIME ZONE 'UTC') AS day,
-              COALESCE(NULLIF(it->>'price', '')::numeric, 0) AS price_rub,
-              COALESCE(NULLIF(it->>'quantity', '')::numeric, 0) AS qty
-            FROM ${ozonOrders} o
-            CROSS JOIN LATERAL jsonb_array_elements(o.items) AS it
-            WHERE o.tenant_id = ${session.tenantId}
-              ${accountCondOrders}
-              AND o.order_created_at >= ${fromDate}::timestamp
-              AND o.order_created_at < ${toDateExclusive}::timestamp
-              AND o.cancelled_at IS NULL
-              AND o.returned_at IS NULL
-              AND lower(o.status) NOT LIKE '%cancel%'
-              AND lower(o.status) NOT LIKE '%return%'
-          )
-          SELECT
-            to_char(day, 'YYYY-MM-DD') AS day,
-            COALESCE(SUM(price_rub * qty), 0) AS revenue,
-            COUNT(DISTINCT id) AS orders
-          FROM order_items
-          GROUP BY day
-          ORDER BY day
-        `,
-    );
-    const ordersRows: Row[] = Array.isArray(ordersResult)
-      ? (ordersResult as Row[])
-      : (((ordersResult as unknown) as { rows: Row[] }).rows ?? []);
-
-    const ads = await getOzonAdsTotals({
-      tenantId: session.tenantId,
-      accountId,
-      fromDate,
-      toDateExclusive,
-    });
-
+    const range: SalesRange = { tenantId, accountId, fromDate, toDateExclusive };
+    const [sales, ads] = await Promise.all([getOzonSales(range), getOzonAdsTotals(range)]);
+    const adsByDay = new Map(ads.byDay.map((r) => [r.date, r.adsRub]));
+    // Пропуски на графике оставляем пустыми.
+    const dates = eachDay(period);
     const buckets = new Map<
       string,
-      { date: string; revenue: number; orders: number; ads: number }
+      { sales: ReturnType<typeof emptySales>; ads: number; days: number; missing: boolean }
     >();
-
-    for (const r of ordersRows) {
-      const key = bucketKey(r.day, gran);
-      const existing = buckets.get(key) ?? {
-        date: key,
-        revenue: 0,
-        orders: 0,
-        ads: 0,
-      };
-      existing.revenue += Number(r.revenue);
-      existing.orders += Number(r.orders);
-      buckets.set(key, existing);
+    for (const date of dates) {
+      const key = bucketKey(date, gran);
+      const bucket = buckets.get(key) ?? { sales: emptySales(), ads: 0, days: 0, missing: false };
+      const day = sales.byDay.get(date);
+      if (day) {
+        bucket.sales.gross += day.gross;
+        bucket.sales.units += day.units;
+        bucket.days++;
+      } else {
+        bucket.missing = true;
+      }
+      bucket.ads += adsByDay.get(date) ?? 0;
+      buckets.set(key, bucket);
     }
 
-    for (const r of ads.byDay) {
-      const key = bucketKey(r.date, gran);
-      const existing = buckets.get(key) ?? {
-        date: key,
-        revenue: 0,
-        orders: 0,
-        ads: 0,
-      };
-      existing.ads += r.adsRub;
-      buckets.set(key, existing);
-    }
-
-    const points = Array.from(buckets.values())
-      .sort((a, b) => a.date.localeCompare(b.date))
-      .map((p) => ({
-        date: p.date,
-        revenueRub: p.revenue,
-        orders: p.orders,
-        adsRub: p.ads,
-        drrPct: p.revenue > 0 ? (p.ads / p.revenue) * 100 : null,
-        aovRub: p.orders > 0 ? p.revenue / p.orders : null,
-      }));
+    const points = Array.from(buckets)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([date, bucket]) => {
+        const revenueRub = bucket.days ? bucket.sales.gross / 100 : null;
+        const adsRub = ads.adsSource === 'none' ? null : bucket.ads;
+        return {
+          date,
+          revenueRub,
+          orders: bucket.days ? bucket.sales.units : null,
+          adsRub,
+          drrPct:
+            !bucket.missing && !sales.coverage.rejected && revenueRub && adsRub !== null
+              ? (adsRub / revenueRub) * 100
+              : null,
+          aovRub: averageBuyerPrice(bucket.sales),
+        };
+      });
 
     const response: OzonTimeseriesResponse = {
       ok: true,
       granularity: gran,
       points,
       adsSource: ads.adsSource,
-      ordersSource,
+      ordersSource: 'accruals',
+      coverage: sales.coverage,
       period,
       reconciliationGapPct: ads.reconciliationGapPct,
     };
     return NextResponse.json(response);
   } catch (e) {
     console.error('[marketplaces] GET /ozon/timeseries failed:', e);
-    return NextResponse.json(
-      { ok: false, error: 'Internal error' },
-      { status: 500 },
-    );
+    return NextResponse.json({ ok: false, error: 'Internal error' }, { status: 500 });
   }
 }

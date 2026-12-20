@@ -43,6 +43,7 @@ function expect(cond: boolean, name: string, hint?: string) {
 
 function row(over: Partial<OzonAnalyticsRow>): OzonAnalyticsRow {
   return {
+    sellerPriceRub: over.sellerPriceRub ?? 0, soldUnits: over.soldUnits ?? 0, refundsRub: over.refundsRub ?? 0,
     productId: over.productId ?? 'p_' + Math.random().toString(36).slice(2, 8),
     article: over.article ?? 'SKU',
     sku: over.sku ?? null,
@@ -81,7 +82,7 @@ const rows: OzonAnalyticsRow[] = [
   row({ article: 'B', revenueRub: 2000, adsRub: 600, drrPct: 30, stockMarketplace: 5, stockOwn: 0, delivered: 5, daysOfStock: 5 }),
   row({ article: 'C', revenueRub: 0, adsRub: 0, drrPct: null, stockMarketplace: 0, stockOwn: 0, delivered: 0, daysOfStock: null }),
   row({ article: 'D', revenueRub: 500, adsRub: 1000, drrPct: 200, stockMarketplace: 30, stockOwn: 0, delivered: 3, daysOfStock: 15 }),
-  row({ article: 'E', revenueRub: 800, adsRub: 0, drrPct: null, stockMarketplace: 100, stockOwn: 0, delivered: 10, daysOfStock: 100 }),
+  row({ article: 'E', soldUnits: 8, revenueRub: 800, adsRub: 0, drrPct: null, stockMarketplace: 100, stockOwn: 0, delivered: 10, daysOfStock: 100 }),
 ];
 
 // 1. 'all' filter
@@ -106,6 +107,9 @@ expect(applyAnalyticsFilter(rows, 'all').length === 5, 'all → 5');
   const r = applyAnalyticsFilter(rows, 'no-ads');
   expect(r.length === 1, 'no-ads → 1 (E)');
   expect(r[0].article === 'E', 'no-ads = E');
+  const ordersOnly = row({ delivered: 7, soldUnits: 0 });
+  const salesOnly = row({ delivered: 0, soldUnits: 3 });
+  expect(applyAnalyticsFilter([ordersOnly, salesOnly], 'no-ads')[0] === salesOnly, 'no-ads uses confirmed sales');
 }
 
 // 5. 'low-stock' — < 14 дней

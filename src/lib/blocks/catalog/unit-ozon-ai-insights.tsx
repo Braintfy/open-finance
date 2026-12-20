@@ -297,14 +297,15 @@ function RenderOzonAiInsights({ instance, onConfigChange }: BlockRenderProps) {
     const rub = (v: number) => Math.round(v).toLocaleString('ru-RU') + ' ₽';
     const lines: string[] = [];
     lines.push('#### KPI');
-    lines.push(`- Выручка: ${rub(kpi.current.revenueRub)} (предыдущий: ${rub(kpi.previous.revenueRub)})`);
-    lines.push(`- Заказы: ${kpi.current.orders} (предыдущий: ${kpi.previous.orders})`);
+    lines.push(`Дней с начислениями ${kpi.coverage.days}/${kpi.coverage.requested}, в сравнении ${kpi.previousCoverage.days}/${kpi.previousCoverage.requested}. Пропущено позиций ${kpi.coverage.rejected}. Не сравнивай неполные периоды.`);
+    lines.push(`- Оплаты покупателей: ${rub(kpi.current.revenueRub)} (предыдущий: ${rub(kpi.previous.revenueRub)})`);
+    lines.push(`- Продано, шт. ${kpi.current.orders} (предыдущий: ${kpi.previous.orders})`);
     lines.push(`- Реклама: ${rub(kpi.current.adsRub)}, ДРР: ${kpi.current.drrPct?.toFixed(1) ?? '—'}%`);
-    lines.push(`- Средний чек: ${kpi.current.aovRub ? rub(kpi.current.aovRub) : '—'}, CPO: ${kpi.current.cpoRub ? rub(kpi.current.cpoRub) : '—'}`);
+    lines.push(`- Средняя цена покупки: ${kpi.current.aovRub ? rub(kpi.current.aovRub) : '—'}, CPO: ${kpi.current.cpoRub ? rub(kpi.current.cpoRub) : '—'}`);
     lines.push('');
     lines.push('#### Аналитика (итоги)');
-    lines.push(`- Прибыль (выр−себест): ${rub(s.totalProfitRub)}, маржа ${s.marginPct?.toFixed(1) ?? '—'}%`);
-    lines.push(`- Товаров: ${s.rowsCount}, с продажами: ${s.withSales}, без остатка: ${s.noStock}, маржа ≤0: ${s.negMargin}`);
+    lines.push(`- Возвращено покупателям ${rub(s.refundsRub)}. Прибыль и маржа не рассчитаны. Не принимай оплаты за прибыль.`);
+    lines.push(`- Товаров: ${s.rowsCount}, с продажами: ${s.withSales}, без остатка: ${s.noStock}, цена покупки ≤ себестоимости: ${s.negMargin}`);
     lines.push(`- Возвраты: ${analytics.totals.returned}, отмены: ${analytics.totals.cancelled}, средний выкуп: ${s.avgBuyoutPct?.toFixed(0) ?? '—'}%`);
     lines.push(`- Стоимость остатков: ${rub(s.stockValueRub)} (${s.stockUnits} шт), заморожено в неликвиде: ${rub(s.frozenStockValueRub)}`);
     lines.push(`- Концентрация: топ-3 SKU = ${s.top3SharePct.toFixed(0)}% выручки`);
@@ -314,7 +315,7 @@ function RenderOzonAiInsights({ instance, onConfigChange }: BlockRenderProps) {
       lines.push(`- ${r.article ?? r.name}: ${rub(r.revenueRub)}, ДРР ${r.drrPct?.toFixed(0) ?? '—'}%, остаток ${r.stockMarketplace + r.stockOwn}`);
     }
     const adsNoSales = analytics.rows
-      .filter((r) => r.adsRub > 0 && r.delivered === 0)
+      .filter((r) => r.adsRub > 0 && r.delivered === 0 && r.soldUnits === 0)
       .sort((a, b) => b.adsRub - a.adsRub)
       .slice(0, 5);
     if (adsNoSales.length) {

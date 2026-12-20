@@ -371,7 +371,7 @@ async function main() {
       posting.filter((r) => r.lineKind !== 'total').every((r) => r.sku === '2439003425' && r.qty === 1) && pk('total')?.qty === null,
       'POSTING: sku/qty у строк товара, total без qty',
     );
-    // total = sale_amount + commission + delivery_total (bonus/coinvestment/sale_commission не входят)
+    // В этом ответе sale_amount уже содержит bonus и coinvestment.
     expect(86500 - 44115 - 11722 === 30663, 'арифметика итога POSTING: 865 - 441.15 - 117.22 = 306.63');
     const lm2 = mapAccrualDay({
       tenantId: TENANT, accountId: ACCOUNT, day: DAY,
@@ -388,6 +388,51 @@ async function main() {
     });
     expect(bad.problems.some((p) => p.includes('не сходится')), 'расхождение total и строк -> problems (не fatal)');
     expect(bad.fatal.length === 0, 'расхождение не блокирует запись дня');
+  }
+
+  console.log('\n# POSTING с разным составом sale_amount');
+  {
+    const rub = (amount: string) => ({ amount, currency: 'RUB' });
+    const separate = {
+      sale_price: rub('99.99'), coinvestment: rub('0.01'), sale_amount: rub('100'),
+      bonus: rub('12.34'), commission: rub('-15'), sale_commission: null,
+    };
+    const included = { ...separate, sale_amount: rub('112.34'), sale_commission: rub('-15') };
+    // Обе формы встречаются в одной выборке. sale_price уже за всё количество.
+    const run = (total: string, ...commissions: unknown[]) => {
+      const page = parseAccrualByDayPage({
+        accruals: [{
+          accrued_category: 'POSTING', date: DAY, total_amount: rub(total),
+          posting: { products: commissions.map((commission, i) => ({ sku: i + 1, quantity: 3, commission })) },
+        }],
+      });
+      if (!page.shapeOk) throw new Error(page.problems.join(', '));
+      return mapAccrualDay({ tenantId: TENANT, accountId: ACCOUNT, day: DAY, accruals: page.items, offerBySku: new Map() });
+    };
+    const mixed = run('194.68', included, separate);
+    expect(mixed.fatal.length === 0 && mixed.problems.length === 0, 'сверка по каждому товару, без умножения на quantity');
+    expect(
+      mixed.rows.filter((r) => r.lineKind === 'commission_bonus').length === 2 &&
+        mixed.rows.filter((r) => r.lineKind === 'commission_sale_amount').map((r) => r.amountKopecks).join() === '11234,10000' &&
+        mixed.rows[0].amountKopecks === 19468 && mixed.rows.length === 10,
+      'сверка сохраняет обе исходные суммы и по одной строке bonus на товар',
+    );
+    expect(run('97.34', { ...included, sale_commission: null }).problems.length === 0, 'null у sale_commission сам по себе не меняет состав суммы');
+    const refund = run('-97.34', {
+      sale_price: rub('-99.99'), coinvestment: rub('-0.01'), sale_amount: rub('-100'),
+      bonus: rub('-12.34'), commission: rub('15'), sale_commission: null,
+    });
+    expect(refund.fatal.length === 0 && refund.problems.length === 0, 'отрицательный bonus учитывается со знаком');
+    const mismatch = (total: string, commission: unknown) => {
+      const mapped = run(total, commission);
+      return mapped.fatal.length === 0 && mapped.problems.some((p) => p.includes('не сходится'));
+    };
+    expect(mismatch('85', separate), 'ошибочный итог без отдельного bonus виден даже при совпадении со старой формулой');
+    expect(mismatch('97.35', separate), 'лишняя копейка в итоге остаётся расхождением');
+    expect(mismatch('97.34', { ...separate, sale_price: rub('99.98') }), 'неизвестный состав sale_amount не подгоняется под итог');
+    expect(mismatch('97.34', { ...separate, sale_commission: rub('-15') }), 'при заполненном sale_commission отдельный bonus не доказан');
+    expect(mismatch('97.34', { ...separate, coinvestment: null, sale_price: rub('100') }), 'отсутствие coinvestment не считается нулём');
+    expect(mismatch('97.34', { ...separate, sale_price: { amount: '99.99', currency: 'USD' } }), 'валюты компонентов должны совпадать с RUB');
   }
 
   console.log('\n# Дубли accrual_id');

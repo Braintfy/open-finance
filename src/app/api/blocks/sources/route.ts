@@ -810,16 +810,18 @@ async function fieldsForBlock(
         { includePrevious: true },
       );
       return [
-        { name: 'value', label: 'Выручка / период', value: Math.round(t.revenueRub * 100), format: 'money' },
-        { name: 'revenue', label: 'Выручка / период', value: Math.round(t.revenueRub * 100), format: 'money' },
+        { name: 'value', label: 'Оплаты покупателей', value: t.hasPaymentsData ? Math.round(t.revenueRub * 100) : null, format: 'money' },
+        { name: 'revenue', label: 'Оплаты покупателей', value: t.hasPaymentsData ? Math.round(t.revenueRub * 100) : null, format: 'money' },
         { name: 'ads', label: 'Реклама / период', value: Math.round(t.adsRub * 100), format: 'money' },
-        { name: 'totalCostRub', label: 'Себестоимость проданного', value: Math.round(t.totalCostRub * 100), format: 'money' },
-        { name: 'totalProfitRub', label: 'Прибыль (выручка−себест)', value: Math.round(t.totalProfitRub * 100), format: 'money' },
+        { name: 'soldUnits', label: 'Продано, шт.', value: t.hasPaymentsData ? t.soldUnits : null, format: 'number' },
+        { name: 'refundsRub', label: 'Возвраты покупателям', value: t.hasPaymentsData ? Math.round(t.refundsRub * 100) : null, format: 'money' },
+        { name: 'totalCostRub', label: 'Себестоимость проданного', value: t.totalCostRub, format: 'money' },
+        { name: 'totalProfitRub', label: 'Прибыль (расчёт не подключён)', value: t.totalProfitRub, format: 'money' },
         { name: 'drr', label: 'ДРР %', value: t.drrPct !== null ? Math.round(t.drrPct * 10) / 10 : null, format: 'number' },
-        { name: 'orders', label: 'Заказы доставлено', value: t.delivered, format: 'number' },
+        { name: 'orders', label: 'Активные заказы', value: t.delivered, format: 'number' },
         { name: 'cancelled', label: 'Заказы отменено', value: t.cancelled, format: 'number' },
         { name: 'returned', label: 'Заказы возврат', value: t.returned, format: 'number' },
-        { name: 'qtyDelivered', label: 'Штук доставлено', value: t.qtyDelivered, format: 'number' },
+        { name: 'qtyDelivered', label: 'Товаров в заказах', value: t.qtyDelivered, format: 'number' },
         { name: 'productsWithSales', label: 'Товары с продажами', value: t.productsWithSales, format: 'number' },
         { name: 'rowsCount', label: 'Всего товаров', value: t.rowsCount, format: 'number' },
         { name: 'stockTotal', label: 'Остатки (шт)', value: t.stockTotal, format: 'number' },
@@ -834,7 +836,7 @@ async function fieldsForBlock(
         { name: 'maxDrr', label: 'Максимальный ДРР %', value: t.maxDrr, format: 'number' },
         { name: 'totalStockValueRub', label: 'Стоимость остатков', value: Math.round(t.totalStockValueRub * 100), format: 'money' },
         // --- Previous period (для δ-бейджей) ---
-        { name: 'revenuePrev', label: 'Выручка / прошлый период', value: t.revenuePrev !== null ? Math.round(t.revenuePrev * 100) : null, format: 'money' },
+        { name: 'revenuePrev', label: 'Оплаты за прошлый период', value: t.revenuePrev !== null ? Math.round(t.revenuePrev * 100) : null, format: 'money' },
         { name: 'adsPrev', label: 'Реклама / прошлый период', value: t.adsPrev !== null ? Math.round(t.adsPrev * 100) : null, format: 'money' },
         { name: 'ordersPrev', label: 'Заказы / прошлый период', value: t.ordersPrev, format: 'number' },
         { name: 'deltaRevenuePct', label: 'Δ Выручка %', value: t.deltaRevenuePct, format: 'number' },
@@ -844,11 +846,11 @@ async function fieldsForBlock(
     } catch (e) {
       console.error('[blocks/sources] ozon-analytics totals failed:', e);
       return [
-        { name: 'value', label: 'Выручка / период', value: null, format: 'money' },
-        { name: 'revenue', label: 'Выручка / период', value: null, format: 'money' },
+        { name: 'value', label: 'Оплаты покупателей', value: null, format: 'money' },
+        { name: 'revenue', label: 'Оплаты покупателей', value: null, format: 'money' },
         { name: 'ads', label: 'Реклама / период', value: null, format: 'money' },
         { name: 'drr', label: 'ДРР %', value: null, format: 'number' },
-        { name: 'orders', label: 'Заказы доставлено', value: null, format: 'number' },
+        { name: 'orders', label: 'Активные заказы', value: null, format: 'number' },
         { name: 'productsWithSales', label: 'Товары с продажами', value: null, format: 'number' },
       ];
     }
@@ -866,38 +868,38 @@ async function fieldsForBlock(
     const customTo = typeof cfg.customTo === 'string' ? cfg.customTo : null;
     try {
       const t = await getOzonAnalyticsTotals(tenantId, accountId, periodPreset, customFrom, customTo, {
-        includePrevious: true,
+        includePrevious: true, countUnits: true,
       });
-      const aov = t.delivered > 0 ? Math.round((t.revenueRub / t.delivered) * 100) : null;
-      const cpo = t.delivered > 0 && t.adsRub > 0
-        ? Math.round((t.adsRub / t.delivered) * 100)
+      const aov = t.soldUnits > 0 ? Math.round((t.revenueRub / t.soldUnits) * 100) : null;
+      const cpo = t.comparable && t.soldUnits > 0 && t.adsSource !== 'none'
+        ? Math.round((t.adsRub / t.soldUnits) * 100)
         : null;
       return [
-        { name: 'value', label: 'Выручка / период', value: Math.round(t.revenueRub * 100), format: 'money' },
-        { name: 'revenue', label: 'Выручка / период', value: Math.round(t.revenueRub * 100), format: 'money' },
-        { name: 'orders', label: 'Заказы / период', value: t.delivered, format: 'number' },
+        { name: 'value', label: 'Оплаты покупателей', value: t.hasPaymentsData ? Math.round(t.revenueRub * 100) : null, format: 'money' },
+        { name: 'revenue', label: 'Оплаты покупателей', value: t.hasPaymentsData ? Math.round(t.revenueRub * 100) : null, format: 'money' },
+        { name: 'orders', label: 'Продано, шт.', value: t.hasPaymentsData ? t.soldUnits : null, format: 'number' },
         { name: 'ads', label: 'Расход на рекламу', value: Math.round(t.adsRub * 100), format: 'money' },
         { name: 'drr', label: 'ДРР %', value: t.drrPct !== null ? Math.round(t.drrPct * 10) / 10 : null, format: 'number' },
-        { name: 'aov', label: 'Средний чек', value: aov, format: 'money' },
-        { name: 'cpo', label: 'Средний CPO', value: cpo, format: 'money' },
+        { name: 'aov', label: 'Средняя цена покупки', value: aov, format: 'money' },
+        { name: 'cpo', label: 'Реклама на штуку', value: cpo, format: 'money' },
         // --- Previous period (для δ-бейджей в модалке) ---
-        { name: 'revenuePrev', label: 'Выручка / прошлый период', value: t.revenuePrev !== null ? Math.round(t.revenuePrev * 100) : null, format: 'money' },
-        { name: 'ordersPrev', label: 'Заказы / прошлый период', value: t.ordersPrev, format: 'number' },
+        { name: 'revenuePrev', label: 'Оплаты за прошлый период', value: t.revenuePrev !== null ? Math.round(t.revenuePrev * 100) : null, format: 'money' },
+        { name: 'ordersPrev', label: 'Продано за прошлый период, шт.', value: t.ordersPrev, format: 'number' },
         { name: 'adsPrev', label: 'Реклама / прошлый период', value: t.adsPrev !== null ? Math.round(t.adsPrev * 100) : null, format: 'money' },
         { name: 'deltaRevenuePct', label: 'Δ Выручка %', value: t.deltaRevenuePct, format: 'number' },
-        { name: 'deltaOrdersPct', label: 'Δ Заказы %', value: t.deltaOrdersPct, format: 'number' },
+        { name: 'deltaOrdersPct', label: 'Δ Продано, шт. %', value: t.deltaOrdersPct, format: 'number' },
         { name: 'deltaAdsPct', label: 'Δ Реклама %', value: t.deltaAdsPct, format: 'number' },
       ];
     } catch (e) {
       console.error('[blocks/sources] ozon-kpi totals failed:', e);
       return [
-        { name: 'value', label: 'Выручка / период', value: null, format: 'money' },
-        { name: 'revenue', label: 'Выручка / период', value: null, format: 'money' },
-        { name: 'orders', label: 'Заказы / период', value: null, format: 'number' },
+        { name: 'value', label: 'Оплаты покупателей', value: null, format: 'money' },
+        { name: 'revenue', label: 'Оплаты покупателей', value: null, format: 'money' },
+        { name: 'orders', label: 'Продано, шт.', value: null, format: 'number' },
         { name: 'ads', label: 'Расход на рекламу', value: null, format: 'money' },
         { name: 'drr', label: 'ДРР %', value: null, format: 'number' },
-        { name: 'aov', label: 'Средний чек', value: null, format: 'money' },
-        { name: 'cpo', label: 'Средний CPO', value: null, format: 'money' },
+        { name: 'aov', label: 'Средняя цена покупки', value: null, format: 'money' },
+        { name: 'cpo', label: 'Реклама на штуку', value: null, format: 'money' },
       ];
     }
   }
@@ -912,21 +914,21 @@ async function fieldsForBlock(
     const customFrom = typeof cfg.customFrom === 'string' ? cfg.customFrom : null;
     const customTo = typeof cfg.customTo === 'string' ? cfg.customTo : null;
     try {
-      const t = await getOzonAnalyticsTotals(tenantId, accountId, periodPreset, customFrom, customTo);
+      const t = await getOzonAnalyticsTotals(tenantId, accountId, periodPreset, customFrom, customTo, { excludeToday: true });
       return [
-        { name: 'value', label: 'Выручка / период', value: Math.round(t.revenueRub * 100), format: 'money' },
-        { name: 'revenue', label: 'Выручка / период', value: Math.round(t.revenueRub * 100), format: 'money' },
+        { name: 'value', label: 'Оплаты покупателей', value: t.hasPaymentsData ? Math.round(t.revenueRub * 100) : null, format: 'money' },
+        { name: 'revenue', label: 'Оплаты покупателей', value: t.hasPaymentsData ? Math.round(t.revenueRub * 100) : null, format: 'money' },
         { name: 'ads', label: 'Реклама / период', value: Math.round(t.adsRub * 100), format: 'money' },
-        { name: 'orders', label: 'Заказы / период', value: t.delivered, format: 'number' },
+        { name: 'orders', label: 'Продано, шт.', value: t.hasPaymentsData ? t.soldUnits : null, format: 'number' },
         { name: 'drr', label: 'ДРР %', value: t.drrPct !== null ? Math.round(t.drrPct * 10) / 10 : null, format: 'number' },
       ];
     } catch (e) {
       console.error('[blocks/sources] ozon-chart totals failed:', e);
       return [
-        { name: 'value', label: 'Выручка / период', value: null, format: 'money' },
-        { name: 'revenue', label: 'Выручка / период', value: null, format: 'money' },
+        { name: 'value', label: 'Оплаты покупателей', value: null, format: 'money' },
+        { name: 'revenue', label: 'Оплаты покупателей', value: null, format: 'money' },
         { name: 'ads', label: 'Реклама / период', value: null, format: 'money' },
-        { name: 'orders', label: 'Заказы / период', value: null, format: 'number' },
+        { name: 'orders', label: 'Продано, шт.', value: null, format: 'number' },
         { name: 'drr', label: 'ДРР %', value: null, format: 'number' },
       ];
     }
@@ -977,7 +979,7 @@ async function fieldsForBlock(
         // ordersInPeriod/revenueInPeriod зависят от периода блока — в модалке
         // показываем null (значения будут от run-time publisher на клиенте).
         { name: 'ordersInPeriod', label: 'Заказов / период', value: null, format: 'number' },
-        { name: 'revenueInPeriod', label: 'Выручка / период', value: null, format: 'money' },
+        { name: 'revenueInPeriod', label: 'Оплаты покупателей', value: null, format: 'money' },
         { name: 'clustersCount', label: 'Кластеров', value: t.clustersCount, format: 'number' },
         // Считается только в разрезе «Склады» (groupBy=warehouse) и зависит от
         // периода — как ordersInPeriod, значение приходит от run-time publisher.
@@ -993,7 +995,7 @@ async function fieldsForBlock(
         { name: 'promisedStock', label: 'Ожидается (шт)', value: null, format: 'number' },
         { name: 'skuCount', label: 'SKU', value: null, format: 'number' },
         { name: 'ordersInPeriod', label: 'Заказов / период', value: null, format: 'number' },
-        { name: 'revenueInPeriod', label: 'Выручка / период', value: null, format: 'money' },
+        { name: 'revenueInPeriod', label: 'Оплаты покупателей', value: null, format: 'money' },
         { name: 'clustersCount', label: 'Кластеров', value: null, format: 'number' },
         { name: 'warehousesCount', label: 'Складов', value: null, format: 'number' },
       ];

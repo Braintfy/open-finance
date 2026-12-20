@@ -342,12 +342,11 @@ export const ozonTransactions = pgTable(
  *  - `non_item_fee` — `non_item_fee`: сбор без товара;
  *  - `delivery_service` / `delivery_total` — `posting.products[].delivery`;
  *  - `commission_*` — компоненты `posting.products[].commission`.
- * ВСЁ, КРОМЕ `total`, — разбивка. В `total` входят ТОЛЬКО item_fee,
- * non_item_fee, commission_sale_amount, commission_commission, delivery_total
- * (`TOTAL_COMPOSING_KINDS` в ozon/accruals-map.ts; сверено на живом ответе).
- * delivery_service раскладывает delivery_total, commission_sale_commission
- * повторяет commission_commission, bonus/coinvestment в итог не входят —
- * складывать их с составляющими нельзя (sumOzonAccruals бросает исключение).
+ * Сумму начислений берём по `total`. Остальные строки дают разбивку.
+ * delivery_service раскрывает delivery_total, commission_sale_commission
+ * повторяет commission_commission, coinvestment входит в sale_amount.
+ * В части ответов bonus уже включён в sale_amount, в других учитывается
+ * отдельно. При сверке это проверяется по каждому товару в ozon/accruals-map.ts.
  * Любой SUM(amount_kopecks) без фильтра по line_kind задваивает сумму, а без
  * фильтра по currency смешивает валюты — читать через `sumOzonAccruals`
  * (ozon/accruals-read.ts), который требует line_kind и берёт только RUB/NULL.

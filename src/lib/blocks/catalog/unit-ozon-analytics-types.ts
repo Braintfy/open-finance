@@ -31,12 +31,16 @@ export type OzonAnalyticsRow = {
   primaryImage: string | null;
   stockMarketplace: number;
   stockOwn: number;
+  /** Средняя цена за проданную единицу. Без продаж в таблице ставится прочерк. */
   priceRub: number;
+  sellerPriceRub: number;
+  soldUnits: number;
+  refundsRub: number;
   costRub: number;
   delivered: number;
-  /** Доставленные FBO-заказы (со склада Ozon). */
+  /** Активные отправления FBO (со склада Ozon). */
   deliveredFbo: number;
-  /** Доставленные FBS-заказы (со склада продавца). */
+  /** Активные отправления FBS (со склада продавца). */
   deliveredFbs: number;
   cancelled: number;
   returned: number;
@@ -98,11 +102,13 @@ export const DEFAULT_VISIBLE_COLUMNS: TableColumnKey[] = [
   'name',
   'sku',
   'priceRub',
+  'soldUnits',
+  'revenueRub',
+  'refundsRub',
   'delivered',
   'deliveredFbo',
   'deliveredFbs',
   'qtyDelivered',
-  'revenueRub',
   'adsRub',
   'drrPct',
   'stock',
@@ -138,6 +144,9 @@ export const OzonAnalyticsBlockConfigSchema = z.object({
         'name',
         'sku',
         'priceRub',
+        'sellerPriceRub',
+        'soldUnits',
+        'refundsRub',
         'costRub',
         'marginRub',
         'delivered',
@@ -189,6 +198,9 @@ export const OzonAnalyticsBlockConfigSchema = z.object({
         'name',
         'sku',
         'priceRub',
+        'sellerPriceRub',
+        'soldUnits',
+        'refundsRub',
         'costRub',
         'marginRub',
         'delivered',

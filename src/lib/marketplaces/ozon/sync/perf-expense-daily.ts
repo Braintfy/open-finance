@@ -3,9 +3,10 @@
 // типы кампаний (SKU/SEARCH_PROMO/ALL_SKU_PROMO/BANNER/VIDEO_BANNER) +
 // бонусы. Primary источник total adsRub в KPI/Аналитике.
 
-import { sql } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { ozonPerfExpenseDaily } from '@/lib/db/schema/marketplaces';
+import { ozonPerfCampaigns, ozonPerfExpenseDaily } from '@/lib/db/schema/marketplaces';
+import { expenseTypeResolver } from '../perf-expense';
 import { getExpenseDaily, sumExpenseRows } from '../performance/endpoints';
 import { OzonPerfApiError } from '../performance/client';
 import { rublesToKopecks } from '@/lib/unit-economics/types';
@@ -116,52 +117,66 @@ export async function syncPerfExpenseDailyStage(
         'Performance API expense: за выбранный период нет расхода (или endpoint не вернул данные). ' +
           'Если в кабинете Ozon расход есть — проверьте период sync и наличие кампаний.',
       );
+      // Пустой ответ возможен и при ошибке обоих форматов отчёта.
+      return { itemsProcessed: 0, itemsTotal: 0, warnings };
     }
 
-    await db.execute(sql`
-      DELETE FROM ${ozonPerfExpenseDaily}
-      WHERE tenant_id = ${ctx.tenantId}
-        AND account_id = ${ctx.accountId}
-        AND date >= ${period.dateFrom}::date
-        AND date <= ${period.dateTo}::date
-    `);
+    const campaigns = await db
+      .select({
+        campaignId: ozonPerfCampaigns.campaignId,
+        advObjectType: ozonPerfCampaigns.advObjectType,
+      })
+      .from(ozonPerfCampaigns)
+      .where(and(
+        eq(ozonPerfCampaigns.tenantId, ctx.tenantId),
+        eq(ozonPerfCampaigns.accountId, ctx.accountId),
+      ));
+    const resolveType = expenseTypeResolver(campaigns);
 
     let processed = 0;
     let skippedNoId = 0;
-    for (const r of rows) {
-      const campaignId = resolveCampaignId(r);
-      if (!r.campaignId) skippedNoId += 1;
-      await db
-        .insert(ozonPerfExpenseDaily)
-        .values({
-          tenantId: ctx.tenantId,
-          accountId: ctx.accountId,
-          date: r.date,
-          campaignId,
-          advObjectType: r.advObjectType,
+    // Замена только полученных дней: отсутствие даты в частичном окне не означает нулевой расход.
+    const days = [...new Set(rows.map((r) => r.date))];
+    if (days.some((day) => day < period.dateFrom || day > period.dateTo)) {
+      throw new Error('В отчёте расхода есть дата вне запрошенного периода');
+    }
+    await db.transaction(async (tx) => {
+      await tx.delete(ozonPerfExpenseDaily).where(and(
+        eq(ozonPerfExpenseDaily.tenantId, ctx.tenantId),
+        eq(ozonPerfExpenseDaily.accountId, ctx.accountId),
+        inArray(ozonPerfExpenseDaily.date, days),
+      ));
+      for (const r of rows) {
+        const campaignId = resolveCampaignId(r);
+        if (!r.campaignId) skippedNoId += 1;
+        const spend = {
+          advObjectType: resolveType(r),
           moneySpentKopecks: rublesToKopecks(r.moneySpentRub),
           bonusSpentKopecks: rublesToKopecks(r.bonusSpentRub),
           totalSpentKopecks: rublesToKopecks(r.totalSpentRub),
           raw: r as unknown as Record<string, unknown>,
-        })
-        .onConflictDoUpdate({
-          target: [
-            ozonPerfExpenseDaily.accountId,
-            ozonPerfExpenseDaily.date,
-            ozonPerfExpenseDaily.campaignId,
-          ],
-          set: {
-            advObjectType: r.advObjectType,
-            moneySpentKopecks: rublesToKopecks(r.moneySpentRub),
-            bonusSpentKopecks: rublesToKopecks(r.bonusSpentRub),
-            totalSpentKopecks: rublesToKopecks(r.totalSpentRub),
-            raw: r as unknown as Record<string, unknown>,
-            updatedAt: new Date(),
-          },
-        });
-      processed += 1;
-      ctx.onProgress?.(processed, rows.length);
-    }
+        };
+        await tx
+          .insert(ozonPerfExpenseDaily)
+          .values({
+            tenantId: ctx.tenantId,
+            accountId: ctx.accountId,
+            date: r.date,
+            campaignId,
+            ...spend,
+          })
+          .onConflictDoUpdate({
+            target: [
+              ozonPerfExpenseDaily.accountId,
+              ozonPerfExpenseDaily.date,
+              ozonPerfExpenseDaily.campaignId,
+            ],
+            set: { ...spend, updatedAt: new Date() },
+          });
+        processed += 1;
+        ctx.onProgress?.(processed, rows.length);
+      }
+    });
 
     if (skippedNoId > 0) {
       warnings.push(

@@ -82,7 +82,7 @@ export const INSIGHT_CATEGORY_META: Record<
   InsightCategory,
   { label: string; order: number }
 > = {
-  revenue: { label: 'Выручка', order: 1 },
+  revenue: { label: 'Оплачено покупателями', order: 1 },
   ads: { label: 'Реклама', order: 2 },
   products: { label: 'Товары', order: 3 },
   stock: { label: 'Остатки', order: 4 },
@@ -161,7 +161,6 @@ function fmtPct(value: number | null | undefined): string {
  */
 export function summarizeAnalytics(analytics: OzonAnalyticsResponse) {
   const rows = analytics.rows;
-  let totalCogs = 0;
   let stockUnits = 0;
   let stockValueRub = 0;
   let frozenStockValueRub = 0; // остаток без продаж
@@ -173,13 +172,12 @@ export function summarizeAnalytics(analytics: OzonAnalyticsResponse) {
 
   for (const r of rows) {
     const units = r.stockMarketplace + r.stockOwn;
-    totalCogs += r.costRub * r.qtyDelivered;
     stockUnits += units;
     stockValueRub += r.costRub * units;
-    if (r.delivered === 0 && units > 0) frozenStockValueRub += r.costRub * units;
-    if (r.delivered > 0) withSales += 1;
+    if (r.soldUnits === 0 && units > 0) frozenStockValueRub += r.costRub * units;
+    if (r.soldUnits > 0) withSales += 1;
     if (units === 0) noStock += 1;
-    if (r.costRub > 0 && r.priceRub - r.costRub <= 0) negMargin += 1;
+    if (r.soldUnits && r.costRub > 0 && r.priceRub - r.costRub <= 0) negMargin += 1;
     if (r.buyoutPct !== null && Number.isFinite(r.buyoutPct)) {
       buyoutSum += r.buyoutPct;
       buyoutCount += 1;
@@ -187,7 +185,6 @@ export function summarizeAnalytics(analytics: OzonAnalyticsResponse) {
   }
 
   const revenueRub = analytics.totals.revenueRub;
-  const totalProfitRub = revenueRub - totalCogs;
 
   // Топ-3 концентрация выручки.
   const byRevenue = [...rows].sort((a, b) => b.revenueRub - a.revenueRub);
@@ -197,9 +194,8 @@ export function summarizeAnalytics(analytics: OzonAnalyticsResponse) {
   return {
     rowsCount: rows.length,
     revenueRub,
-    totalCogs,
-    totalProfitRub,
-    marginPct: revenueRub > 0 ? (totalProfitRub / revenueRub) * 100 : null,
+    soldUnits: analytics.totals.soldUnits,
+    refundsRub: analytics.totals.refundsRub,
     stockUnits,
     stockValueRub,
     frozenStockValueRub,
@@ -212,6 +208,12 @@ export function summarizeAnalytics(analytics: OzonAnalyticsResponse) {
   };
 }
 
+function canCompare(kpi: OzonKpiResponse) {
+  return [kpi.coverage, kpi.previousCoverage].every(
+    (c) => c.days === c.requested && c.rejected === 0,
+  );
+}
+
 /** Метрик-обзор для секции «Показатели» блока. */
 export function computeInsightMetrics(
   kpi: OzonKpiResponse,
@@ -219,11 +221,11 @@ export function computeInsightMetrics(
 ): InsightMetric[] {
   const s = summarizeAnalytics(analytics);
   const revDelta =
-    kpi.previous.revenueRub > 0
+    canCompare(kpi) && kpi.previous.revenueRub > 0
       ? ((kpi.current.revenueRub - kpi.previous.revenueRub) / kpi.previous.revenueRub) * 100
       : null;
   const ordDelta =
-    kpi.previous.orders > 0
+    canCompare(kpi) && kpi.previous.orders > 0
       ? ((kpi.current.orders - kpi.previous.orders) / kpi.previous.orders) * 100
       : null;
   const totalOrders = analytics.totals.delivered + analytics.totals.cancelled + analytics.totals.returned;
@@ -236,17 +238,16 @@ export function computeInsightMetrics(
   const metrics: InsightMetric[] = [
     {
       key: 'revenue',
-      label: 'Выручка',
-      value: fmtRub(kpi.current.revenueRub),
+      label: 'Оплачено покупателями',
+      value: kpi.coverage.days ? fmtRub(kpi.current.revenueRub) : '—',
       tone: revDelta !== null && revDelta < -15 ? 'warning' : 'neutral',
       hint: revDelta !== null ? `${revDelta >= 0 ? '+' : ''}${revDelta.toFixed(1)}% vs ${kpi.compareLabel.toLowerCase()}` : undefined,
     },
     {
-      key: 'profit',
-      label: 'Прибыль (выр−себест)',
-      value: fmtRub(s.totalProfitRub),
-      tone: s.totalProfitRub < 0 ? 'danger' : 'good',
-      hint: s.marginPct !== null ? `Маржа ${s.marginPct.toFixed(1)}%` : undefined,
+      key: 'refunds',
+      label: 'Возвраты покупателям',
+      value: kpi.coverage.days ? fmtRub(s.refundsRub) : '—',
+      hint: 'Сумма по начислениям Ozon',
     },
     {
       key: 'drr',
@@ -269,18 +270,18 @@ export function computeInsightMetrics(
     },
     {
       key: 'orders',
-      label: 'Заказы',
-      value: fmtInt(kpi.current.orders),
+      label: 'Продано, шт.',
+      value: kpi.coverage.days ? fmtInt(kpi.current.orders) : '—',
       hint: ordDelta !== null ? `${ordDelta >= 0 ? '+' : ''}${ordDelta.toFixed(1)}% vs ${kpi.compareLabel.toLowerCase()}` : undefined,
     },
     {
       key: 'aov',
-      label: 'Средний чек',
+      label: 'Средняя цена покупки',
       value: kpi.current.aovRub !== null ? fmtRub(kpi.current.aovRub) : '—',
     },
     {
       key: 'cpo',
-      label: 'CPO (реклама/заказ)',
+      label: 'Реклама на штуку',
       value: kpi.current.cpoRub !== null ? fmtRub(kpi.current.cpoRub) : '—',
     },
     {
@@ -329,7 +330,7 @@ export function generateInsights(
   const rows = analytics.rows;
 
   // 1. Тренд выручки.
-  if (kpi.previous.revenueRub > 0) {
+  if (canCompare(kpi) && kpi.previous.revenueRub > 0) {
     const delta = ((kpi.current.revenueRub - kpi.previous.revenueRub) / kpi.previous.revenueRub) * 100;
     if (delta > 15) {
       insights.push({
@@ -353,15 +354,15 @@ export function generateInsights(
   }
 
   // 2. Рост/падение заказов отдельно от выручки.
-  if (kpi.previous.orders > 0) {
+  if (canCompare(kpi) && kpi.previous.orders > 0) {
     const od = ((kpi.current.orders - kpi.previous.orders) / kpi.previous.orders) * 100;
     if (od < -20) {
       insights.push({
         type: 'warning',
         category: 'general',
         priority: 2,
-        title: 'Заказы снижаются',
-        description: `Число заказов ${od.toFixed(1)}% vs ${kpi.compareLabel.toLowerCase()}. Возможна потеря видимости в выдаче.`,
+        title: 'Количество продаж снижается',
+        description: `Продано штук ${od.toFixed(1)}% vs ${kpi.compareLabel.toLowerCase()}. Возможна потеря видимости в выдаче.`,
         metric: `${od.toFixed(0)}%`,
       });
     }
@@ -374,13 +375,13 @@ export function generateInsights(
       category: 'ads',
       priority: 1,
       title: 'ДРР выше 25%',
-      description: `Текущий ДРР: ${kpi.current.drrPct.toFixed(1)}%. Цель ≤ 20%. Пересмотрите рекламу: убыточные кампании или товары с низкой маржой.`,
+      description: `Текущий ДРР: ${kpi.current.drrPct.toFixed(1)}%. Цель ≤ 20%. Сверьте расходы с начислениями по товарам.`,
       metric: `ДРР ${kpi.current.drrPct.toFixed(0)}%`,
     });
   }
 
   // 4. Реклама без продаж.
-  const adsNoOrders = rows.filter((r) => r.adsRub > 0 && r.delivered === 0);
+  const adsNoOrders = rows.filter((r) => r.adsRub > 0 && r.soldUnits === 0 && r.delivered === 0);
   if (adsNoOrders.length > 0) {
     const burn = adsNoOrders.reduce((sum, r) => sum + r.adsRub, 0);
     insights.push({
@@ -442,8 +443,8 @@ export function generateInsights(
       type: 'danger',
       category: 'products',
       priority: 1,
-      title: `${s.negMargin} ${pluralize(s.negMargin, ['товар', 'товара', 'товаров'])} с нулевой/отрицательной маржой`,
-      description: 'Цена ≤ себестоимости. Поднимите цену или уберите из рекламы — каждая продажа в минус.',
+      title: `${s.negMargin} ${pluralize(s.negMargin, ['товар', 'товара', 'товаров'])} со средней ценой покупки не выше себестоимости`,
+      description: 'Проверьте начисления Ozon и стоимость партии. По цене покупки нельзя определить прибыль продавца.',
       metric: `${s.negMargin} шт`,
     });
   }
@@ -520,7 +521,7 @@ export function generateInsights(
   }
 
   // 14. Расход на рекламу растёт быстрее выручки.
-  if (kpi.previous.adsRub > 0 && kpi.previous.revenueRub > 0 && kpi.current.adsRub > 0) {
+  if (kpi.previous.adsRub > 0 && canCompare(kpi) && kpi.previous.revenueRub > 0 && kpi.current.adsRub > 0) {
     const adsDelta = ((kpi.current.adsRub - kpi.previous.adsRub) / kpi.previous.adsRub) * 100;
     const revDelta = ((kpi.current.revenueRub - kpi.previous.revenueRub) / kpi.previous.revenueRub) * 100;
     if (adsDelta > 20 && adsDelta - revDelta > 25) {
@@ -632,7 +633,7 @@ export function generatePerSkuInsights(
     const marginRub = r.priceRub - r.costRub;
 
     // 1. Приостановить кампанию — реклама без заказов.
-    if (r.adsRub > 0 && r.delivered === 0) {
+    if (r.adsRub > 0 && r.soldUnits === 0 && r.delivered === 0) {
       out.push({
         type: 'danger',
         category: 'ads',
@@ -641,7 +642,7 @@ export function generatePerSkuInsights(
         sku: r.sku ?? r.article ?? undefined,
         productName: r.name,
         title: `Реклама без заказов: ${label}`,
-        description: `Расход на рекламу ${fmtRub(r.adsRub)} при нуле доставленных заказов за период.`,
+        description: `Расход на рекламу ${fmtRub(r.adsRub)} при отсутствии оплат и активных заказов за период.`,
         metric: fmtRub(r.adsRub),
         tags: ['Реклама без заказов', 'Слив бюджета'],
         recommendation: {
@@ -663,9 +664,9 @@ export function generatePerSkuInsights(
         sku: r.sku ?? r.article ?? undefined,
         productName: r.name,
         title: `Высокий ДРР: ${label}`,
-        description: `ДРР ${r.drrPct.toFixed(0)}% при расходе ${fmtRub(r.adsRub)}. Реклама съедает маржу товара.`,
+        description: `ДРР ${r.drrPct.toFixed(0)}% при расходе ${fmtRub(r.adsRub)}. Проверьте экономику товара с учётом начислений.`,
         metric: `ДРР ${r.drrPct.toFixed(0)}%`,
-        tags: ['Высокий ДРР', 'Реклама съедает маржу'],
+        tags: ['Высокий ДРР'],
         recommendation: {
           action: 'Снизить ставки или оптимизировать ключевые слова',
           basis: `ДРР ${r.drrPct.toFixed(0)}% значительно выше целевых 20%.`,
@@ -724,23 +725,23 @@ export function generatePerSkuInsights(
       continue;
     }
 
-    // 5. Убыточный товар — цена ≤ себестоимости.
-    if (r.costRub > 0 && r.priceRub > 0 && marginRub <= 0) {
+    // Цена покупателя не определяет прибыль продавца.
+    if (r.costRub > 0 && r.soldUnits > 0 && marginRub <= 0) {
       out.push({
-        type: 'danger',
+        type: 'warning',
         category: 'products',
         kind: 'action',
-        priority: 1,
+        priority: 2,
         sku: r.sku ?? r.article ?? undefined,
         productName: r.name,
-        title: `Убыточный товар: ${label}`,
-        description: `Цена ${fmtRub(r.priceRub)} ≤ себестоимости ${fmtRub(r.costRub)}. Каждая продажа в минус.`,
+        title: `Сверить начисления по товару «${label}»`,
+        description: `Средняя цена покупки ${fmtRub(r.priceRub)}, текущая себестоимость ${fmtRub(r.costRub)}. Прибыль пока не рассчитана.`,
         metric: `${fmtRub(marginRub)}/шт`,
-        tags: ['Убыточный товар', 'Цена ≤ себестоимости'],
+        tags: ['Цена покупки ≤ себестоимости'],
         recommendation: {
-          action: 'Поднять цену или убрать из рекламы',
-          basis: `Маржа ${fmtRub(marginRub)} на единицу.`,
-          expectedEffect: 'Выход в положительную маржу.',
+          action: 'Проверить стоимость партии и итоговые начисления',
+          basis: 'Оплата покупателя не включает корректировки и удержания площадки.',
+          expectedEffect: 'Уточнение результата на единицу товара.',
         },
       });
       continue;
@@ -776,7 +777,7 @@ export function generatePerSkuInsights(
     }
 
     // 7. Замороженный неликвид — остаток без продаж.
-    if (units > 0 && r.delivered === 0 && r.costRub > 0 && r.costRub * units >= 5000) {
+    if (units > 0 && r.delivered === 0 && r.soldUnits === 0 && r.costRub > 0 && r.costRub * units >= 5000) {
       out.push({
         type: 'warning',
         category: 'stock',
@@ -798,37 +799,7 @@ export function generatePerSkuInsights(
     }
   }
 
-  // 8. Масштабировать лидеров — высокая выручка + хорошая маржа + низкий ДРР.
-  const winners = [...rows]
-    .filter(
-      (r) =>
-        r.revenueRub > 0 &&
-        r.delivered > 0 &&
-        r.costRub > 0 &&
-        (r.priceRub - r.costRub) / r.priceRub > 0.2 &&
-        (r.drrPct === null || r.drrPct < 15),
-    )
-    .sort((a, b) => b.revenueRub - a.revenueRub)
-    .slice(0, 3);
-  for (const r of winners) {
-    out.push({
-      type: 'positive',
-      category: 'products',
-      kind: 'opportunity',
-      priority: 3,
-      sku: r.sku ?? r.article ?? undefined,
-      productName: r.name,
-      title: `Масштабировать: ${skuLabel(r)}`,
-      description: `Выручка ${fmtRub(r.revenueRub)} при хорошей марже${r.drrPct !== null ? ` и ДРР ${r.drrPct.toFixed(0)}%` : ''}. Есть запас для роста рекламы.`,
-      metric: fmtRub(r.revenueRub),
-      tags: ['Лидер продаж', r.drrPct !== null ? `ДРР ${r.drrPct.toFixed(0)}%` : 'Хорошая маржа'],
-      recommendation: {
-        action: 'Увеличить рекламный бюджет на товар',
-        basis: 'Высокая выручка при хорошей марже и низком ДРР.',
-        expectedEffect: 'Масштабирование прибыльных продаж.',
-      },
-    });
-  }
+  // Советы по росту бюджета требуют подтверждённой прибыли по SKU.
 
   return out
     .sort((a, b) => {
@@ -847,6 +818,14 @@ export function generateAllInsights(
   kpi: OzonKpiResponse,
   analytics: OzonAnalyticsResponse,
 ): Insight[] {
+  const coverage = analytics.coverage;
+  if (coverage.days !== coverage.requested || coverage.rejected || coverage.unmatched) {
+    return [{
+      type: 'warning', category: 'general', priority: 1,
+      title: 'Проверьте полноту начислений',
+      description: `Дней с данными ${coverage.days} из ${coverage.requested}. Исключено позиций — ${coverage.rejected}. Без привязки к товару — ${coverage.unmatched}. Рекомендации появятся после сверки.`,
+    }];
+  }
   const aggregate = generateInsights(kpi, analytics);
   const perSku = generatePerSkuInsights(analytics);
   return [...aggregate, ...perSku];

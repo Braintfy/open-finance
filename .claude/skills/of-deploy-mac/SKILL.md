@@ -4,7 +4,7 @@ version: 0.2.0
 description: |
   Canonical production deploy routine for Open Finance on the Mac server of-server.local (Docker Postgres + Caddy, user LaunchAgents local.openfinance.*): preflight → git push → ssh deploy.sh (fetch → migrations gate → pull → install → build → restart → health). Wraps deploy/macos/deploy.sh.
   TRIGGER when: user says «задеплой», «выкати на прод», «обнови сервер», «обнови хаб», «релиз на Mac», or a finished change must reach the production server.
-  DO NOT TRIGGER when: first-time setup of a Mac or moving the database from the PC (docs/DEPLOY_MAC.md §5, §10), the legacy Raspberry Pi (of-deploy-pi), local dev work, or migration mechanics only (of-db-migrate).
+  DO NOT TRIGGER when: first-time setup of a Mac or moving the database from the PC (docs/DEPLOY_MAC.md §5, §10), local dev work, or migration mechanics only (of-db-migrate).
 allowed-tools:
   - Bash
   - Read

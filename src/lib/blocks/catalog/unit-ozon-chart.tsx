@@ -1,4 +1,4 @@
-// PURPOSE: Блок «Ozon · Динамика» — time-series график (выручка/заказы/
+// PURPOSE: Блок «Ozon · Динамика» — time-series график (оплаты/продажи/
 // реклама/ДРР). Compare overlay прошлым периодом опционально.
 
 'use client';
@@ -17,7 +17,6 @@ import { ChartShell, type ChartSeries, type ChartYAxis } from '@/components/bloc
 import { useReportBlockLoading } from '@/components/blocks/use-block-loading';
 import {
   PeriodPicker,
-  resolvePeriod,
   resolveOzonPeriod,
   ozonPeriodToSearchParams,
   type PeriodPreset,
@@ -95,11 +94,11 @@ const SERIES_DEFS: Record<
     type: 'line' | 'area' | 'bar';
   }
 > = {
-  revenueRub: { label: 'Выручка ₽', color: '#10b981', yAxisId: 'rubLeft', isMoney: true, type: 'area' },
+  revenueRub: { label: 'Оплаты ₽', color: '#10b981', yAxisId: 'rubLeft', isMoney: true, type: 'area' },
   adsRub:     { label: 'Расход ₽',  color: '#ef4444', yAxisId: 'rubRight', isMoney: true, type: 'line' },
-  orders:     { label: 'Заказы',    color: '#94a3b8', yAxisId: 'orders',   isMoney: false, type: 'bar' },
+  orders:     { label: 'Продано, шт.',    color: '#94a3b8', yAxisId: 'orders',   isMoney: false, type: 'bar' },
   drrPct:     { label: 'ДРР %',     color: '#f59e0b', yAxisId: 'pct',      isMoney: false, type: 'line' },
-  aovRub:     { label: 'Средний чек ₽', color: '#8b5cf6', yAxisId: 'aov', isMoney: true, type: 'line' },
+  aovRub:     { label: 'Средняя цена ₽', color: '#8b5cf6', yAxisId: 'aov', isMoney: true, type: 'line' },
 };
 
 function formatRubShort(value: number): string {
@@ -120,15 +119,6 @@ function formatAovShort(value: number): string {
 function formatIntShort(value: number): string {
   if (Math.abs(value) >= 1_000) return (value / 1_000).toFixed(1) + 'K';
   return Math.round(value).toString();
-}
-
-/** Текущая дата в TZ браузера, формат YYYY-MM-DD (для сравнения с p.date). */
-function todayLocalISO(): string {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
 }
 
 function RenderOzonChart({ instance, onConfigChange }: BlockRenderProps) {
@@ -198,9 +188,14 @@ function RenderOzonChart({ instance, onConfigChange }: BlockRenderProps) {
     setLoading(true);
     setError(null);
     try {
-      const msc = resolveOzonPeriod(period.preset, period.customFrom, period.customTo, {
-        excludeToday: true,
-      });
+      const msc = resolveOzonPeriod(period.preset, period.customFrom, period.customTo);
+      const today = resolveOzonPeriod('today').fromDate;
+      if (msc.toDateExclusive > today) msc.toDateExclusive = today;
+      if (msc.fromDate >= msc.toDateExclusive) {
+        setData(null);
+        setError('Сегодняшние данные скрыты. Выберите завершённые дни.');
+        return;
+      }
       const params = ozonPeriodToSearchParams(msc, {
         accountId: config.accountId,
         granularity,
@@ -215,6 +210,7 @@ function RenderOzonChart({ instance, onConfigChange }: BlockRenderProps) {
       }
     } catch (e) {
       if (!mountedRef.current) return;
+      setData(null);
       setError(e instanceof Error ? e.message : 'Failed');
     } finally {
       if (mountedRef.current) setLoading(false);
@@ -265,29 +261,13 @@ function RenderOzonChart({ instance, onConfigChange }: BlockRenderProps) {
     return out;
   }, [config.visibleSeries, config.chartType]);
 
-  // v0.18.22: Исключаем текущий день из графика.
-  // Причина: данные «сегодня» неполные — выручка / реклама обнуляются к
-  // концу дня по мере прихода новых заказов, шкала и тренды визуально
-  // ломаются. Точка ещё «дозревает», поэтому до завтрашней синхронизации
-  // правильнее её скрыть.
-  // Сравнение делается по локальной TZ браузера, точка трактуется как
-  // «сегодня» если её date >= today (учитываем недельную/месячную
-  // гранулярность — там бакет начинается с понедельника/1-го числа и
-  // тоже содержит «сегодня»).
-  const visiblePoints = useMemo(() => {
-    if (!data?.points) return [];
-    const today = todayLocalISO();
-    return data.points.filter((p) => {
-      const d = (p.date ?? '').slice(0, 10);
-      return d.length === 10 ? d < today : true;
-    });
-  }, [data]);
-
-  const hiddenTodayPoint = useMemo(() => {
-    if (!data?.points) return false;
-    const today = todayLocalISO();
-    return data.points.some((p) => (p.date ?? '').slice(0, 10) >= today);
-  }, [data]);
+  // Текущий день исключён до агрегации по неделям и месяцам, в часовом поясе Ozon.
+  const visiblePoints = useMemo(() => data?.points ?? [], [data]);
+  const hiddenTodayPoint = data && data.period.toDateExclusive <
+    resolveOzonPeriod(period.preset, period.customFrom, period.customTo).toDateExclusive;
+  const hasSales = Boolean(data?.coverage.days);
+  const hasAds = Boolean(data && data.adsSource !== 'none');
+  const complete = data && data.coverage.days === data.coverage.requested && !data.coverage.rejected;
 
   // Считаем dataMax заказов отдельно, чтобы прижать bars к нижней четверти.
   const ordersMax = useMemo(() => {
@@ -434,17 +414,17 @@ function RenderOzonChart({ instance, onConfigChange }: BlockRenderProps) {
   }, [visiblePoints]);
 
   useBlockValuePublisher(instance.id, {
-    value: totals.revenue * 100,
-    revenue: totals.revenue * 100,
-    ads: totals.ads * 100,
-    orders: totals.orders,
-    drr: totals.revenue > 0 ? (totals.ads / totals.revenue) * 100 : 0,
+    value: hasSales ? Math.round(totals.revenue * 100) : null,
+    revenue: hasSales ? Math.round(totals.revenue * 100) : null,
+    ads: hasAds ? Math.round(totals.ads * 100) : null,
+    orders: hasSales ? totals.orders : null,
+    drr: complete && hasAds && totals.revenue > 0 ? (totals.ads / totals.revenue) * 100 : null,
     label: instance.appearance?.title ?? 'Ozon · Динамика',
-    __spark: serializeSpark(visiblePoints.map((p) => p.revenueRub ?? 0)),
+    __spark: complete ? serializeSpark(visiblePoints.map((p) => p.revenueRub ?? 0)) : null,
     __money: 'value,revenue,ads',
     __labels:
-      'value=Выручка / период,revenue=Выручка / период,ads=Реклама / период,' +
-      'orders=Заказы / период,drr=ДРР %',
+      'value=Оплаты / период,revenue=Оплаты / период,ads=Реклама / период,' +
+      'orders=Продано шт. / период,drr=ДРР %',
     __periodKey: formatPeriodKey(period),
   });
 
@@ -469,10 +449,10 @@ function RenderOzonChart({ instance, onConfigChange }: BlockRenderProps) {
   // строку — оставляем только PeriodPicker и кнопку метрик (granularity
   // переезжает в Settings блока, где она и так управляется).
   const showGranularitySelect = !micro;
-  // Badges с подписями «Выручка / Расход / ДРР» съедают много места —
+  // Badges с подписями «Оплаты / Расход / ДРР» съедают много места —
   // на узких блоках оставляем только цвет-фон и значение.
   const showBadgeLabels = !narrow;
-  // Info-badges (Эталон Ads, Postings legacy, Реклама ≈, Сегодня скрыт) —
+  // Info-badges (Эталон Ads, Реклама ≈, Сегодня скрыт) —
   // полезны на больших блоках, на маленьких высоту чарта режут.
   const showInfoBadges = !shortH && !micro;
 
@@ -600,13 +580,14 @@ function RenderOzonChart({ instance, onConfigChange }: BlockRenderProps) {
           </span>
         )}
         {/* v0.32: бейдж «Эталон Ads» убран — источник расхода в тултипе KPI-badge. */}
-        {showInfoBadges && data?.ordersSource === 'orders-fallback' && (
+        {data && !complete && (
           <span
             className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-950 dark:text-amber-300"
-            title="Цифры считаются по postings (legacy). Запустите sync «Аналитика продаж (Seller API)» — без него возможно расхождение с кабинетом Ozon на 20-60%."
+            title="Показаны оплаты за дни с начислениями. Для проверки пропусков запустите синхронизацию начислений."
           >
             <AlertTriangle className="h-2.5 w-2.5" />
-            Postings (legacy)
+            Начисления за {data.coverage.days} из {data.coverage.requested} дн.
+            {data.coverage.rejected > 0 && ` · пропущено строк ${data.coverage.rejected}`}
           </span>
         )}
         {showInfoBadges && data?.adsSource === 'transactions-heuristic' && (
@@ -619,21 +600,21 @@ function RenderOzonChart({ instance, onConfigChange }: BlockRenderProps) {
           </span>
         )}
         {/* KPI-badges по сводным метрикам периода. На узких блоках лейблы
-            («Выручка», «Расход», «ДРР») скрываются — остаётся только
+            («Оплаты», «Расход», «ДРР») скрываются — остаётся только
             цветной фон и значение. */}
         <div className="ml-auto flex items-center gap-1.5 text-[11px]">
-          {totals.revenue > 0 && (
+          {hasSales && (
             <span
               className="rounded-md bg-emerald-50 px-2 py-1 dark:bg-emerald-950/40"
-              title={!showBadgeLabels ? 'Выручка / период' : undefined}
+              title="Оплаты покупателей до вычета возвратов"
             >
-              {showBadgeLabels && <span className="text-muted-foreground">Выручка </span>}
+              {showBadgeLabels && <span className="text-muted-foreground">Оплаты </span>}
               <span className="font-semibold text-emerald-700 tabular-nums dark:text-emerald-300">
                 {formatRubShort(totals.revenue)} ₽
               </span>
             </span>
           )}
-          {totals.ads > 0 && (
+          {hasAds && (
             <span
               className="rounded-md bg-rose-50 px-2 py-1 dark:bg-rose-950/40"
               title={!showBadgeLabels ? 'Расход / период' : undefined}
@@ -644,7 +625,7 @@ function RenderOzonChart({ instance, onConfigChange }: BlockRenderProps) {
               </span>
             </span>
           )}
-          {totals.revenue > 0 && totals.ads > 0 && (
+          {complete && hasAds && totals.revenue > 0 && (
             <span
               className="rounded-md bg-amber-50 px-2 py-1 dark:bg-amber-950/40"
               title={!showBadgeLabels ? 'ДРР %' : undefined}
@@ -662,7 +643,7 @@ function RenderOzonChart({ instance, onConfigChange }: BlockRenderProps) {
           <div className="flex h-full items-center justify-center text-center text-[12px] text-muted-foreground">
             {error}
           </div>
-        ) : !data || visiblePoints.length === 0 ? (
+        ) : !data || (!hasSales && !hasAds) || visiblePoints.length === 0 ? (
           <div className="flex h-full items-center justify-center text-center text-[12px] text-muted-foreground">
             {loading ? 'Загрузка…' : 'Нет данных для отображения'}
           </div>
@@ -689,6 +670,7 @@ function RenderOzonChart({ instance, onConfigChange }: BlockRenderProps) {
               });
             }}
             formatTooltipValue={(v, name) => {
+              if (v == null) return '—';
               const num = Number(v);
               if (!Number.isFinite(num)) return String(v);
               if (typeof name === 'string' && name.includes('%'))
@@ -829,7 +811,7 @@ function SettingsForm({ config, onChange }: BlockSettingsFormProps) {
 export const UnitOzonChartBlock: BlockDef = {
   type: 'unit.ozon-chart',
   displayName: 'Ozon · Динамика',
-  description: 'Time-series график выручки, заказов, рекламы и ДРР по дням/неделям/месяцам.',
+  description: 'Оплаты покупателей до возвратов, проданные единицы, реклама и ДРР по дням, неделям и месяцам.',
   category: 'charts',
   icon: LineIcon,
   defaultSize: { w: 12, h: 6 },

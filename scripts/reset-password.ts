@@ -6,8 +6,8 @@
 //   pnpm admin:reset-password <email> --stdin           прочитать пароль из stdin (не попадает в историю)
 //   pnpm admin:reset-password <email> <пароль>          задать явно (НЕ рекомендуется — см. ниже)
 //
-// На проде (Raspberry Pi) — обёртка `sudo of-passwd …`, она сама подставит DATABASE_URL
-// из .env.production. Подробности: deploy/pi-status/README.md
+// На Mac работайте в ~/srv/open-finance, загрузив переменные сервера в подоболочке.
+//   ( . deploy/macos/lib.sh && of_load_env && pnpm admin:reset-password --list )
 //
 // ВАЖНО: пароль, переданный аргументом, остаётся в истории оболочки (~/.bash_history)
 // и виден в `ps` любому пользователю системы, пока команда выполняется. Поэтому

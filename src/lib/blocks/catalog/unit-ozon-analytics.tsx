@@ -54,7 +54,7 @@ function parseConfig(raw: unknown): OzonAnalyticsBlockConfig {
 
 function formatRub(value: number): string {
   if (!Number.isFinite(value)) return '—';
-  return Math.round(value).toLocaleString('ru-RU') + ' ₽';
+  return value.toLocaleString('ru-RU', { maximumFractionDigits: 2 }) + ' ₽';
 }
 
 function formatPct(value: number | null): string {
@@ -218,13 +218,11 @@ function RenderOzonAnalytics({ instance, onConfigChange }: BlockRenderProps) {
   }, [periodPreset, customFrom, customTo]);
 
   const extendedTotals = useMemo(() => {
-    let totalCostRub = 0;
     let stockTotal = 0;
     let qtyDelivered = 0;
     let buyoutSum = 0;
     let buyoutCount = 0;
     for (const r of rows) {
-      totalCostRub += r.costRub * r.qtyDelivered;
       stockTotal += r.stockMarketplace + r.stockOwn;
       qtyDelivered += r.qtyDelivered;
       if (r.buyoutPct !== null) {
@@ -232,10 +230,7 @@ function RenderOzonAnalytics({ instance, onConfigChange }: BlockRenderProps) {
         buyoutCount += 1;
       }
     }
-    const revenueRub = response?.totals.revenueRub ?? 0;
     return {
-      totalCostRub,
-      totalProfitRub: revenueRub - totalCostRub,
       stockTotal,
       qtyDelivered,
       avgBuyoutPct: buyoutCount > 0 ? Math.round((buyoutSum / buyoutCount) * 10) / 10 : null,
@@ -267,8 +262,8 @@ function RenderOzonAnalytics({ instance, onConfigChange }: BlockRenderProps) {
     const rub = (v: number) => Math.round(v).toLocaleString('ru-RU') + ' ₽';
     const t = response.totals;
     const parts = [
-      `Аналитика Ozon за период: выручка ${rub(t.revenueRub)}, реклама ${rub(t.adsRub)}, ` +
-        `ДРР ${t.drrPct?.toFixed(1) ?? '—'}%, прибыль ${rub(extendedTotals.totalProfitRub)}, ` +
+      `Аналитика Ozon за период: оплачено покупателями ${rub(t.revenueRub)}, реклама ${rub(t.adsRub)}, ` +
+        `ДРР ${t.drrPct?.toFixed(1) ?? '—'}%, возвраты ${rub(t.refundsRub)}, прибыль ещё не рассчитана, ` +
         `заказы ${t.delivered}, отмены ${t.cancelled}, возвраты ${t.returned}.`,
       `Товаров ${rows.length}, с продажами ${t.productsWithSales}, остатки на ${rub(totalStockValueRub)}, ` +
         `средний выкуп ${extendedTotals.avgBuyoutPct ?? '—'}%. Средний ДРР по SKU ${avgDrr}%, макс ${maxDrr}%.`,
@@ -282,12 +277,14 @@ function RenderOzonAnalytics({ instance, onConfigChange }: BlockRenderProps) {
   }, [response, rows.length, extendedTotals, top1, avgDrr, maxDrr, totalStockValueRub]);
 
   useBlockValuePublisher(instance.id, {
-    value: (response?.totals.revenueRub ?? 0) * 100,
-    revenue: (response?.totals.revenueRub ?? 0) * 100,
+    value: response?.coverage.days ? Math.round(response.totals.revenueRub * 100) : null,
+    revenue: response?.coverage.days ? Math.round(response.totals.revenueRub * 100) : null,
     ads: (response?.totals.adsRub ?? 0) * 100,
-    totalCostRub: extendedTotals.totalCostRub * 100,
-    totalProfitRub: extendedTotals.totalProfitRub * 100,
-    drr: response?.totals.drrPct ?? 0,
+    totalCostRub: null,
+    totalProfitRub: null,
+    soldUnits: response?.coverage.days ? response.totals.soldUnits : null,
+    refundsRub: response?.coverage.days ? Math.round(response.totals.refundsRub * 100) : null,
+    drr: response?.totals.drrPct ?? null,
     orders: response?.totals.delivered ?? 0,
     cancelled: response?.totals.cancelled ?? 0,
     returned: response?.totals.returned ?? 0,
@@ -307,13 +304,13 @@ function RenderOzonAnalytics({ instance, onConfigChange }: BlockRenderProps) {
     totalStockValueRub: totalStockValueRub * 100,
     label: instance.appearance?.title ?? config.title,
     __money:
-      'value,revenue,ads,totalCostRub,totalProfitRub,' +
+      'value,revenue,ads,refundsRub,totalCostRub,totalProfitRub,' +
       'top1Revenue,top1Ads,totalStockValueRub',
     __labels:
-      'value=Выручка / период,revenue=Выручка / период,ads=Реклама / период,' +
-      'totalCostRub=Себестоимость проданного,totalProfitRub=Прибыль (выручка−себест),' +
-      'drr=ДРР %,orders=Заказы доставлено,cancelled=Заказы отменено,' +
-      'returned=Заказы возврат,qtyDelivered=Штук доставлено,' +
+      'value=Оплаты покупателей,revenue=Оплаты покупателей,ads=Реклама / период,' +
+      'soldUnits=Продано (шт.),refundsRub=Возвраты покупателям,totalCostRub=Себестоимость проданного,totalProfitRub=Прибыль (расчёт не подключён),' +
+      'drr=ДРР %,orders=Активные заказы,cancelled=Заказы отменено,' +
+      'returned=Заказы возврат,qtyDelivered=Товаров в заказах,' +
       'productsWithSales=Товары с продажами,rowsCount=Всего товаров,' +
       'stockTotal=Остатки (шт),avgBuyoutPct=Средний выкуп %,' +
       'top1Revenue=Выручка топ-1 SKU,top1Article=Артикул топ-1 SKU,' +
@@ -346,12 +343,16 @@ function RenderOzonAnalytics({ instance, onConfigChange }: BlockRenderProps) {
             return row.name;
           case 'sku':
             return row.sku ?? '';
+          case 'sellerPriceRub':
+          case 'soldUnits':
+          case 'refundsRub':
+            return row[col.key];
           case 'priceRub':
-            return row.priceRub;
+            return row.soldUnits ? row.priceRub : '';
           case 'costRub':
-            return row.costRub;
+            return row.costRub || '';
           case 'marginRub':
-            return row.priceRub - row.costRub;
+            return row.soldUnits && row.costRub > 0 ? row.priceRub - row.costRub : '';
           case 'delivered':
             return row.delivered;
           case 'deliveredFbo':
@@ -397,7 +398,7 @@ function RenderOzonAnalytics({ instance, onConfigChange }: BlockRenderProps) {
           case 'cpm':
             return row.views > 0 ? +((row.adsRub / row.views) * 1000).toFixed(2) : '';
           case 'salesPerDay':
-            return periodDays > 0 ? +(row.qtyDelivered / periodDays).toFixed(1) : '';
+            return periodDays > 0 ? +(row.soldUnits / periodDays).toFixed(1) : '';
           case 'salesShare':
             return totalRev > 0 ? +((row.revenueRub / totalRev) * 100).toFixed(1) : '';
           default:
@@ -416,7 +417,7 @@ function RenderOzonAnalytics({ instance, onConfigChange }: BlockRenderProps) {
 
   return (
     <>
-    <Card className="flex h-full flex-col overflow-hidden p-0">
+    <Card className="flex h-full flex-col overflow-y-auto p-0">
       {/* Header: period + refresh + export */}
       <div className="flex flex-wrap items-center gap-2 border-b border-border/40 px-3 py-2">
         <div className="flex flex-wrap items-center gap-1">
@@ -549,8 +550,13 @@ function RenderOzonAnalytics({ instance, onConfigChange }: BlockRenderProps) {
       {/* Totals header */}
       {response && (
         <>
-          <div className="grid grid-cols-2 gap-px border-b border-border/40 bg-border/40 sm:grid-cols-5">
-            <Totals label="Выручка" value={formatRub(response.totals.revenueRub)} />
+          <div className="grid grid-cols-2 gap-px border-b border-border/40 bg-border/40 md:grid-cols-3 xl:grid-cols-6">
+            <Totals label="Оплачено покупателями" value={response.coverage.days ? formatRub(response.totals.revenueRub) : '—'}
+              subtitle={response.totals.averagePriceRub === null ? undefined : `${response.totals.soldUnits.toLocaleString('ru-RU')} шт. · ${formatRub(response.totals.averagePriceRub)} за шт.`}
+              subtitleTitle="Оплаченная стоимость всех позиций с учётом скидок до вычета возвратов." />
+            <Totals label="После возвратов" value={response.coverage.days ? formatRub(response.totals.afterRefundsRub) : '—'}
+              subtitle={response.coverage.days ? `Возвраты ${formatRub(response.totals.refundsRub)}` : undefined}
+              subtitleTitle="Оплаты минус суммы возвратов по датам начислений. Расходы ещё не вычтены." />
             <Totals
               label="Реклама"
               value={formatRub(response.totals.adsRub)}
@@ -581,18 +587,33 @@ CPC/CPO — breakdown per-SKU/CPO (может не суммироваться в
                   ? `FBO: ${response.totals.deliveredFbo.toLocaleString('ru-RU')} · FBS: ${response.totals.deliveredFbs.toLocaleString('ru-RU')}`
                   : undefined
               }
-              subtitleTitle="FBO — со склада Ozon. FBS — со склада продавца. Сумма может быть меньше «Заказы» если ozon_orders ещё не синхронизированы."
+              subtitleTitle="FBO — со склада Ozon. FBS — со склада продавца. Учитываются активные отправления по каждому товару."
             />
             <Totals label="Товары с продажами" value={`${response.totals.productsWithSales} / ${rows.length}`} />
+          </div>
+          <div className="border-b border-border/50 bg-muted/25 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+            Оплаты и возвраты по дате начисления Ozon. Заказы по дате оформления, включая товары в пути. ДРР рассчитана от оплат до возвратов.
+            {response.period.toDateExclusive > resolvePeriod('today', null, null).msc.fromDate && (
+              <span className="ml-1">Данные за сегодня ещё обновляются.</span>
+            )}
+            {response.coverage.days < response.coverage.requested && (
+              <span className="ml-1 font-medium text-amber-700 dark:text-amber-400">
+                {response.coverage.days === 0 ? 'Нет начислений за выбранный период.' :
+                  `Дней с начислениями — ${response.coverage.days} из ${response.coverage.requested}. Итоги могут быть неполными.`}
+              </span>
+            )}
+            {response.coverage.rejected > 0 && <span className="ml-1">Позиций без подтверждённой цены в рублях — {response.coverage.rejected}. Они исключены.</span>}
+            {response.coverage.unmatched > 0 && <span className="ml-1">SKU без однозначной привязки — {response.coverage.unmatched}. Они включены только в сводку.</span>}
+            {response.coverage.missingCosts > 0 && <span className="ml-1">Проданных SKU без себестоимости — {response.coverage.missingCosts}. Прибыль пока не рассчитана.</span>}
           </div>
           {/* Source badges: оставлены только actionable warnings.
               «Расхождение expense vs CPC+CPO» и «Эталон Performance API» переехали
               в tooltip subtitle блока Реклама — не мешают сканированию таблицы. */}
           {response.ordersSource === 'orders-fallback' && (
             <div className="flex flex-wrap items-center gap-1.5 border-b border-border/40 bg-amber-50 px-3 py-1 text-[10px] text-amber-700 dark:bg-amber-950/30 dark:text-amber-300">
-              <span className="font-medium">Аналитика из postings (legacy).</span>
+              <span className="font-medium">Отмены и возвраты взяты из статусов отправлений.</span>
               <span className="text-amber-700/80 dark:text-amber-400/70">
-                Запустите sync «Аналитика продаж (Seller API)» в настройках для точных цифр как в Seller-кабинете Ozon.
+                Количество в заказах может отличаться от числа товаров, по которым уже прошли начисления.
               </span>
             </div>
           )}
@@ -645,7 +666,7 @@ CPC/CPO — breakdown per-SKU/CPO (может не суммироваться в
       )}
 
       {/* Filter chips */}
-      <div className="flex flex-wrap items-center gap-1 border-b border-border/40 px-3 py-1.5">
+      <div className="flex shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-border/40 px-3 py-1.5 md:flex-wrap">
         {ANALYTICS_FILTERS.map((f) => {
           const active = activeFilter === f.id;
           const count = applyAnalyticsFilter(rows, f.id).length;
@@ -677,8 +698,8 @@ CPC/CPO — breakdown per-SKU/CPO (может не суммироваться в
       </div>
 
       {/* Body. overflow-auto на flex-child — нужно для scroll внутри таблицы.
-          min-h-0 обязательно, иначе flex-1 даёт min-height: auto и body вылезает. */}
-      <div className="min-h-0 flex-1 overflow-auto">
+          Оставляем место для заголовков и двух строк даже в невысоком блоке. */}
+      <div className="min-h-36 flex-1 overflow-auto">
         {error ? (
           <div className="flex h-full items-center justify-center p-4 text-center text-[12px] text-muted-foreground">
             {error}
@@ -690,6 +711,8 @@ CPC/CPO — breakdown per-SKU/CPO (может не суммироваться в
         ) : (
           <OzonAnalyticsTable
             rows={filteredRows}
+            hasPaymentsData={Boolean(response?.coverage.days)}
+            hasDrrData={response?.totals.drrPct != null}
             enabledColumns={config.visibleColumns}
             pinnedColumns={config.pinnedColumns}
             onReorderColumns={handleReorderColumns}
@@ -736,7 +759,7 @@ function Totals({
   subtitleTitle?: string;
 }) {
   return (
-    <div className="bg-card p-2">
+    <div className="min-w-0 bg-card p-2 [overflow-wrap:anywhere]">
       <div className="text-[10px] uppercase tracking-wider text-muted-foreground">{label}</div>
       <div
         className={
@@ -772,12 +795,12 @@ export const UnitOzonAnalyticsBlock: BlockDef = {
   type: 'unit.ozon-analytics',
   displayName: 'Ozon · Аналитика',
   description:
-    'Таблица per-product: выручка, заказы, реклама, ДРР, остатки за выбранный период. Read-only, обновляется автоматически.',
+    'Оплаты по цене покупателя, возвраты, заказы, реклама, ДРР и остатки по товарам за выбранный период.',
   category: 'tables',
   icon: BarChart3,
   defaultSize: { w: 12, h: 10 },
   minSize: { w: 6, h: 5 },
-  minContentSize: { w: 480, h: 240 },
+  minContentSize: { w: 270, h: 240 },
   pages: ['unit-economics-ozon-multi', '*'],
   configSchema: OzonAnalyticsBlockConfigSchema,
   defaultConfig: () => OzonAnalyticsBlockConfigSchema.parse({}),

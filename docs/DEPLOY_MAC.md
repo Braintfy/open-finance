@@ -2,7 +2,7 @@
 
 > **Единственная точка правды о проде** (с 2026-12-09, v0.59.0). Описывает то, что реально работает на сервере; при расхождении с живым сервером — правится этот файл.
 > Рутина обновления — скил `.claude/skills/of-deploy-mac/SKILL.md`; скрипты — `deploy/macos/` (обзор — `deploy/macos/README.md`).
-> Секретов здесь нет: пароли и ключи — в `SERVER.local.md` в прод-каталоге (вне git, маска `*.local.md`). Прежние паспорта: `docs/SERVER.md` (Raspberry Pi, выключен).
+> Секретов здесь нет: пароли и ключи — в `SERVER.local.md` в прод-каталоге (вне git, маска `*.local.md`).
 
 ## 0. Состояние на 2026-12-20
 
@@ -147,7 +147,7 @@ bash ~/srv/open-finance/deploy/macos/import-on-mac.sh ~/of-transfer/<метка>
 1. Если база с ПК отстаёт по миграциям, скрипт это напишет — `bash deploy/macos/deploy.sh --migrate` после «да» владельца.
 2. Вход — учётками с ПК (администратор свежей установки заменён).
 3. Удалить пакет на обеих машинах (`~/of-transfer/<метка>` и `.local\mac-transfer\<метка>`) — в нём секреты.
-4. Синк Ozon на Pi (если Pi включат) и на ПК не запускать: два синка одного магазина делят лимит API. База на ПК с этого момента — копия.
+4. Запускайте синхронизацию Ozon только на Mac. Другие копии приложения расходуют тот же лимит запросов магазина.
 5. Порция 0 слоя метрик (`docs/METRICS_LAYER_DESIGN.md` §11) — диагностика на живой базе.
 
 Сервер без `.env.production` (новый Mac, режим Homebrew) — `--url https://<адрес>` вместо `--replace-empty-prod`; в режиме Docker файл нужен заранее (пароль контейнера).
@@ -190,7 +190,7 @@ Caddy (`caddy:2-alpine`) выпускает сертификат на `of-server
 
 ## 8. Синк Ozon
 
-Раз в сутки после 05:00 МСК: launchd будит `of-run.sh ozon-sync` каждый час в :45; отметка `~/.openfinance/ozon-sync.last`; `--take-over-stale`, таймаут 1 час, `nice 10` — как на Pi. Код 2 (не запустился) — повтор через час. Логика и коды — `deploy/ozon-sync/README.md`.
+Раз в сутки после 05:00 МСК: launchd будит `of-run.sh ozon-sync` каждый час в :45; отметка `~/.openfinance/ozon-sync.last`; `--take-over-stale`, таймаут 1 час, `nice 10`. Код 2 (не запустился) — повтор через час. Логика и коды — `deploy/ozon-sync/README.md`.
 ```bash
 bash deploy/macos/of-run.sh ozon-sync --now              # сейчас, без проверки времени
 bash deploy/macos/of-run.sh ozon-sync --now --dry-run    # план без записи

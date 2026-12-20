@@ -3,19 +3,19 @@
 # Установка и разбор полётов — deploy/ozon-sync/README.md
 [Unit]
 Description=Open Finance — ежедневная синхронизация Ozon
-Documentation=file:/home/firay/open-finance/deploy/ozon-sync/README.md
+Documentation=file:/opt/open-finance/deploy/ozon-sync/README.md
 # Нужны сеть (Ozon API) и Postgres, который живёт в Docker.
 After=network-online.target docker.service open-finance.service
 Wants=network-online.target
 # Без креды-файла запускаться бессмысленно: скрипт всё равно выйдет с кодом 2.
-ConditionPathExists=/home/firay/open-finance/.env.production
+ConditionPathExists=/opt/open-finance/.env.production
 
 [Service]
 Type=oneshot
-User=firay
-Group=firay
-WorkingDirectory=/home/firay/open-finance
-EnvironmentFile=/home/firay/open-finance/.env.production
+User=openfinance
+Group=openfinance
+WorkingDirectory=/opt/open-finance
+EnvironmentFile=/opt/open-finance/.env.production
 # После EnvironmentFile — значит, побеждает это значение. Нужно, чтобы Drizzle
 # не сыпал в журнал полный текст каждого SQL (logger включается в development).
 Environment=NODE_ENV=production
@@ -29,7 +29,7 @@ ExecStart=/usr/bin/pnpm tsx scripts/sync-ozon-daily.ts --take-over-stale
 # Полный синк одного магазина — минуты. Час с запасом: если процесс завис на
 # сетевом вызове, systemd его прибьёт, а следующий запуск подберёт брошенный job.
 TimeoutStartSec=3600
-# Фон не должен мешать веб-процессу на той же плате.
+# Фон не должен мешать веб-процессу на том же сервере.
 Nice=10
 IOSchedulingClass=idle
 StandardOutput=journal
@@ -39,4 +39,4 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 
 # [Install] намеренно нет: сервис запускается таймером. С WantedBy=multi-user.target
-# он бы отрабатывал ещё и при каждой загрузке платы.
+# он бы отрабатывал ещё и при каждой загрузке сервера.

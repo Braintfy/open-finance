@@ -158,7 +158,7 @@ export function ChartShell({
 
   return (
     <div style={wrapperStyle}>
-      <ResponsiveContainer width="100%" height="100%">
+      <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 480, height: fillParent ? 240 : height }}>
         <ChartCmp data={merged} margin={chartMargin}>
           {isRich && (
             <defs>

@@ -1,5 +1,5 @@
 // PURPOSE: Блок «Ozon · KPI» — 4-6 StatCard в горизонтальной сетке
-// (Выручка/Заказы/Расход/ДРР/AOV/CPO). Поддерживает delta vs прошлый период
+// (Оплаты/Продано, шт./Расход/ДРР/AOV/CPO). Поддерживает delta vs прошлый период
 // и мини-sparkline.
 
 'use client';
@@ -15,7 +15,6 @@ import { StatCard } from '@/components/blocks/stat-card';
 import { useReportBlockLoading } from '@/components/blocks/use-block-loading';
 import {
   PeriodPicker,
-  resolvePeriod,
   resolveOzonPeriod,
   ozonPeriodToSearchParams,
   describePeriod,
@@ -213,6 +212,7 @@ function RenderOzonKpi({ instance, onConfigChange }: BlockRenderProps) {
       }
     } catch (e) {
       if (!mountedRef.current) return;
+      setData(null);
       setError(e instanceof Error ? e.message : 'Failed');
     } finally {
       if (mountedRef.current) setLoading(false);
@@ -226,6 +226,12 @@ function RenderOzonKpi({ instance, onConfigChange }: BlockRenderProps) {
 
   useOzonSyncListener(fetchData);
 
+  const hasSales = Boolean(data?.coverage.days);
+  const hasAds = Boolean(data && data.adsSource !== 'none');
+  const hasPreviousAds = Boolean(data && data.previousAdsSource !== 'none');
+  const complete = data && data.coverage.days === data.coverage.requested && data.coverage.rejected === 0;
+  const comparable = complete && data.previousCoverage.days === data.previousCoverage.requested &&
+    data.previousCoverage.rejected === 0;
   const sparklineRevenue = useMemo(
     () => (data?.byDay ?? []).map((d) => d.revenueRub),
     [data],
@@ -235,14 +241,12 @@ function RenderOzonKpi({ instance, onConfigChange }: BlockRenderProps) {
     [data],
   );
   const sparklineAds = useMemo(() => (data?.byDay ?? []).map((d) => d.adsRub), [data]);
-  // ДРР % считается per-day из тех же byDay — без revenue % смысла нет (0).
-  const sparklineDrr = useMemo(
-    () =>
-      (data?.byDay ?? []).map((d) =>
-        d.revenueRub > 0 ? (d.adsRub / d.revenueRub) * 100 : 0,
-      ),
-    [data],
-  );
+  // ДРР без оплат не определён. Пропускаем весь мини-график при разрывах.
+  const sparklineDrr = useMemo(() => {
+    const days = data?.byDay ?? [];
+    return days.some((d) => d.revenueRub <= 0) ? [] :
+      days.map((d) => (d.adsRub / d.revenueRub) * 100);
+  }, [data]);
   // Подписи к точкам спарклайна: «15 мая», «16 мая», …
   const sparklineDates = useMemo(
     () =>
@@ -273,48 +277,42 @@ function RenderOzonKpi({ instance, onConfigChange }: BlockRenderProps) {
 
   // Богатый текстовый контекст для «AI Анализ раздела» (конвенция __aiContext).
   const aiContext = useMemo(() => {
-    if (!data) return null;
-    const rub = (v: number) => Math.round(v).toLocaleString('ru-RU') + ' ₽';
-    const sign = (n: number) => (n >= 0 ? '+' : '') + n + '%';
-    return (
-      `KPI Ozon за период: выручка ${rub(currRevenue)} (${sign(deltaRevenuePct)} к прошлому), ` +
-      `заказы ${currOrders} (${sign(deltaOrdersPct)}), реклама ${rub(currAds)} (${sign(deltaAdsPct)}), ` +
-      `ДРР ${data.current.drrPct?.toFixed(1) ?? '—'}%, ` +
-      `средний чек ${data.current.aovRub ? rub(data.current.aovRub) : '—'}, ` +
-      `CPO ${data.current.cpoRub ? rub(data.current.cpoRub) : '—'}.`
-    );
-  }, [data, currRevenue, currOrders, currAds, deltaRevenuePct, deltaOrdersPct, deltaAdsPct]);
+    if (!data || !complete) return null;
+    return `Оплаты покупателей до вычета возвратов ${currRevenue} ₽, продано ${currOrders} шт., ` +
+      `средняя цена ${data.current.aovRub ?? '—'} ₽, реклама ${hasAds ? currAds : '—'} ₽, ` +
+      `ДРР ${data.current.drrPct?.toFixed(1) ?? '—'}%.`;
+  }, [data, complete, currRevenue, currOrders, currAds, hasAds]);
 
   useBlockValuePublisher(instance.id, {
     // Money fields published in KOPECKS (× 100) — global convention.
     // StatCard displays use rubles directly from data (not from this publisher).
-    value: currRevenue * 100,
-    revenue: currRevenue * 100,
-    orders: currOrders,
-    ads: currAds * 100,
-    drr: data?.current.drrPct ?? 0,
-    aov: (data?.current.aovRub ?? 0) * 100,
-    cpo: (data?.current.cpoRub ?? 0) * 100,
-    revenuePrev: prevRevenue * 100,
-    ordersPrev: prevOrders,
-    adsPrev: prevAds * 100,
-    deltaRevenuePct,
-    deltaOrdersPct,
-    deltaAdsPct,
-    __spark: serializeSpark(sparklineRevenue),
+    value: hasSales ? Math.round(currRevenue * 100) : null,
+    revenue: hasSales ? Math.round(currRevenue * 100) : null,
+    orders: hasSales ? currOrders : null,
+    ads: hasAds ? Math.round(currAds * 100) : null,
+    drr: data?.current.drrPct ?? null,
+    aov: data?.current.aovRub != null ? Math.round(data.current.aovRub * 100) : null,
+    cpo: data?.current.cpoRub != null ? Math.round(data.current.cpoRub * 100) : null,
+    revenuePrev: data?.previousCoverage.days ? Math.round(prevRevenue * 100) : null,
+    ordersPrev: data?.previousCoverage.days ? prevOrders : null,
+    adsPrev: hasPreviousAds ? Math.round(prevAds * 100) : null,
+    deltaRevenuePct: comparable && prevRevenue > 0 ? deltaRevenuePct : null,
+    deltaOrdersPct: comparable && prevOrders > 0 ? deltaOrdersPct : null,
+    deltaAdsPct: hasAds && hasPreviousAds && prevAds > 0 ? deltaAdsPct : null,
+    __spark: complete ? serializeSpark(sparklineRevenue) : null,
     __labels:
-      'value=Выручка / период,revenue=Выручка / период,orders=Заказы / период,' +
-      'ads=Расход на рекламу,drr=ДРР %,aov=Средний чек,cpo=Средний CPO,' +
-      'revenuePrev=Выручка / прошлый период,ordersPrev=Заказы / прошлый период,' +
-      'adsPrev=Реклама / прошлый период,deltaRevenuePct=Δ Выручка %,' +
-      'deltaOrdersPct=Δ Заказы %,deltaAdsPct=Δ Реклама %',
+      'value=Оплаты / период,revenue=Оплаты / период,orders=Продано шт. / период,' +
+      'ads=Расход на рекламу,drr=ДРР %,aov=Средняя цена,cpo=Реклама на шт.,' +
+      'revenuePrev=Оплаты / прошлый период,ordersPrev=Продано шт. / прошлый период,' +
+      'adsPrev=Реклама / прошлый период,deltaRevenuePct=Δ Оплаты %,' +
+      'deltaOrdersPct=Δ Продано шт. %,deltaAdsPct=Δ Реклама %',
     __money: 'value,revenue,ads,aov,cpo,revenuePrev,adsPrev',
     __periodKey: formatPeriodKey(period),
     __aiContext: aiContext,
   });
 
   return (
-    <Card className="flex h-full flex-col overflow-hidden p-3">
+    <Card className="flex h-full flex-col overflow-auto p-3">
       <div className="mb-2 flex flex-wrap items-center gap-2">
         <PeriodPicker
           value={{ preset: period.preset as PeriodPreset, customFrom: period.customFrom, customTo: period.customTo }}
@@ -356,13 +354,11 @@ function RenderOzonKpi({ instance, onConfigChange }: BlockRenderProps) {
             triggerClassName="h-6 min-w-[8rem] max-w-[11rem]"
           />
         </div>
-        {data?.ordersSource === 'orders-fallback' && (
-          <span
-            className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-950 dark:text-amber-300"
-            title="Цифры считаются по postings (legacy). Запустите sync «Аналитика продаж (Seller API)» — без него возможно расхождение с кабинетом Ozon на 20-60%."
-          >
-            <AlertTriangle className="h-2.5 w-2.5" />
-            Postings (legacy)
+        {data && (!complete || !comparable) && (
+          <span className="text-[10px] text-amber-700 dark:text-amber-300"
+            title="Если начисления загружены не полностью, сравнение скрыто. Запустите синхронизацию.">
+            {!complete ? `Дней с начислениями ${data.coverage.days}/${data.coverage.requested}` : 'Неполный период сравнения'}
+            {data.coverage.rejected > 0 && ` · пропущено строк ${data.coverage.rejected}`}
           </span>
         )}
         {/* Badge источника рекламных данных. Помогает быстро понять,
@@ -424,24 +420,25 @@ function RenderOzonKpi({ instance, onConfigChange }: BlockRenderProps) {
         <div className="grid flex-1 grid-cols-2 gap-2 md:grid-cols-3 lg:grid-cols-4">
           {config.visibleCards.revenue && (
             <StatCard
-              label="Выручка"
-              value={data?.current.revenueRub ?? 0}
+              label="Оплаты"
+              value={hasSales ? currRevenue : '—'}
+              hint={hasSales ? 'До вычета возвратов' : 'Нет начислений'}
               format="rub"
               delta={
-                data && {
+                data && comparable && data.previous.revenueRub > 0 ? {
                   value: deltaPercent(data.current.revenueRub, data.previous.revenueRub),
                   label: `vs ${data.compareLabel}`,
                   tooltip: buildDeltaTooltip(
-                    'Выручка',
+                    'Оплаты',
                     data.current.revenueRub,
                     data.previous.revenueRub,
                     data.compareLabel,
                     'rub',
                   ),
                   goodDirection: 'up',
-                }
+                } : null
               }
-              sparkline={sparklineRevenue.length > 1 ? sparklineRevenue : null}
+              sparkline={complete && sparklineRevenue.length > 1 ? sparklineRevenue : null}
               sparklineLabels={hasSparklineDates ? sparklineDates : null}
               accent="emerald"
               loading={loading && !data}
@@ -449,24 +446,24 @@ function RenderOzonKpi({ instance, onConfigChange }: BlockRenderProps) {
           )}
           {config.visibleCards.orders && (
             <StatCard
-              label="Заказы"
-              value={data?.current.orders ?? 0}
+              label="Продано, шт."
+              value={hasSales ? currOrders : '—'}
               format="int"
               delta={
-                data && {
+                data && comparable && data.previous.orders > 0 ? {
                   value: deltaPercent(data.current.orders, data.previous.orders),
                   label: `vs ${data.compareLabel}`,
                   tooltip: buildDeltaTooltip(
-                    'Заказы',
+                    'Продано, шт.',
                     data.current.orders,
                     data.previous.orders,
                     data.compareLabel,
                     'int',
                   ),
                   goodDirection: 'up',
-                }
+                } : null
               }
-              sparkline={sparklineOrders.length > 1 ? sparklineOrders : null}
+              sparkline={complete && sparklineOrders.length > 1 ? sparklineOrders : null}
               sparklineLabels={hasSparklineDates ? sparklineDates : null}
               accent="sky"
               loading={loading && !data}
@@ -475,10 +472,10 @@ function RenderOzonKpi({ instance, onConfigChange }: BlockRenderProps) {
           {config.visibleCards.ads && (
             <StatCard
               label="Расход на рекламу"
-              value={data?.current.adsRub ?? 0}
+              value={hasAds ? currAds : '—'}
               format="rub"
               delta={
-                data && {
+                data && hasAds && hasPreviousAds && data.previous.adsRub > 0 ? {
                   value: deltaPercent(data.current.adsRub, data.previous.adsRub),
                   label: `vs ${data.compareLabel}`,
                   tooltip: buildDeltaTooltip(
@@ -489,14 +486,13 @@ function RenderOzonKpi({ instance, onConfigChange }: BlockRenderProps) {
                     'rub',
                   ),
                   goodDirection: 'down',
-                }
+                } : null
               }
-              sparkline={sparklineAds.length > 1 ? sparklineAds : null}
+              sparkline={complete && hasAds && sparklineAds.length > 1 ? sparklineAds : null}
               sparklineLabels={hasSparklineDates ? sparklineDates : null}
               hint={
-                data?.current.cpoRub != null
-                  ? `Средний CPO: ${Math.round(data.current.cpoRub)} ₽ · CPC + CPO`
-                  : 'CPC/CPM (per-SKU) + CPO (агрегат)'
+                !hasAds ? 'Нет данных о рекламе' : data?.current.cpoRub != null
+                  ? `${Math.round(data.current.cpoRub)} ₽ на проданную единицу` : undefined
               }
               accent="rose"
               loading={loading && !data}
@@ -505,7 +501,7 @@ function RenderOzonKpi({ instance, onConfigChange }: BlockRenderProps) {
           {config.visibleCards.drr && (
             <StatCard
               label="ДРР"
-              value={data?.current.drrPct ?? 0}
+              value={data?.current.drrPct ?? '—'}
               format="pct"
               tone={
                 data?.current.drrPct !== null &&
@@ -532,7 +528,7 @@ function RenderOzonKpi({ instance, onConfigChange }: BlockRenderProps) {
                   : null
               }
               hint="Цель: ≤ 20%"
-              sparkline={sparklineDrr.length > 1 ? sparklineDrr : null}
+              sparkline={complete && hasAds && sparklineDrr.length > 1 ? sparklineDrr : null}
               sparklineLabels={hasSparklineDates ? sparklineDates : null}
               accent="amber"
               loading={loading && !data}
@@ -540,16 +536,16 @@ function RenderOzonKpi({ instance, onConfigChange }: BlockRenderProps) {
           )}
           {config.visibleCards.aov && (
             <StatCard
-              label="Средний чек"
-              value={data?.current.aovRub ?? 0}
+              label="Средняя цена"
+              value={data?.current.aovRub ?? '—'}
               format="rub"
               delta={
-                data && data.current.aovRub !== null && data.previous.aovRub !== null
+                data && comparable && data.current.aovRub !== null && data.previous.aovRub !== null && data.previous.aovRub > 0
                   ? {
                       value: deltaPercent(data.current.aovRub, data.previous.aovRub),
                       label: `vs ${data.compareLabel}`,
                       tooltip: buildDeltaTooltip(
-                        'Средний чек',
+                        'Средняя цена',
                         data.current.aovRub,
                         data.previous.aovRub,
                         data.compareLabel,
@@ -565,16 +561,16 @@ function RenderOzonKpi({ instance, onConfigChange }: BlockRenderProps) {
           )}
           {config.visibleCards.cpo && (
             <StatCard
-              label="Средний CPO"
-              value={data?.current.cpoRub ?? 0}
+              label="Реклама на шт."
+              value={data?.current.cpoRub ?? '—'}
               format="rub"
               delta={
-                data && data.current.cpoRub !== null && data.previous.cpoRub !== null
+                data && comparable && data.current.cpoRub !== null && data.previous.cpoRub !== null && data.previous.cpoRub > 0
                   ? {
                       value: deltaPercent(data.current.cpoRub, data.previous.cpoRub),
                       label: `vs ${data.compareLabel}`,
                       tooltip: buildDeltaTooltip(
-                        'Средний CPO',
+                        'Реклама на шт.',
                         data.current.cpoRub,
                         data.previous.cpoRub,
                         data.compareLabel,
@@ -646,8 +642,8 @@ function SettingsForm({ config, onChange }: BlockSettingsFormProps) {
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               {(
                 [
-                  ['revenue', 'Выручка'],
-                  ['orders', 'Заказы'],
+                  ['revenue', 'Оплаты'],
+                  ['orders', 'Продано, шт.'],
                   ['ads', 'Расход'],
                   ['drr', 'ДРР'],
                 ] as const
@@ -676,8 +672,8 @@ function SettingsForm({ config, onChange }: BlockSettingsFormProps) {
             <div className="grid grid-cols-2 gap-2">
               {(
                 [
-                  ['aov', 'Средний чек'],
-                  ['cpo', 'Средний CPO'],
+                  ['aov', 'Средняя цена'],
+                  ['cpo', 'Реклама на шт.'],
                 ] as const
               ).map(([key, label]) => (
                 <label
@@ -712,7 +708,7 @@ export const UnitOzonKpiBlock: BlockDef = {
   type: 'unit.ozon-kpi',
   displayName: 'Ozon · KPI',
   description:
-    'Ключевые метрики Ozon: выручка, заказы, реклама, ДРР, AOV, CPO. Сравнение с предыдущим периодом + sparkline.',
+    'Оплаты и продажи по дате начисления, средняя цена за единицу, реклама и ДРР.',
   category: 'stats',
   icon: Activity,
   defaultSize: { w: 12, h: 4 },

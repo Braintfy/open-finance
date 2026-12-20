@@ -1,7 +1,7 @@
 # MEMORY.md — Open Finance
 
 > Handoff проекта. Читается **вторым** шагом bootstrap'а (после `START.md`): полный рабочий контекст без reverse-engineering.
-> **Фактический размер: 359 строк / 49,1K символов ≈ 15,6K токенов** (измерено `js-tiktoken`, o200k_base — 2026-12-20). Бюджет по `.claude/skills/of-end-session/SKILL.md`: **`LC_ALL=en_US.UTF-8 wc -m` ≤ 50 000 символов (НЕ `wc -c` — он считает байты, кириллица = 2 байта)** (строки — вторичная метрика, ориентир ≤ 400), **ни одна строка файла > 1100 символов** (сигнал, что запись пора разбивать или архивировать). При превышении — выносить нарративы в `docs/memory-archive/`, а не занижать оценку в шапке.
+> **Фактический размер: 358 строк / 49,1K символов ≈ 15,6K токенов** (измерено `js-tiktoken`, o200k_base — 2026-12-20). Бюджет по `.claude/skills/of-end-session/SKILL.md`: **`LC_ALL=en_US.UTF-8 wc -m` ≤ 50 000 символов (НЕ `wc -c` — он считает байты, кириллица = 2 байта)** (строки — вторичная метрика, ориентир ≤ 400), **ни одна строка файла > 1100 символов** (сигнал, что запись пора разбивать или архивировать). При превышении — выносить нарративы в `docs/memory-archive/`, а не занижать оценку в шапке.
 > Историю и детальные нарративы смотри в `docs/memory-archive/` (индекс — `docs/memory-archive/README.md`; читать **только по запросу**, не на старте).
 
 ## Bootstrap новой сессии (триггер «загрузи контекст Open Finance»)
@@ -115,7 +115,7 @@ docs/memory-archive/      исторические разделы MEMORY.md (п�
 
 ## Агентная обвязка `.claude/`
 
-Карта — `.claude/README.md`; **актуальный состав смотреть через `ls .claude/{skills,agents,workflows}`** (числа и версии здесь НЕ хардкодим). Покрытие скилами: верификация, ритуал конца сессии (**канон** — `of-end-session`), smoke-тесты, новый блок / изменение схемы БД / **применение миграций** / AI-маршрут / AI-tool / колонка Ozon, маршрутизация памяти, **прод-деплой на MacBook-хаб** (`of-deploy-mac`; Pi — legacy `of-deploy-pi`) и **технический гейт публичного запуска** (`of-launch-check`). Сабагенты — доменные `of-*-dev` + read-only `of-code-reviewer`/`of-security-reviewer`. Воркфлоу — `of-test-sweep`, `of-review`, `of-rules-audit`. `settings.json` (permissions + hooks) **активен**; с 2026-11-22 агенту разрешены git add/commit/push, gh, pnpm, docker (deny — force-push, миграции, `.env`); правится только по прямой просьбе владельца. PreToolUse-хук `scripts/claude-rules-hint.sh` — аналог path-scoped правил Cursor (дедуп раз в сессию на домен).
+Карта — `.claude/README.md`; **актуальный состав смотреть через `ls .claude/{skills,agents,workflows}`** (числа и версии здесь НЕ хардкодим). Покрытие скилами: верификация, ритуал конца сессии (**канон** — `of-end-session`), smoke-тесты, новый блок / изменение схемы БД / **применение миграций** / AI-маршрут / AI-tool / колонка Ozon, маршрутизация памяти, **прод-деплой на MacBook-хаб** (`of-deploy-mac`) и **технический гейт публичного запуска** (`of-launch-check`). Сабагенты — доменные `of-*-dev` + read-only `of-code-reviewer`/`of-security-reviewer`. Воркфлоу — `of-test-sweep`, `of-review`, `of-rules-audit`. `settings.json` (permissions + hooks) **активен**; с 2026-11-22 агенту разрешены git add/commit/push, gh, pnpm, docker (deny — force-push, миграции, `.env`); правится только по прямой просьбе владельца. PreToolUse-хук `scripts/claude-rules-hint.sh` — аналог path-scoped правил Cursor (дедуп раз в сессию на домен).
 
 **Инварианты обвязки (не нарушать):**
 - Доменные правила живут ТОЛЬКО в `.cursor/rules/*.mdc` — скилы/агенты на них ссылаются, копии текста правил запрещены (уже было 4 дрейфующих копии до v0.41.0).
@@ -261,7 +261,6 @@ docs/memory-archive/      исторические разделы MEMORY.md (п�
 - **API/UI:** `/api/admin/ai/vpn{,/apply,/subscription,/status}` (super_admin + rate-limit + `aiAuditLog`), карточка `src/app/app/admin/ai/providers/vpn-card.tsx` (режимы «Ссылка | Подписка»). Настройки — `tenants.settings.aiVpn` (ссылка/URL шифрованы; `servers[]` только метаданные). Ссылка наружу НИКОГДА не отдаётся.
 - **Хост-путь:** `deploy/xray/{of-xray-apply.sh,.path,.service,README.md}` — web пишет spool, root-овый path-юнит валидирует и применяет. Инварианты и грабли (TOCTOU, symlink, allowlist, SSRF hex-IPv6, `mktemp --suffix=.json`) — в `.cursor/rules/security.mdc` §VLESS/Xray.
 - **Vision через прокси:** `src/lib/ai/vision/proxy-fetch.ts` для провайдеров с `requiresVpn` (claude/openai); yandex/tesseract/mock — напрямую. Доки: `docs/VPN_FOR_AI.md` (актуален), `deploy/xray/README.md`.
-- **На Pi установлено и проверено сквозным прогоном** (v0.50.0): юниты enabled, spool `firay:firay 0700`, конфиг Xray `root:nogroup 0640`, `status.json → ok/applied`.
 
 ## AI Micro-Agent runtime
 
@@ -289,7 +288,7 @@ docs/memory-archive/      исторические разделы MEMORY.md (п�
 - **Блоки sync UI:** `src/components/unit-economics/{ozon-sync-button,ozon-sync-settings-form,ozon-sync-preview-dialog,ozon-sync-section}.tsx` + `ozon-sync-diff.ts`.
 - **Universal sync dialog:** `src/components/marketplaces/ozon-sync-dialog.tsx` + `ozon-sync-presets.ts` (v0.22.1+).
 - **Global sync indicator:** `src/components/marketplaces/global-sync-indicator.tsx` (mount в `src/app/app/layout.tsx`).
-- **Analytics:** `src/app/api/marketplaces/analytics/ozon/route.ts`, `src/app/api/marketplaces/ozon/{kpi,timeseries,top-ads,abc,campaigns,search-phrases,cluster-stocks-v2}/route.ts`. Все используют MSC `query-period.ts`.
+- **Analytics Ozon.** `src/lib/metrics/ozon-sales{,-query}.ts` → `src/lib/marketplaces/ozon/product-analytics.ts` и API `ozon/{kpi,timeseries,abc}`. Одна `commission.sale_price` за всю позицию, возвраты отдельно. Источник — `total` начисления, дата МСК. `ozon_analytics_daily.revenue_kopecks` не годится для оплат. `getOzonAdsTotals` разбирает расход по магазину и дню, тип по кампании. Привязки прибыли пока `null`. Новый CSV реализации и порядок сверки — `docs/OZON_PROFIT_PLAN.md`.
 - **Ads totals:** `src/lib/marketplaces/ozon/ads-totals.ts` (`getOzonAdsTotals`). Priority: `expense → performance (CPC+CPO) → transactions-heuristic → none`.
 - **Подробности по версиям:** `docs/memory-archive/v0.17.md`, `v0.18.md`.
 
@@ -345,7 +344,7 @@ pnpm tsx scripts/test-<name>.ts         # smoke-тест; список — ls sc
 
 - **Схема БД и миграции — командами пользователю, самому не запускать.** Канон: `.claude/skills/of-db-change/SKILL.md` (схема) и `.claude/skills/of-db-migrate/SKILL.md` (применение, dev/прод, baseline журнала при рассинхроне).
 - Все init-файлы разом: `for f in drizzle/init/*.sql; do docker exec -i openfinance-postgres psql -U openfinance_user -d openfinance_dev < "$f"; done`.
-- **Прод-деплой на Mac `of-server.local`** — канон `.claude/skills/of-deploy-mac/SKILL.md`: `ssh of-server 'bash ~/srv/open-finance/deploy/macos/deploy.sh'` (`--migrate` — только после «да» владельца). Паспорт, SSH-ключи, перенос с ПК — `docs/DEPLOY_MAC.md`. Старый Pi — `of-deploy-pi` (legacy).
+- **Прод-деплой на Mac `of-server.local`** — канон `.claude/skills/of-deploy-mac/SKILL.md`: `ssh of-server 'bash ~/srv/open-finance/deploy/macos/deploy.sh'` (`--migrate` — только после «да» владельца). Паспорт, SSH-ключи, перенос с ПК — `docs/DEPLOY_MAC.md`.
 - Карта «домен → тесты» и прогон всех — `.claude/skills/of-run-tests/SKILL.md`; параллельно — воркфлоу `of-test-sweep`. **Грабля:** `pnpm tsx` в песочнице падает с `EPERM listen` — запускать без sandbox.
 ## Что отложили (канон — `PLAN.md` → «Отложенные задачи»)
 

@@ -107,9 +107,9 @@ src/
 | **Безопасность / секреты / 152-ФЗ** | `docs/SECURITY.md` (**ОБЯЗАТЕЛЬНО** при работе с секретами/сетью/биллингом), `docs/SECURITY_AUDIT.md` (статусы находок I1-I7), `docs/SMARTCAPTCHA.md`. Rules: `security.mdc` auto-loads на соотв. файлы. |
 | **Tenant-изоляция / cross-tenant ревью** | `docs/TENANT_SCOPING.md` (review-gate `requireTenant()`/`requireTenantRoute()` вместо Postgres RLS), `src/lib/auth/guards.ts`, проверка `pnpm check:tenant-isolation`. |
 | **Аналитика / P&L / любая метрика прибыли** | `docs/METRICS_LAYER_DESIGN.md` — единый слой метрик (журнал проводок → дневные факты → формулы). Новые метрики считать только через него, своих формул в блоках и роутах не заводить. |
-| **Сервер: доступ, SSH, бэкап, перенос базы с ПК** | **`docs/DEPLOY_MAC.md`** — единственный паспорт прода (Mac `of-server.local`: Docker Postgres + Caddy, LaunchAgents `local.openfinance.*`, бэкап, SSH-ключи, перенос `export-from-pc.ps1` → `import-on-mac.sh`), секреты — `SERVER.local.md` в прод-каталоге (вне git). Прежний Pi (выключен): `docs/SERVER.md`, `docs/BACKUP_RESTORE.md`. |
+| **Сервер: доступ, SSH, бэкап, перенос базы с ПК** | **`docs/DEPLOY_MAC.md`** — единственный паспорт прода (Mac `of-server.local`: Docker Postgres + Caddy, LaunchAgents `local.openfinance.*`, бэкап, SSH-ключи, перенос `export-from-pc.ps1` → `import-on-mac.sh`), секреты — `SERVER.local.md` в прод-каталоге (вне git). |
 | **Сайты и остатки: единый остаток, запись остатков в Ozon, заказы сайтов** | **`docs/SITES_HUB_ARCHITECTURE.md`** — канон с 2026-11-18: хаб — голова и единственный писатель остатков в маркетплейсы; сайты (ShopA, ShopB) остатки только читают и отдают хабу заказы; служба склада на VPS — пограничная копия. Код сайтов и службы — в их репозиториях (`Braintfy/shopa`, `Braintfy/shopb-site`, служба — `deploy/inventory/`). |
-| **Деплой на прод (Mac `of-server.local`)** | **Канон рутины — скил `of-deploy-mac`**: `git push` → `ssh of-server 'bash ~/srv/open-finance/deploy/macos/deploy.sh'` (гейт миграций → pull → install → build → restart → health; миграции — `--migrate` после «да» владельца). Паспорт, перенос с ПК, установка — `docs/DEPLOY_MAC.md`, скрипты — `deploy/macos/`. Старый Pi (v0.54, legacy) — скил `of-deploy-pi` и `docs/DEPLOY_RPI5.md`. |
+| **Деплой на прод (Mac `of-server.local`)** | **Канон рутины — скил `of-deploy-mac`**: `git push` → `ssh of-server 'bash ~/srv/open-finance/deploy/macos/deploy.sh'` (гейт миграций → pull → install → build → restart → health; миграции — `--migrate` после «да» владельца). Паспорт, перенос с ПК, установка — `docs/DEPLOY_MAC.md`, скрипты — `deploy/macos/`. |
 | **Готовность к публичному запуску** | Скил `of-launch-check` (технический гейт: tenant-изоляция, статусы `docs/SECURITY_AUDIT.md`, реквизиты в `src/lib/legal.ts`, фичефлаги, бэкапы, one-instance). Продуктовая часть запуска — `docs/ROADMAP_V2.md`. |
 | **Tauri / desktop** | `docs/DESKTOP_STRATEGY.md` (выбор стека), `docs/DESKTOP_PLAN.md` (план работ), `docs/LICENSING.md`. |
 | **Локальный AI / Ollama / VPN** | `docs/LOCAL_AI.md`, `docs/VPN_FOR_AI.md`. |
@@ -122,7 +122,7 @@ src/
 | **Верификация / smoke-тесты** | Скилы `.claude/skills/of-verify`, `of-run-tests`; все тесты параллельно — воркфлоу `of-test-sweep`. |
 | **Ревью перед коммитом** | Сабагенты `of-code-reviewer`/`of-security-reviewer` или воркфлоу `of-review` (мультиагентный с верификацией находок). |
 | **Конец сессии (CHANGELOG/MEMORY/handoff)** | **Канон:** `.claude/skills/of-end-session/SKILL.md`. |
-| **Процедуры** | Скилы `of-new-block`, `of-db-change`, `of-db-migrate`, `of-new-ai-route`, `of-new-ai-tool`, `of-ozon-column`, `of-deploy-mac`, `of-deploy-pi` (legacy), `of-launch-check`, `of-memory`. Полная карта — `.claude/README.md`. |
+| **Процедуры** | Скилы `of-new-block`, `of-db-change`, `of-db-migrate`, `of-new-ai-route`, `of-new-ai-tool`, `of-ozon-column`, `of-deploy-mac`, `of-launch-check`, `of-memory`. Полная карта — `.claude/README.md`. |
 
 ## Команды
 

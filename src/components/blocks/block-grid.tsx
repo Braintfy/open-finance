@@ -684,7 +684,7 @@ function BlockGridInner({
     return () => ro.disconnect();
   }, []);
 
-  const layouts = useMemo(() => {
+  const layouts = useMemo((): Record<string, Layout[]> => {
     const lg = blocks.map((b) => ({
       i: b.id,
       x: b.x,
@@ -695,8 +695,28 @@ function BlockGridInner({
       minW: getBlockDef(b.type)?.minSize.w ?? 1,
       minH: getBlockDef(b.type)?.minSize.h ?? 1,
     }));
-    return { lg, md: lg };
-  }, [blocks]);
+    if (pageKey !== 'marketplaces-ozon-dashboard') return { lg, md: lg };
+    // Узкое окно переносит блоки в один столбец. Высота учитывает переносы
+    // фильтров и подписей. Сохранённая раскладка рабочего стола не меняется.
+    const narrow = (cols: number) => {
+      const minRows: Record<string, number> = {
+        'unit.ozon-analytics': cols === COLS.xxs ? 16 : 12,
+        'unit.ozon-kpi': cols === COLS.xxs ? 10 : 9,
+        'unit.ozon-chart': 8,
+        'unit.ozon-abc': 8,
+      };
+      let top = 0;
+      return lg.map((item, index) => ({ item, type: blocks[index].type }))
+        .sort((a, b) => a.item.y - b.item.y || a.item.x - b.item.x)
+        .map(({ item, type }) => {
+          const h = Math.max(item.h, minRows[type] ?? 1);
+          const next = { ...item, x: 0, y: top, w: cols, minW: Math.min(item.minW, cols), h };
+          top += h;
+          return next;
+        });
+    };
+    return { lg, md: lg, xs: narrow(COLS.xs), xxs: narrow(COLS.xxs) };
+  }, [blocks, pageKey]);
 
   function onLayoutChange(layout: Layout[]) {
     // CRITICAL: на узких breakpoint'ах (sm/xs/xxs) RGL авто-генерирует layout
@@ -1000,7 +1020,7 @@ function BlockGridInner({
     <BlockValuesProvider>
       <PageSnapshotPublisher pageKey={pageKey} blocks={blocks} />
       <div className="space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-y-1">
           <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
             {saving && <span>Сохранение…</span>}
           {editMode && (
@@ -1009,7 +1029,7 @@ function BlockGridInner({
             </span>
           )}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
           {/* Период + источник — компактный inline прямо в тулбаре (только в гриде) */}
           {viewMode === 'grid' && showPanel && (
             <PagePeriodHeader showSourceFilter={showSourceFilter} />

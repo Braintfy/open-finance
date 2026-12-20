@@ -165,7 +165,7 @@ export function StatCard({
       </div>
       {sparkline && sparkline.length > 1 && (
         <div className="mt-1.5 h-8 w-full">
-          <ResponsiveContainer width="100%" height="100%">
+          <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 140, height: 32 }}>
             <AreaChart
               data={sparkline.map((v, i) => ({ i, v, label: sparklineLabels?.[i] ?? null }))}
               margin={{ top: 1, right: 0, bottom: 1, left: 0 }}

@@ -10,7 +10,7 @@
 
 ### Что работает сейчас
 
-- **Ozon.** Синхронизация товаров, цен, заказов (FBO и FBS), остатков (в том числе FBS по своим складам), отчёта о реализации, начислений (`/v1/finance/accrual`), рекламы (Performance API) и аналитики. Методы сверены с живым API в ноябре 2026. Ежедневный запуск — `scripts/sync-ozon-daily.ts`, его нужно поставить в планировщик (пример systemd-таймера — `deploy/ozon-sync/`).
+- **Ozon.** Синхронизация товаров, цен, заказов (FBO и FBS), остатков (в том числе FBS по своим складам), отчёта о реализации, начислений (`/v1/finance/accrual`), рекламы (Performance API) и аналитики. Методы сверены с живым API в ноябре 2026. На Mac `launchd` запускает `scripts/sync-ozon-daily.ts` через `deploy/macos/of-run.sh` ежедневно в 05:45 МСК. См. [инструкцию синхронизации](deploy/ozon-sync/README.md).
 - **Аналитика Ozon.** Работает, но расчёты неполные. Прибыль пока считается без части удержаний, а формулы одной метрики местами расходятся. Это известная проблема, она описана в HUB_PLAN (раздел 3).
 - **Калькуляторы юнит-экономики** (Ozon, Яндекс Маркет): комиссии, логистика, налоги, выкуп, актуальные тарифные паки.
 - **Cashflow:** банковские операции и транзакции.
@@ -78,7 +78,7 @@ pnpm dev
 
 Имя пользователя и базы в шаге 5 соответствуют значениям по умолчанию из `docker-compose.yml`. Если вы меняли `POSTGRES_USER` или `POSTGRES_DB`, подставьте свои.
 
-Подробности про миграции и починку журнала: скил `of-db-migrate` (`.claude/skills/of-db-migrate/SKILL.md`) и [docs/DEPLOY_RPI5.md](docs/DEPLOY_RPI5.md).
+Подробности про миграции и починку журнала: скил `of-db-migrate` (`.claude/skills/of-db-migrate/SKILL.md`) и [паспорт сервера на Mac](docs/DEPLOY_MAC.md).
 
 ### Администратор
 
@@ -148,7 +148,7 @@ src/
 drizzle/          # миграции и init-SQL
 scripts/          # CLI: админ, синк, smoke-тесты
 docs/             # документация
-deploy/           # юниты и скрипты сервера: автосинк Ozon, бэкап, VPN для AI (xray), консоль состояния
+deploy/           # развёртывание на Mac, ежедневный синк Ozon, бэкап и утилиты Linux
 ```
 
 Принципы: плоская структура, явные импорты, никакой магии (декораторов, DI). Идентификатор арендатора (`tenant_id`) есть в таблицах и берётся только из сессии, это исторически сложившаяся модель изоляции ([docs/TENANT_SCOPING.md](docs/TENANT_SCOPING.md)).
@@ -163,8 +163,7 @@ deploy/           # юниты и скрипты сервера: автосин�
 | [docs/UNIT_ECONOMICS_TABS.md](docs/UNIT_ECONOMICS_TABS.md) | вкладки юнит-экономики |
 | [docs/MARKETPLACES_OZON_PERFORMANCE.md](docs/MARKETPLACES_OZON_PERFORMANCE.md) | Ozon Performance API |
 | [docs/LOCAL_RUN.md](docs/LOCAL_RUN.md) | локальный запуск на ПК |
-| [docs/DEPLOY_RPI5.md](docs/DEPLOY_RPI5.md) | деплой на Raspberry Pi 5 (прежний сервер) |
-| [docs/BACKUP_RESTORE.md](docs/BACKUP_RESTORE.md) | бэкап и восстановление |
+| [docs/DEPLOY_MAC.md](docs/DEPLOY_MAC.md) | прод-сервер, деплой, резервные копии и восстановление |
 | [docs/SECURITY.md](docs/SECURITY.md) | правила работы с секретами и сетью |
 | [docs/AI_TOOLS.md](docs/AI_TOOLS.md) | реестр AI-инструментов |
 | [docs/PAGE_PERIODS.md](docs/PAGE_PERIODS.md) | система периодов страниц |

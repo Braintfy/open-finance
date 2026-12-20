@@ -2,6 +2,7 @@
 // Все даты — календарные YYYY-MM-DD в Europe/Moscow (как Ozon LK / Performance API).
 // SQL: `date >= fromDate AND date < toDateExclusive`.
 
+import { isIsoDate } from '@/lib/metrics/period';
 import { moscowDateString, shiftIsoDate } from '@/lib/marketplaces/ozon/sync/perf-period';
 
 export type OzonPeriodPreset =
@@ -195,4 +196,15 @@ export function parseOzonPeriodFromRequest(
     };
   }
   return null;
+}
+
+/** Ограничиваем общую выборку сырых начислений во всех потребителях. */
+export function validSalesRequest(
+  period: OzonQueryPeriod | null,
+  accountId: string | null,
+): period is OzonQueryPeriod {
+  if (accountId !== null && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(accountId)) return false;
+  if (!period || !isIsoDate(period.fromDate) || !isIsoDate(period.toDateExclusive)) return false;
+  const days = (Date.parse(period.toDateExclusive) - Date.parse(period.fromDate)) / 86400000;
+  return days >= 1 && days <= 400;
 }

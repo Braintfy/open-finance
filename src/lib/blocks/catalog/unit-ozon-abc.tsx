@@ -1,4 +1,4 @@
-// PURPOSE: Блок «Ozon · ABC-анализ» — распределение выручки по группам A/B/C.
+// PURPOSE: Блок «Ozon · ABC-анализ» — распределение оплат по группам A/B/C.
 
 'use client';
 
@@ -8,13 +8,14 @@ import { Lock, PieChart } from 'lucide-react';
 import { Card } from '@/components/ui/card';
 import {
   PeriodPicker,
-  resolvePeriod,
+  resolveOzonPeriod,
+  ozonPeriodToSearchParams,
   type PeriodPreset,
   type PeriodValue,
 } from '@/components/blocks/period-picker';
 import { useReportBlockLoading } from '@/components/blocks/use-block-loading';
 import { OzonAccountSelector } from '@/components/marketplaces/ozon-account-selector';
-import { useBlockValuePublisher } from '@/lib/blocks/values';
+import { formatPeriodKey, useBlockValuePublisher } from '@/lib/blocks/values';
 import { useBlockPeriod } from '@/lib/blocks/use-block-period';
 import { useOzonSyncListener } from '@/lib/blocks/use-ozon-sync-listener';
 import type {
@@ -91,12 +92,8 @@ function RenderOzonAbc({ instance }: BlockRenderProps) {
     setLoading(true);
     setError(null);
     try {
-      const range = resolvePeriod(period.preset, period.customFrom, period.customTo);
-      const params = new URLSearchParams({
-        accountId: config.accountId,
-        from: range.from.toISOString(),
-        to: range.to.toISOString(),
-      });
+      const range = resolveOzonPeriod(period.preset, period.customFrom, period.customTo);
+      const params = ozonPeriodToSearchParams(range, { accountId: config.accountId });
       const res = await fetch(`/api/marketplaces/ozon/abc?${params}`);
       const json = await res.json();
       if (!mountedRef.current) return;
@@ -107,6 +104,7 @@ function RenderOzonAbc({ instance }: BlockRenderProps) {
       }
     } catch (e) {
       if (!mountedRef.current) return;
+      setData(null);
       setError(e instanceof Error ? e.message : 'Failed');
     } finally {
       if (mountedRef.current) setLoading(false);
@@ -124,20 +122,22 @@ function RenderOzonAbc({ instance }: BlockRenderProps) {
   const aGroup = data?.groups.find((g) => g.label === 'A');
   const bGroup = data?.groups.find((g) => g.label === 'B');
   const cGroup = data?.groups.find((g) => g.label === 'C');
+  const hasData = Boolean(data?.coverage.days);
   useBlockValuePublisher(instance.id, {
-    value: aGroup?.productCount ?? 0,
-    aRevenue: aGroup?.revenueRub ?? 0,
-    bRevenue: bGroup?.revenueRub ?? 0,
-    cRevenue: cGroup?.revenueRub ?? 0,
+    value: hasData ? aGroup?.productCount ?? 0 : null,
+    aRevenue: hasData ? Math.round((aGroup?.revenueRub ?? 0) * 100) : null,
+    bRevenue: hasData ? Math.round((bGroup?.revenueRub ?? 0) * 100) : null,
+    cRevenue: hasData ? Math.round((cGroup?.revenueRub ?? 0) * 100) : null,
     __labels:
-      'value=Группа A (SKU),aRevenue=Выручка группы A,' +
-      'bRevenue=Выручка группы B,cRevenue=Выручка группы C',
+      'value=Группа A (позиций),aRevenue=Оплаты группы A,' +
+      'bRevenue=Оплаты группы B,cRevenue=Оплаты группы C',
     __money: 'aRevenue,bRevenue,cRevenue',
+    __periodKey: formatPeriodKey(period),
   });
 
   return (
-    <Card className="flex h-full flex-col overflow-hidden p-3">
-      <div className="mb-2 flex items-center gap-2">
+    <Card className="flex h-full flex-col overflow-auto p-3">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
         <PeriodPicker
           value={{ preset: period.preset as PeriodPreset, customFrom: period.customFrom, customTo: period.customTo }}
           onChange={setPeriod}
@@ -155,6 +155,12 @@ function RenderOzonAbc({ instance }: BlockRenderProps) {
             свой
           </button>
         )}
+        {data && (data.coverage.days < data.coverage.requested || data.coverage.rejected > 0) && (
+          <span className="text-[10px] text-amber-700 dark:text-amber-300">
+            Дней с начислениями {data.coverage.days}/{data.coverage.requested}
+            {data.coverage.rejected > 0 && ` · пропущено строк ${data.coverage.rejected}`}
+          </span>
+        )}
       </div>
       {error ? (
         <div className="flex flex-1 items-center justify-center text-center text-[12px] text-muted-foreground">
@@ -162,7 +168,7 @@ function RenderOzonAbc({ instance }: BlockRenderProps) {
         </div>
       ) : !data || data.totalRevenueRub === 0 ? (
         <div className="flex flex-1 items-center justify-center text-center text-[12px] text-muted-foreground">
-          {loading ? 'Загрузка…' : 'Нет данных за период.'}
+          {loading ? 'Загрузка…' : hasData ? 'В загруженные дни оплат не было.' : 'Нет начислений за период. Запустите синхронизацию.'}
         </div>
       ) : (
         <div className="flex flex-1 flex-col gap-3 overflow-hidden">
@@ -172,7 +178,7 @@ function RenderOzonAbc({ instance }: BlockRenderProps) {
               return (
                 <div
                   key={g.label}
-                  className={'rounded-lg p-2 ' + c.bg}
+                  className={'min-w-0 rounded-lg p-2 [overflow-wrap:anywhere] ' + c.bg}
                 >
                   <div className={'text-[10px] uppercase tracking-wider ' + c.text}>
                     Группа {g.label}
@@ -181,7 +187,7 @@ function RenderOzonAbc({ instance }: BlockRenderProps) {
                     {g.sharePct.toFixed(1)}%
                   </div>
                   <div className="text-[10px] text-muted-foreground">
-                    {g.productCount} SKU ·{' '}
+                    Позиций {g.productCount} ·{' '}
                     {Math.round(g.revenueRub).toLocaleString('ru-RU')} ₽
                   </div>
                 </div>
@@ -190,10 +196,10 @@ function RenderOzonAbc({ instance }: BlockRenderProps) {
           </div>
           <div className="min-h-0 flex-1 overflow-auto rounded-md border border-border/40">
             <table className="w-full text-[11px]">
-              <thead className="sticky top-0 bg-muted/60 backdrop-blur">
+              <thead className="sticky top-0 bg-card">
                 <tr className="text-left text-muted-foreground">
                   <th className="px-2 py-1.5 font-medium">Артикул / Товар</th>
-                  <th className="px-2 py-1.5 text-right font-medium">Выручка</th>
+                  <th className="px-2 py-1.5 text-right font-medium" title="Оплаты покупателей по дате начисления до вычета возвратов">Оплаты</th>
                   <th className="px-2 py-1.5 text-right font-medium">% накоп.</th>
                   <th className="px-2 py-1.5 text-center font-medium">Группа</th>
                 </tr>
@@ -271,7 +277,7 @@ function SettingsForm({ config, onChange }: BlockSettingsFormProps) {
 export const UnitOzonAbcBlock: BlockDef = {
   type: 'unit.ozon-abc',
   displayName: 'Ozon · ABC-анализ',
-  description: 'ABC-распределение товаров: 80/15/5% выручки (Pareto).',
+  description: 'Группы артикулов по сумме оплат покупателей до вычета возвратов.',
   category: 'tables',
   icon: PieChart,
   defaultSize: { w: 8, h: 7 },
