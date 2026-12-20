@@ -39,6 +39,7 @@ launchd local.openfinance.awake     ──> caffeinate -s (не засыпать
 | HTTPS | Caddy, `deploy/macos/Caddyfile`, корневой сертификат для клиентов — `~/.openfinance/of-server-root-ca.crt` |
 | Службы | LaunchAgents `~/Library/LaunchAgents/local.openfinance.{app,ozon-sync,backup,awake}.plist` (рендерит `install.sh` из `deploy/macos/launchd/`) |
 | Логи | `~/Library/Logs/open-finance/<служба>-ГГГГММДД.log` (14 дней, не больше 1 ГБ); ранние ошибки launchd — `launchd-<служба>.err` |
+| Логи Docker | У каждого контейнера до пяти файлов по 20 МБ. При изменении лимитов проверить тома и бэкап до деплоя. Compose при обновлении пересоздаст контейнеры с прежними именованными томами. |
 | Бэкапы | `~/of-backups/of-backup-*.tar[.gpg]`, 14 последних |
 | Состояние | `~/.openfinance/`: отметки `ozon-sync.last`, `backup.last`, блокировка деплоя, spool Xray |
 | Бизнес-файлы | `~/of-private` — клон приватного `Braintfy/open-finance-private` (700) |
@@ -96,6 +97,17 @@ ssh of-server 'bash ~/srv/open-finance/deploy/macos/deploy.sh'
 | `--during-sync` | не ждать окончания синка Ozon (рестарт рвёт job) |
 
 Приложение во время сборки остановлено (2–4 минуты). Упавшая сборка оставляет его остановленным — починить и повторить `deploy.sh`; откат — скил `of-deploy-mac` §4.
+
+После изменения настроек ротации проверить их у обоих запущенных контейнеров. Один лишь `docker restart` их не меняет.
+
+```bash
+(
+for c in openfinance-caddy openfinance-postgres; do
+  actual="$(docker inspect -f '{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}' "$c")"
+  [ "$actual" = "json-file 20m 5" ] || { echo "Проверьте ротацию $c"; exit 1; }
+done
+)
+```
 
 **Управление и логи** (на сервере; с другой машины — через `ssh of-server '…'`):
 ```bash

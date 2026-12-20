@@ -61,6 +61,8 @@ ssh of-server 'tail -50 ~/Library/Logs/open-finance/app-$(date +%Y%m%d).log'
 ```
 Зелено, когда: `version` = первый `## [X.Y.Z]` в `CHANGELOG.md`, `db` = `ok`, `local.openfinance.app` — `running`, в логе за окно рестарта нет фатальных ошибок, `https://of-server.local/login` открывается.
 
+При изменении Compose до обновления проверить именованные тома и сделать бэкап. После обновления сверить тома, CA, число строк и ротацию журналов обоих контейнеров по §4 паспорта.
+
 ## 4. Откат
 
 1. **Без миграций:** на сервере `cd ~/srv/open-finance && git checkout <прошлый коммит>` → `pnpm install --frozen-lockfile` → `launchctl bootout gui/$(id -u)/local.openfinance.app` → `(. deploy/macos/lib.sh && of_load_env && NODE_ENV=production pnpm build)` → `bash deploy/macos/install.sh` → после починки в `main` — `git checkout main` и обычный `deploy.sh`.

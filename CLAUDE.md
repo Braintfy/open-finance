@@ -9,7 +9,7 @@
 ### Bootstrap новой сессии (триггер пользователя — «загрузи контекст Open Finance»)
 
 1. **`START.md`** — карта проекта, hard-rules, маршрутизация по типу задачи (~5,6K токенов).
-2. **`MEMORY.md`** — handoff с текущим состоянием (**~15,5K токенов**, ~350 строк; нарративы вынесены в `docs/memory-archive/`).
+2. **`MEMORY.md`** — handoff с текущим состоянием (**~15,6K токенов**, ~360 строк; нарративы вынесены в `docs/memory-archive/`).
 3. **`git log --oneline -20`** — последние коммиты (~0.5K).
 
 4. (Опц., вне обязательных трёх) **agentmemory MCP `memory_smart_search`** — точечно для исторических вопросов («когда/почему перешли с X на Y»). См. `docs/MEMORY_SETUP.md` (mempalace deprecated с v0.22.4).
@@ -227,7 +227,7 @@ export const createTransactionTool: Tool = {
 ## Документация (читать по запросу задачи, не на старте)
 
 - **`START.md`** — bootstrap новой сессии, карта проекта, роутинг по задачам.
-- **`MEMORY.md`** — handoff с текущим состоянием (~15,5K токенов; детальные нарративы — в `docs/memory-archive/`).
+- **`MEMORY.md`** — handoff с текущим состоянием (~15,6K токенов; детальные нарративы — в `docs/memory-archive/`).
 - **`AGENTS.md`** — для не-Claude AI агентов (Cline, Aider, Continue, Windsurf).
 - **`.cursor/rules/*.mdc`** — Cursor 2026 path-scoped правила (единый источник доменных правил).
 - **`.claude/README.md`** — агентная обвязка Claude Code (скилы, сабагенты, воркфлоу).
