@@ -31,4 +31,5 @@ updated: 2026-12-20
 | Node imports in Edge build | Can webpack remove the import? | Keep node:fs inside a positive NEXT_RUNTIME nodejs branch. Run a real build. |
 | Startup and route errors crossed Next bundles | Does a missing ZIP return 404 after restart? | Share only cache timers, keep error constructors local, test two module loads and an interrupted file. |
 | Review exports disagree | Which versions can enter drafts? | Keep seller-only and conflicting records private. Require unambiguous reply approval. Test both file orders. |
+| CDN mirrors doubled galleries | Are file bytes identical? | Deduplicate saved bytes within each privacy boundary, retain every URL and test locally shared photos. |
 | Old plans and manual registries | Does the UI route actually exist? | Use status index, grep live hooks, click through all breakpoints. |

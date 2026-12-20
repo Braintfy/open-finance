@@ -1,0 +1,7 @@
+{
+  "date": "2026-12-20",
+  "release": "Shared Ozon media · 0.62.1",
+  "summary": "0.62.0 went live at 70a9135. The first real ZIP passed CRC, HTML references, catalog, JPEG and MP4 container checks. Duplicate CDN responses motivated per-scope file reuse with per-gallery aliases. No schema change or marketplace write.",
+  "checks": "Production build, 72 offline scripts, 46 harness tests, isolated authenticated API and browser checks, offline ZIP and both settings for restricted reviews. Compare both real archives by ordered product media content after deployment.",
+  "rollback": "A reviewed application revert to 0.62.0 retains existing private archives. Serve them until the original expiry. Verify health with the Mac release runbook."
+}

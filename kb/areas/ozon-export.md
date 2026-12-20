@@ -21,7 +21,8 @@ updated: 2026-12-20
    SKUs require review. Keep CSV and API matching consistent. Exclude cancelled, restricted
    and conflicting reviews and their files from site drafts. Verify reply status per record.
 3. Allowlist direct CDN files with DNS checks and no redirects. Check sizes, signatures, cancellation,
-   ZIP integrity, HTML escaping and spreadsheet formula safety. Never put private seller data or author
+   ZIP integrity, HTML escaping and spreadsheet formula safety. Deduplicate equal bytes within a
+   privacy scope only. Keep primary and alternate URLs in the original product or review. Never put private seller data or author
    names in site projections. Nothing auto-publishes. Validate the JSON part index and warning counts.
 4. Verify the 24 h private cache, range requests, limits and restart handling. Keep files outside public
    and Git. Use synthetic actors, browser fixtures and Python zipfile verification. On Mac, authorized

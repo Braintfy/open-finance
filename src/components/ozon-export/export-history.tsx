@@ -188,6 +188,14 @@ function JobCard({
                   )}
                 </>
               )}
+              {c.duplicateMedia > 0 && (
+                <>
+                  <dt>Повторы файлов</dt>
+                  <dd>{c.duplicateMedia}</dd>
+                  <dt>Сэкономлено в ZIP</dt>
+                  <dd>{sizeLabel(c.savedBytes)}</dd>
+                </>
+              )}
               <dt>Недоступные медиафайлы</dt>
               <dd>{c.failedMedia}</dd>
             </dl>

@@ -160,11 +160,23 @@ export function csvRow(values: unknown[]) {
       .join(';') + '\r\n'
   );
 }
-const mediaColumns = ['Фото', 'Видео', 'Ссылки на фото', 'Ссылки на видео', 'Примечания'];
+const mediaColumns = [
+  'Фото',
+  'Видео',
+  'Ссылки на фото',
+  'Ссылки на видео',
+  'Дополнительные ссылки по файлам',
+  'Примечания',
+];
 function mediaCells(gallery: Gallery, warnings: string[]) {
   return [
     ...(['file', 'url'] as const).flatMap((key) =>
       [gallery.photos, gallery.videos].map((items) => items.map((i) => i[key] ?? '').join('\n')),
+    ),
+    JSON.stringify(
+      [...gallery.photos, ...gallery.videos].flatMap(({ file, alternateUrls }) =>
+        file && alternateUrls?.length ? [{ file, alternateUrls }] : [],
+      ),
     ),
     warnings.join('\n'),
   ];

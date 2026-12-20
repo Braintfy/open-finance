@@ -19,6 +19,8 @@ export type ExportCounts = {
   photos: number;
   videos: number;
   failedMedia: number;
+  duplicateMedia: number;
+  savedBytes: number;
   productWarnings: number;
   certificates: number;
   certificateLinks: number;
@@ -38,6 +40,8 @@ export function emptyCounts(): ExportCounts {
     photos: 0,
     videos: 0,
     failedMedia: 0,
+    duplicateMedia: 0,
+    savedBytes: 0,
     productWarnings: 0,
     certificates: 0,
     certificateLinks: 0,

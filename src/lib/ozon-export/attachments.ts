@@ -1,4 +1,5 @@
 // PURPOSE: Preserve ordered galleries with local relative files, deduplication and explicit missing-media states.
+import { createHash } from 'node:crypto';
 import { allowedPhotoUrl, allowedVideoUrl, downloadPhoto, downloadVideo } from './media';
 import type { ExportCounts, ExportOptions } from './types';
 import { ArchiveLimit, type ExportZip } from './zip';
@@ -8,12 +9,15 @@ export type Attachment = {
   url: string | null;
   status: 'saved' | 'link' | 'blocked' | 'unavailable';
   contentType?: string;
+  alternateUrls?: string[];
 };
 export type Gallery = { photos: Attachment[]; videos: Attachment[] };
 export const mediaReaders = { photos: downloadPhoto, videos: downloadVideo };
 
 export class AttachmentStore {
   private cache = new Map<string, Attachment>();
+  // Each instance has a distinct privacy boundary. Never reference a private file from site/.
+  private files = new Map<string, string>();
   constructor(
     private readonly zip: ExportZip,
     private readonly signal: AbortSignal,
@@ -31,6 +35,7 @@ export class AttachmentStore {
     const out: Gallery = { photos: [], videos: [] };
     for (const kind of ['photos', 'videos'] as const) {
       const urls = [...new Set(input[kind])];
+      const byFile = new Map<string, Attachment>();
       const photo = kind === 'photos';
       const width = photo ? 4 : 1;
       const allowed = photo ? allowedPhotoUrl : allowedVideoUrl;
@@ -53,11 +58,20 @@ export class AttachmentStore {
           if (!value) {
             if (this.cache.size >= 200_000) throw new ArchiveLimit();
             if (result) {
-              const file =
-                'media/' + base + '/' + kind + '-' + (at + position + 1) + '.' + result.extension;
-              await this.zip.add(this.directory + '/' + file, result.bytes);
+              // Different Ozon CDNs can serve identical bytes. Paths alone do not prove equality.
+              const key = kind + ':' + createHash('sha256').update(result.bytes).digest('hex');
+              let file = this.files.get(key);
+              if (!file) {
+                file =
+                  'media/' + base + '/' + kind + '-' + (at + position + 1) + '.' + result.extension;
+                await this.zip.add(this.directory + '/' + file, result.bytes);
+                this.files.set(key, file);
+                this.counts[kind]++;
+              } else {
+                this.counts.duplicateMedia++;
+                this.counts.savedBytes += result.bytes.length;
+              }
               value = { file, url, status: 'saved', contentType: result.contentType };
-              this.counts[kind]++;
             } else if (!allowed(url)) {
               value = { file: null, url: null, status: 'blocked' };
             } else {
@@ -68,7 +82,18 @@ export class AttachmentStore {
             // Upper bound the key length even for malformed rich content.
             if (url.length <= 2048) this.cache.set(kind + url, value);
           }
-          out[kind].push(value);
+          // Photos shared by different products still belong to each of their galleries.
+          // Keep aliases local to this record and leave cached metadata immutable.
+          if (value.file && value.url) {
+            const prior = byFile.get(value.file);
+            if (prior) {
+              (prior.alternateUrls ??= []).push(value.url);
+              continue;
+            }
+            const entry = { ...value };
+            byFile.set(value.file, entry);
+            out[kind].push(entry);
+          } else out[kind].push(value);
         }
       }
       const failed = out[kind].filter(

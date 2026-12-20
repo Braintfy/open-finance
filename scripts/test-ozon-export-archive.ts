@@ -181,6 +181,62 @@ async function main() {
   assert(a.text('tables/reviews.csv').includes("'=SUM(1+2)"));
   assert(!a.text('site/cards/20.html').includes('<script>'));
   assert(a.text('site/reviews.html').includes('cards/20.html'));
+  const mirror = 'https://ir-3.ozone.ru/example.jpg';
+  const other = 'https://ir-4.ozone.ru/example.jpg';
+  const videoMirror = 'https://cdnvideo.v.ozone.ru/second.mp4';
+  const shared = await sample(
+    {},
+    {
+      async *exportProducts() {
+        yield { ...product, photos: [photo, mirror, other, photo], videos: [movie, videoMirror] };
+        yield {
+          ...product,
+          productId: '21',
+          offerId: '0022',
+          skus: ['210'],
+          photos: [mirror, photo],
+          videos: [],
+        };
+      },
+      async *exportReviews() {
+        yield review;
+        yield { ...review, id: 'private', orderStatus: 'CANCELLED', photos: [photo, mirror] };
+      },
+      async reviewCount() {
+        return 2;
+      },
+      mediaReaders: {
+        ...source.mediaReaders,
+        photos: async (url: string) => ({
+          ...(await source.mediaReaders.photos()),
+          bytes: Buffer.from(url === other ? 'other' : 'image'),
+        }),
+      },
+    },
+  );
+  const [first, second] = shared.json('site/products.json');
+  const publicReview = shared.json('site/reviews.json')[0];
+  const privateReview = shared.json('private/reviews/2.json');
+  assert.equal(first.photos.length, 2);
+  assert.equal(first.videos.length, 1);
+  assert.deepEqual(first.videos[0].alternateUrls, [videoMirror]);
+  assert.deepEqual(first.photos[0].alternateUrls, [mirror]);
+  assert.equal(first.photos[1].url, other);
+  assert.equal(second.photos.length, 1);
+  assert.equal(second.photos[0].url, mirror);
+  assert.deepEqual(second.photos[0].alternateUrls, [photo]);
+  assert.equal(second.photos[0].file, first.photos[0].file);
+  assert.equal(publicReview.photos[0].alternateUrls, undefined);
+  assert.equal(publicReview.photos[0].file, first.photos[0].file);
+  assert.equal(privateReview.mediaRoot, 'private');
+  assert.notEqual(privateReview.media.photos[0].file, first.photos[0].file);
+  assert.equal(shared.text('private/' + privateReview.media.photos[0].file), 'image');
+  assert.equal(shared.meta.counts.photos, 3);
+  assert.equal(shared.meta.counts.videos, 1);
+  assert.equal(shared.meta.counts.duplicateMedia, 3);
+  assert.equal(shared.meta.counts.savedBytes, 15);
+  assert(shared.text('tables/products.csv').includes(mirror));
+  assert.equal([...shared.contents.keys()].filter((k) => k.startsWith('site/media/')).length, 3);
   const denied = {
     reviewCount: async () => {
       throw new ReviewAccessError('subscription');
