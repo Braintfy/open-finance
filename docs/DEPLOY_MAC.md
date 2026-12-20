@@ -4,17 +4,12 @@
 > Рутина обновления — скил `.claude/skills/of-deploy-mac/SKILL.md`; скрипты — `deploy/macos/` (обзор — `deploy/macos/README.md`).
 > Секретов здесь нет: пароли и ключи — в `SERVER.local.md` в прод-каталоге (вне git, маска `*.local.md`). Прежние паспорта: `docs/SERVER.md` (Raspberry Pi, выключен).
 
-## 0. Состояние на 2026-12-09
+## 0. Состояние на 2026-12-20
 
-- Прод работает: `https://of-server.local` → вход 200, `/api/health` → `"db":"ok"`, версия совпадает с `CHANGELOG.md`.
-- Код — чистый клон `origin/main` в `~/srv/open-finance`; миграции применены все (0000–0017).
-- **База — свежая установка без данных**: администратор и его арендатор, Ozon не подключён, синк каждое утро пишет «синхронизировать нечего».
-- **Следующий шаг — перенос реальной базы с ПК** (§5). Делает агент ПК:
-  1. `git pull` в рабочей копии ПК (канон сервера — этот файл, v0.59.0).
-  2. Ключ ПК на сервер (§3), проверка `ssh of-server 'echo ok'`.
-  3. `ssh of-server 'bash ~/srv/open-finance/deploy/macos/import-on-mac.sh --check-target'` — база сервера всё ещё без данных.
-  4. `export-from-pc.ps1 -MacHost firay@of-server.local` → `import-on-mac.sh ~/of-transfer/<метка> --replace-empty-prod` (§5); миграции, если база ПК отстаёт, — `deploy.sh --migrate` после «да» владельца.
-  5. Удалить пакет на обеих машинах; синк Ozon на ПК не запускать. Дальше разработка как обычно: `git push` → `ssh of-server '…/deploy.sh'` (§4).
+- Основная база находится на Mac. [Вход](https://of-server.local/login) и [Ozon](https://of-server.local/app/marketplaces/ozon) доступны в домашней сети. Действуют учётные записи с ПК. Доступ из интернета не настраивали.
+- Агент с ПК подключается командой `ssh of-server`. Обычное обновление описано в §4. Повторять перенос из §5 нельзя, в основной базе уже есть рабочие данные.
+- На Mac проверены API Ozon Seller и Performance. Синхронизацию запускаем только на Mac. Копия на ПК осталась на схеме 0016.
+- Осталось проверить следующий запуск синхронизации и бэкапа по расписанию после переноса, выбрать второй носитель и способ хранения ключа шифрования бэкапов (§6).
 
 ## 1. Схема
 
@@ -56,12 +51,16 @@ launchd local.openfinance.awake     ──> caffeinate -s (не засыпать
 
 ## 3. SSH для агентов с других машин
 
-Сейчас вход по паролю. Каждая машина (ПК, ноутбук) один раз добавляет свой ключ — обычный `id_ed25519` (как в `~/mac-server/docs/CONNECT.md` на сервере); пароль `firay` спросят последний раз, вводит владелец.
+На ПК проверен вход по ключу. Для каждой новой машины один раз добавьте её открытый ключ. Пароль пользователя Mac владелец вводит в приглашении SSH.
 
 **Windows-ПК (PowerShell):**
 ```powershell
-if (-not (Test-Path $env:USERPROFILE\.ssh\id_ed25519)) { ssh-keygen -t ed25519 -f $env:USERPROFILE\.ssh\id_ed25519 -N '""' -C "$env:COMPUTERNAME" }
-type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh firay@192.168.31.55 "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+$key = "$env:USERPROFILE\.ssh\id_ed25519"
+if (!(Test-Path $key) -and !(Test-Path "$key.pub")) {
+  $empty = if ($PSVersionTable.PSVersion -ge [version]'7.3' -and $PSNativeCommandArgumentPassing -ne 'Legacy') { '' } else { '""' }
+  ssh-keygen -t ed25519 -f $key -N $empty -C "$env:COMPUTERNAME"
+}
+Get-Content "$key.pub" | ssh firay@of-server.local "umask 077 && mkdir -p ~/.ssh && chmod 700 ~/.ssh && tr -d '\r' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
 ```
 **Ноутбук (macOS):**
 ```bash
@@ -74,6 +73,7 @@ Host of-server
   HostName of-server.local
   User firay
   IdentityFile ~/.ssh/id_ed25519
+  IdentitiesOnly yes
 ```
 Если Windows не находит `of-server.local` (mDNS) — `HostName 192.168.31.55`. Проверка: `ssh of-server 'echo ok'` без пароля. Без этой записи везде вместо `of-server` — `firay@of-server.local`.
 
@@ -112,6 +112,10 @@ docker restart openfinance-caddy             # после правки Caddyfile
 Один процесс приложения: лимиты Ozon, rate-limit и кэши живут в памяти. `KeepAlive` поднимает упавший процесс не чаще раза в 30 с; перед стартом `of-run.sh app` ждёт Docker Desktop (до 10 минут, при необходимости сам его запускает) и `pg_isready`.
 
 ## 5. Перенос базы с ПК
+
+**Переезд завершён.** На сервере сначала проверили `import-on-mac.sh --check-target` и сделали бэкап начальной установки. Дамп ПК передали по SSH вместе с контрольными суммами, числом строк и двумя ключами шифрования интеграций. Настройки сервера и секрет сессий сохранили. Восстановили отдельную базу одной транзакцией, сверили число строк всех таблиц, сняли бэкап и с согласия владельца применили 0017 к копии. Перед переключением сравнили столбцы, индексы и ограничения. После остановки приложения и синка переименовали обе базы в одной транзакции. Прежняя установка сохранена отдельно.
+
+**Далее описан старый способ для новой пустой установки.** Перед его применением сверить миграции источника с журналом кода. Если источник отстаёт, сначала довести отдельную копию до нужной схемы по согласованию с владельцем. Синк на старой схеме опасен для уже загруженных отчётов.
 
 Секреты и база **в git не попадают никогда** (репозиторий и любая его ветка публичны). Переносим пакетом по SSH внутри домашней сети. Нужен ключ ПК на сервере (§3).
 
@@ -164,11 +168,13 @@ bash ~/srv/open-finance/deploy/macos/import-on-mac.sh ~/of-transfer/<метка>
 Caddy (`caddy:2-alpine`) выпускает сертификат на `of-server.local`, `192.168.31.55` и `localhost` от своего корневого CA (срок — до 2036 г.); HTTP :80 перенаправляет на HTTPS; буферизация выключена (стриминг AI), таймауты 300 с, тело до 25 МБ, клиентские `X-User-*`/`X-Tenant-Id` срезаются.
 
 **Корневой сертификат — один раз на каждое устройство.** Забрать: `scp of-server:.openfinance/of-server-root-ca.crt .`; сверить отпечаток с сервером: `openssl x509 -in ~/.openfinance/of-server-root-ca.crt -noout -fingerprint -sha256`.
-- **Windows:** от администратора `certutil -addstore -f Root of-server-root-ca.crt`, перезапустить браузер.
+- **Windows.** Для своего пользователя выполните `certutil -user -addstore Root of-server-root-ca.crt` и подтвердите установку проверенного сертификата. При необходимости перезапустите браузер.
 - **macOS:** `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain of-server-root-ca.crt`.
 - Нет mDNS — `https://192.168.31.55` или строка `192.168.31.55 of-server.local` в `C:\Windows\System32\drivers\etc\hosts`.
 
 Ограничение: через проброс портов Docker Desktop приложение видит адрес шлюза Docker, а не клиента, поэтому per-IP rate-limit считает все устройства одним клиентом. Для приватного хаба допустимо.
+
+Для проверки без учётных данных запустите на Mac `bash deploy/macos/check-https.sh`. Скрипт доверяет локальному CA, проверяет адрес входа с параметром `next` и ответ 200. С ПК откройте прямую ссылку на Ozon без сессии. Имя сервера или IP должны остаться в адресной строке. Внутренние редиректы Next на вход и сводную Caddy переводит в относительные пути.
 
 ## 8. Синк Ozon
 
@@ -236,14 +242,17 @@ tailscale serve status
 | 14 | Два синка одного магазина делят лимит Ozon | синк только на сервере |
 | 15 | `node_modules` и `.next` не переносимы между ОС | на Mac только `pnpm install` + `pnpm build` |
 | 16 | Управляющие символы в скриптах (CR, NUL) | только эскейпами; проверка `grep -c $'\r' deploy/macos/*` |
+| 17 | Вход работает, закладка Ozon ведёт на `localhost:3000` | Проверять полный адрес из `Location` командой `bash deploy/macos/check-https.sh` |
 
 Проверять скрипты launchd из чистого окружения (`env -i HOME=$HOME /bin/bash deploy/macos/of-run.sh …`) и через `launchctl kickstart`, а не только из своего терминала.
 
-## 13. Что проверено (2026-12-09) и что нет
+## 13. Что проверено
 
 Проверено на сервере: `deploy.sh --migrate` целиком (бэкап → миграции 0016–0017 → векторные индексы → сборка → службы → health `db ok` → `https://localhost/login` 200); переключение со старых агентов `ru.openfinance.*` и пересоздание контейнеров с сохранением томов и CA Caddy; `install.sh` повторно (без изменений); `deploy.sh --restart-only` и обычный `deploy.sh` **по SSH**; бэкап через `launchctl kickstart` и восстановление архива в тестовую базу с совпадением числа строк; отказ бэкапа не ставит отметку дня; `of-run.sh ozon-sync` из чистого окружения (`env -i`; Ozon не подключён — «нечего синхронизировать»); HTTPS на `of-server.local`, `192.168.31.55`, `localhost` с проверкой цепочки по корневому CA, редирект с HTTP; `import-on-mac.sh --check-target` на живой базе (можно заменить) и на копии с лишним арендатором (отказ); `bash -n` всех скриптов системным bash 3.2.
 
-Не проверено: `import-on-mac.sh` с настоящим пакетом (данных с ПК ещё нет), `export-from-pc.ps1` после правок, вход с другого устройства в сети, Tailscale и режим Homebrew + LaunchDaemons (§9), шифрование бэкапа и вторая копия, поведение после перезагрузки Mac с новыми службами.
+20.12.2026 с ПК проверены SSH по ключу, цепочка HTTPS, вход с рабочей учётной записью, разделы интеграций и Ozon, получение товаров и рекламных кампаний с Mac.
+
+Ещё не проверены перенос штатной парой скриптов от начала до конца, Tailscale, режим Homebrew + LaunchDaemons, шифрование и вторая копия бэкапа, перезагрузка Mac с новыми службами.
 
 ## 14. Решения владельца
 

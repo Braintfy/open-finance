@@ -315,7 +315,7 @@ async function runFullSyncInner(args: RunFullSyncArgs): Promise<void> {
   });
 
   // Отдельный perf-статус (UI его показывает в карточке аккаунта).
-  if (perfClient) {
+  if (perfClient && (perfStageSucceeded || perfStageFailedMessage)) {
     await updateAccountPerfStatus({
       tenantId: args.tenantId,
       id: args.accountId,

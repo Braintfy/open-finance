@@ -205,12 +205,11 @@ export function decryptAccountPerfSecret(
  * для UI (бейдж «basic/premium-plus») и API аналитики (нужен ли fallback
  * на ozon_orders для cancellations/returns).
  */
-export async function setAccountAnalyticsTier(args: {
-  tenantId: string;
-  id: string;
-  tier: 'basic' | 'premium-plus';
-}): Promise<void> {
-  await db
+export async function setAccountAnalyticsTier(
+  args: { tenantId: string; id: string; tier: 'basic' | 'premium-plus' },
+  executor: Pick<typeof db, 'update'> = db,
+): Promise<void> {
+  await executor
     .update(marketplaceAccounts)
     .set({
       companyInfo: sql`jsonb_set(

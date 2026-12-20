@@ -6,6 +6,7 @@
 | Файл | Где запускается | Что делает |
 |---|---|---|
 | `deploy.sh` | сервер (или `ssh of-server …`) | `git fetch` → гейт миграций → `git pull` → install → build → (`--migrate`: бэкап → миграции) → рестарт → health |
+| `check-https.sh` | Mac | Проверяет сертификат Caddy, адрес входа из закладки Ozon и ответ страницы входа без сессии |
 | `install.sh` | сервер | идемпотентно: каталоги, контейнеры, plist-ы из `launchd/` → `~/Library/LaunchAgents`; `--restart`, `--uninstall`; `--system` (sudo) — опция LaunchDaemons |
 | `of-run.sh` | launchd | единый запуск служб `app`, `ozon-sync`, `backup` (и `postgres` в режиме Homebrew); суточные логи; расписания по московскому часу; `--now` |
 | `of-backup.sh` | launchd через `of-run.sh backup` | архив: дамп + проверка + число строк + секреты + CA Caddy + plist-ы + sha256; gpg; ротация 14; копия на внешний диск |

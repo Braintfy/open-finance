@@ -41,7 +41,7 @@ allowed-tools:
 ssh of-server 'bash ~/srv/open-finance/deploy/macos/deploy.sh'
 ```
 
-Скрипт: блокировка от параллельного деплоя → ждёт базу → `git fetch` → **гейт миграций до pull** → синк Ozon не идёт → `git pull --ff-only` → `pnpm install --frozen-lockfile` → остановка приложения → `pnpm build` с окружением прода → `install.sh` (plist-ы, контейнеры) → старт → `/api/health` `db ok` + версия = `CHANGELOG.md` → `https://localhost/login` 200.
+Скрипт проверяет чистоту клона, отсутствие активного синка и отставания миграций до pull. После сборки и перезапуска проверяет здоровье базы и переход на вход по закладке без сессии (`deploy/macos/check-https.sh`). При изменении Caddyfile проверьте его в контейнере и перезапустите Caddy по §4 паспорта сервера.
 
 Код 3 — в `origin/main` есть неприменённые миграции; **ничего не изменено**. Переход к шагу 2.
 

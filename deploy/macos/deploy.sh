@@ -47,7 +47,7 @@ on_fail() {
 trap 'rc=$?; [ "$rc" -eq 0 ] || on_fail; rmdir "$LOCK" 2>/dev/null || true' EXIT
 
 check_health() {
-  local body want https
+  local body want
   want="$(grep -m1 -o '^## \[[0-9.]*\]' CHANGELOG.md | tr -d '#[] ')"
   if body="$(of_health 120)"; then
     echo "✓ health: $body"
@@ -58,8 +58,7 @@ check_health() {
     return 1
   fi
   if [ "$(of_https_mode)" = caddy ]; then
-    https="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 https://localhost/login || true)"
-    if [ "$https" = 200 ]; then echo "✓ HTTPS (Caddy): /login → 200"; else echo "⚠ HTTPS (Caddy): /login → $https"; fi
+    bash "$HERE/check-https.sh"
   fi
 }
 

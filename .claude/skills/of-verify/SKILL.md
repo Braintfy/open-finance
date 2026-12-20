@@ -58,6 +58,8 @@ pnpm tsx scripts/test-<name>.ts
 
 Все тест-скрипты возвращают exit code 1 при провале. **Грабля:** `pnpm tsx` в песочнице падает с `EPERM listen` — запускать без sandbox.
 
+При изменениях HTTPS на Mac проверить `bash deploy/macos/check-https.sh` на сервере и открыть закладку Ozon с ПК без сессии. См. `docs/DEPLOY_MAC.md` §7.
+
 ### 5. Cross-tenant гейт (если дифф трогает данные)
 
 Если менялись `src/app/api/**`, `src/lib/*/queries.ts`, `src/lib/db/**` или guards:

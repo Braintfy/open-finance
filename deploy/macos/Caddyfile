@@ -25,6 +25,9 @@ of-server.local, 192.168.31.55, localhost {
 		header_up -X-User-Id
 		header_up -X-Tenant-Id
 		header_up -X-User-Role
+		# Next строит абсолютные редиректы входа по внутреннему адресу процесса.
+		# Возвращаем только локальный путь, чтобы браузер остался на исходном HTTPS-хосте.
+		header_down Location "^https?://localhost:3000(/(login|app/dashboard)([?].*)?)$" "$1"
 		# NDJSON-стриминг AI и долгий поллинг синка Ozon: без буферизации, длинные таймауты.
 		flush_interval -1
 		transport http {

@@ -14,28 +14,16 @@
 //    `analyticsDataWithFallback()` — он сам деградирует до базовых метрик.
 // 3. Для не-Premium даты ограничены последними 3 месяцами.
 
-import { sql } from 'drizzle-orm';
+import { and, eq, gte, lte } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { ozonAnalyticsDaily } from '@/lib/db/schema/marketplaces';
-import {
-  analyticsDataWithFallback,
-  type AnalyticsDataTier,
-  type AnalyticsMetric,
-} from '../endpoints';
+import { loadAnalyticsWindow } from '../analytics-window';
+import type { AnalyticsMetric } from '../endpoints';
 import { runStageWithTiming, type StageContext, type StageResult } from './types';
 import { rublesToKopecks } from '@/lib/unit-economics/types';
 import { setAccountAnalyticsTier } from '@/lib/marketplaces/queries';
 
-/** Лимит /v1/analytics/data: 1 req/min. */
-const RATE_LIMIT_PAUSE_MS = 60_000;
-/** Размер страницы (max 1000 по доке). */
-const PAGE_SIZE = 1000;
-/** Не больше 5 страниц на одно окно — иначе скрипт зависнет на 5 минут. */
-const MAX_PAGES = 5;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
+const INSERT_BATCH = 500;
 
 function shiftIsoDate(iso: string, deltaDays: number): string {
   const d = new Date(iso + 'T00:00:00Z');
@@ -66,108 +54,49 @@ export async function syncAnalyticsDataStage(ctx: StageContext): Promise<StageRe
       dateFrom = shiftIsoDate(dateTo, -(windowDays - 1));
     }
 
-    let processed = 0;
-    let tier: AnalyticsDataTier = 'premium-plus';
-    let metrics: ReadonlyArray<AnalyticsMetric> = [];
-    const warnings: string[] = [];
-
-    // Удаляем существующие агрегаты для окна — заменяем «свежим» снимком.
-    // Это ОК, потому что period обычно покрывает всю историю аккаунта (90 дней).
-    await db.execute(sql`
-      DELETE FROM ${ozonAnalyticsDaily}
-      WHERE tenant_id = ${ctx.tenantId}
-        AND account_id = ${ctx.accountId}
-        AND date >= ${dateFrom}::date
-        AND date <= ${dateTo}::date
-    `);
-
-    let offset = 0;
-    for (let page = 0; page < MAX_PAGES; page += 1) {
-      // Rate-limit: между страницами спим 60s. Перед первой страницей не спим.
-      if (page > 0) {
-        await sleep(RATE_LIMIT_PAUSE_MS);
-      }
-
-      const result = await analyticsDataWithFallback(ctx.client, {
-        dateFrom,
-        dateTo,
-        dimension: ['sku', 'day'],
-        limit: PAGE_SIZE,
-        offset,
-      });
-      tier = result.tier;
-      metrics = result.metrics;
-
-      const data = result.response.result?.data ?? [];
-      if (data.length === 0) break;
-
-      // dimensions = [{id: sku, name: '...'}, {id: 'YYYY-MM-DD', name: '...'}]
-      // metrics = массив чисел в том же порядке, что и result.metrics.
-      const metricIndex = new Map<AnalyticsMetric, number>();
-      metrics.forEach((m, i) => metricIndex.set(m, i));
-
-      for (const row of data) {
-        const skuDim = row.dimensions?.[0];
-        const dayDim = row.dimensions?.[1];
-        const sku = skuDim?.id?.trim();
-        const day = dayDim?.id?.trim();
-        if (!sku || !day || day.length < 10) continue;
-
-        const m = row.metrics ?? [];
-        const get = (name: AnalyticsMetric): number => {
-          const idx = metricIndex.get(name);
-          if (idx === undefined) return 0;
-          const value = m[idx];
-          return typeof value === 'number' && Number.isFinite(value) ? value : 0;
-        };
-
-        await db
-          .insert(ozonAnalyticsDaily)
-          .values({
+    const { tier, metrics, rows } = await loadAnalyticsWindow(
+      ctx.client,
+      { dateFrom, dateTo },
+      ctx.onProgress,
+    );
+    const positions = new Map(metrics.map((metric, index) => [metric, index]));
+    // Все ответы уже получены и проверены. При сбое любой пачки откатится всё окно.
+    await db.transaction(async (tx) => {
+      await tx
+        .delete(ozonAnalyticsDaily)
+        .where(
+          and(
+            eq(ozonAnalyticsDaily.tenantId, ctx.tenantId),
+            eq(ozonAnalyticsDaily.accountId, ctx.accountId),
+            gte(ozonAnalyticsDaily.date, dateFrom),
+            lte(ozonAnalyticsDaily.date, dateTo),
+          ),
+        );
+      for (let i = 0; i < rows.length; i += INSERT_BATCH) {
+        const batch = rows.slice(i, i + INSERT_BATCH).map(({ sku, date, values, raw }) => {
+          const get = (metric: AnalyticsMetric) => {
+            const index = positions.get(metric);
+            return index === undefined ? 0 : values[index]!;
+          };
+          return {
             tenantId: ctx.tenantId,
             accountId: ctx.accountId,
-            date: day.slice(0, 10),
+            date,
             sku,
             revenueKopecks: rublesToKopecks(get('revenue')),
             orderedUnits: Math.round(get('ordered_units')),
             deliveredUnits: Math.round(get('delivered_units')),
             cancellations: Math.round(get('cancellations')),
             returns: Math.round(get('returns')),
-            raw: row as unknown as Record<string, unknown>,
-          })
-          .onConflictDoUpdate({
-            target: [
-              ozonAnalyticsDaily.accountId,
-              ozonAnalyticsDaily.date,
-              ozonAnalyticsDaily.sku,
-            ],
-            set: {
-              revenueKopecks: rublesToKopecks(get('revenue')),
-              orderedUnits: Math.round(get('ordered_units')),
-              deliveredUnits: Math.round(get('delivered_units')),
-              cancellations: Math.round(get('cancellations')),
-              returns: Math.round(get('returns')),
-              raw: row as unknown as Record<string, unknown>,
-              updatedAt: new Date(),
-            },
-          });
-        processed += 1;
-        ctx.onProgress?.(processed);
+            raw,
+          };
+        });
+        await tx.insert(ozonAnalyticsDaily).values(batch);
       }
-
-      // Если страница не полная — больше данных нет.
-      if (data.length < PAGE_SIZE) break;
-      offset += PAGE_SIZE;
-    }
-
-    // Запоминаем tier на аккаунте — UI покажет бейдж + API аналитики
-    // понимает, нужен ли fallback на ozon_orders для cancellations/returns.
-    await setAccountAnalyticsTier({
-      tenantId: ctx.tenantId,
-      id: ctx.accountId,
-      tier,
+      await setAccountAnalyticsTier({ tenantId: ctx.tenantId, id: ctx.accountId, tier }, tx);
     });
 
+    const warnings: string[] = [];
     if (tier === 'basic') {
       warnings.push(
         'Аналитика в базовом режиме: revenue + ordered_units из Ozon, ' +
@@ -176,6 +105,6 @@ export async function syncAnalyticsDataStage(ctx: StageContext): Promise<StageRe
       );
     }
 
-    return { itemsProcessed: processed, itemsTotal: processed, warnings };
+    return { itemsProcessed: rows.length, itemsTotal: rows.length, warnings };
   });
 }
