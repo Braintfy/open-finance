@@ -2,7 +2,7 @@
 name: of-new-ai-tool
 version: 1.0.0
 description: |
-  Checklist for adding a tool to the Open Finance AI Tools Layer (the ONLY way AI mutates data — no direct SQL/Drizzle from AI).
+  Add a tenant-scoped callable operation to the Open Finance AI Tools Layer and verify dispatch.
   TRIGGER when: user asks for a new AI tool, AI action, or capability the micro-agent/orchestrator should call.
   DO NOT TRIGGER when: creating an AI API route (use of-new-ai-route).
 allowed-tools:
@@ -14,40 +14,18 @@ allowed-tools:
   - Bash
 ---
 
-# Новый AI tool (Tools Layer)
+# Add an AI tool
 
-> Правила домена — `.cursor/rules/ai-tools.mdc`, реестр — `docs/AI_TOOLS.md`. **Прочитать первым шагом.** Пример: `src/lib/ai/tools/query-inbox-messages.ts`.
+Read [AGENTS.md](../../../AGENTS.md), [the index](../../../kb/INDEX.md) and the
+[AI tool checklist](../../../kb/runbooks/ai.md#tool-or-mutation).
+Check [the tool contract](../../../.cursor/rules/ai-tools.mdc) against the
+[existing handler](../../../src/lib/ai/tools/query-inbox-messages.ts).
 
-## Чеклист
-
-1. **Файл:** `src/lib/ai/tools/<verb-noun>.ts` (kebab-case, `// PURPOSE: ...`).
-2. **Контракт:**
-
-```typescript
-import { z } from 'zod';
-import type { Tool } from '@/lib/ai/types';
-
-export const myTool: Tool = {
-  name: 'do_something',
-  description: 'Кратко что делает (по-русски, для LLM)',
-  // Сырая Zod-схема. НЕ `zodToJsonSchema(...)`: тип `Tool` объявляет
-  // `parameters: TParams extends z.ZodTypeAny`, а пакета `zod-to-json-schema`
-  // в проекте нет — не добавлять зависимость.
-  parameters: z.object({ /* ... */ }),
-  handler: async (args, ctx) => {
-    // ctx: tenantId, userId, requestId — tenant isolation через ctx.tenantId ВСЕГДА
-    // (Postgres RLS нет, БД сама НЕ защитит — см. docs/TENANT_SCOPING.md)
-  },
-};
-```
-
-Канон контракта — `.cursor/rules/ai-tools.mdc`; живой образец — `src/lib/ai/tools/query-inbox-messages.ts`.
-
-3. **Регистрация:** `src/lib/ai/tools/index.ts` — без неё Orchestrator tool не видит.
-4. **Мутации:** только внутри handler через Drizzle с `ctx.tenantId`; для отменяемых действий продумать inverseAction/audit (схема `ai_audit_log` готова в `src/lib/db/schema/ai.ts`).
-5. **Тест:** smoke-скрипт с позитивным кейсом и кейсом «чужой tenant не виден» (pure-часть — без db client).
-6. **Документация:** строка в реестре `docs/AI_TOOLS.md`.
-
-## Верификация
-
-`/of-verify`. В CHANGELOG — `### Added` с именем tool.
+1. Register the typed handler and trace a real caller through bootstrap, lookup, validated
+   arguments and execution. Check both missing registration and duplicate startup.
+2. Exercise invalid arguments, another tenant, a denied role and a successful call on
+   isolated synthetic fixtures. Check who can confirm a destructive action, what a retry
+   does and how audit records avoid sensitive input.
+3. Keep pure tests independent of the database client. Follow
+   [testing](../../../kb/workflow/testing.md) and update [tool documentation](../../../docs/AI_TOOLS.md).
+   Report any missing dispatch integration explicitly.

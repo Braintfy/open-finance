@@ -1,6 +1,6 @@
 // PURPOSE: Smoke-тесты юнит-экономики Ozon, формул «Моего магазина» и
 // XLSX-парсера Ozon. Полный набор тестов Яндекса — scripts/test-yandex-calc.ts.
-// Запуск: pnpm tsx scripts/test-unit-economics.ts [path-to-xlsx]
+// Запуск: pnpm tsx scripts/test-unit-economics.ts [--unit | path-to-xlsx]
 import fs from 'node:fs';
 import path from 'node:path';
 import { calculateOzon, OZON_DEFAULT_INPUTS } from '../src/lib/unit-economics/ozon/calculate';
@@ -391,8 +391,9 @@ console.log('\n# Store formula: маржа и циклы');
   near(typeof v === 'number' ? v : NaN, 120, 0.01, 'evalSingleFormula: cost * 1.2');
 }
 
-console.log('\n# XLSX парсер');
-{
+// In offline mode never probe the working directory for a seller's private price files.
+if (!process.argv.includes('--unit')) {
+  console.log('\n# XLSX парсер');
   const candidates = [
     process.argv[2],
     path.join(process.cwd(), 'Шаблон для обновления цен_18.05.26.xlsx'),

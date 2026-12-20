@@ -1,0 +1,7 @@
+{
+  "date": "2026-12-20",
+  "release": "Ozon website export and project workflow · 0.62.0",
+  "summary": "Read-only catalog and review ZIP, CSV fallback and offline website drafts. Added task routing, offline baselines, staged file checks and Mac status. No migration.",
+  "checks": "72 offline scripts, 46 harness tests, verified post-migration host backup, production build, authenticated synthetic tenancy/CSRF, ZIP CRC and range, startup expiry and interrupted jobs, cancellation, private-only reviews, 403 and CSV, Chrome 375/768/1400 on app and unpacked pages. Real seller read checked separately. Review API access is subscription-dependent. No WB writes.",
+  "rollback": "Wait for active exports, then use the release runbook to revert application code to 0.61.0. Keep completed private files inaccessible from public paths and enforce expiry before disabling the cache maintenance hook."
+}

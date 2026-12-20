@@ -2,11 +2,13 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import {
   ArrowRight,
   Boxes,
   Check,
   CircleHelp,
+  FileArchive,
   FileText,
   History as HistoryIcon,
   Layers3,
@@ -224,10 +226,25 @@ function Workspace({
             Ozon → Wildberries · Карточки, фотографии и остатки FBS
           </p>
         </div>
-        <Button disabled={busy} variant="ghost" size="sm" onClick={() => setHelp(true)}>
-          <CircleHelp />
-          Как это работает
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {busy || draft.pending ? (
+            <Button disabled variant="outline">
+              <FileArchive />
+              Выгрузка Ozon для сайта
+            </Button>
+          ) : (
+            <Button asChild variant="outline">
+              <Link href="/app/marketplaces/transfer/export">
+                <FileArchive />
+                Выгрузка Ozon для сайта
+              </Link>
+            </Button>
+          )}
+          <Button disabled={busy} variant="ghost" size="sm" onClick={() => setHelp(true)}>
+            <CircleHelp />
+            Как это работает
+          </Button>
+        </div>
       </header>
       <Connections
         accounts={accounts}

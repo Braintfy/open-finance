@@ -62,7 +62,9 @@ globs:
 
 ## Добавить новый блок
 
-Каноническая процедура (9 шагов, включая block-skill для ИИ и конвенции publisher'а) — **`.claude/skills/of-new-block/SKILL.md`**. Кратко: catalog-файл → `registry.ts` (`ALL_BLOCKS` + `BLOCK_META`) → `TYPE_LABELS`/`CATEGORY_ORDER` в `src/app/api/blocks/sources/route.ts` → publisher (`fieldsForBlock`) → SettingsForm → block-skill.
+Follow [the dashboard tile checklist](../../kb/runbooks/block.md) for registration,
+publisher contracts, source and relation endpoints, settings and prompt hooks.
+Use [the page procedure](../../kb/runbooks/page.md) for a standalone section.
 
 Реестр модулей — `src/lib/modules/registry.ts`. (`docs/MODULES.md` — исторический документ: описывает `src/modules/{name}/` + tRPC, которых в проекте нет.)
 
@@ -70,7 +72,7 @@ globs:
 
 Раскладки блоков хранятся **per-workspace**: `block_layouts.workspace_id NOT NULL`, uniq `(workspace_id, page_key)` — НЕ `(tenant, user, page_key)`. Активный кабинет резолвится в `src/lib/workspaces/{scope,active}.ts` (кука `of_active_workspace`, `?workspaceId=` в layout-роутах); `nav` и `board-*` всегда живут в default-воркспейсе. Новый код, читающий/пишущий раскладки, обязан проходить через этот резолв, а не только через `tenant_id`. Детали схемы — `drizzle.mdc` → «Workspace-скоуп».
 
-## Перед коммитом
+## Verification
 
-- `pnpm build` (ESLint ловит rules-of-hooks).
-- Обновить `MEMORY.md` если новые инварианты/грабли.
+Follow [testing](../../kb/workflow/testing.md), [browser checks](../../kb/workflow/ui.md)
+and [handover](../../kb/workflow/finish.md). Keep shared build caches intact.

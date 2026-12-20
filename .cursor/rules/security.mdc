@@ -3,6 +3,11 @@ description: Security — secrets, auth, billing, 152-ФЗ. ALWAYS read docs/SEC
 globs:
   - "src/lib/inbox/crypto.ts"
   - "src/lib/marketplaces/crypto.ts"
+  - "src/lib/product-transfer/wb-http.ts"
+  - "src/app/api/product-transfer/**"
+  - "src/app/api/ozon-export/**"
+  - "src/lib/ozon-export/**"
+  - "src/instrumentation.ts"
   - "src/lib/auth/**"
   - "src/app/(auth)/**"
   - "src/middleware.ts"
@@ -19,6 +24,10 @@ globs:
 ---
 
 # Security — секреты, аутентификация, биллинг
+
+Read [the protected boundary checklist](../../kb/areas/access.md) for seller tokens and
+[the archive checklist](../../kb/areas/ozon-export.md) for exports. Bind access to the active
+tenant, member, platform and shop. Keep keys, upstream errors and sensitive media URLs off the client.
 
 ## ОБЯЗАТЕЛЬНОЕ ЧТЕНИЕ
 

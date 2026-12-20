@@ -44,8 +44,14 @@ ok('row=false beats col=true (block=true)',
 console.log('\n=== resolveBlockShowKopecks ===');
 ok('explicit true → true', resolveBlockShowKopecks(true, false) === true);
 ok('explicit false → false', resolveBlockShowKopecks(false, true) === false);
-ok('null → true (block Excel default)', resolveBlockShowKopecks(null, false) === true);
-ok('undefined → true (block Excel default)', resolveBlockShowKopecks(undefined, false) === true);
+for (const inherited of [null, undefined]) {
+  for (const global of [true, false]) {
+    ok(
+      `${inherited} inherits global showKopecks=${global}`,
+      resolveBlockShowKopecks(inherited, global) === global,
+    );
+  }
+}
 
 console.log('\n=== blockDefault=true → 0.01 visible in number column ===');
 ok('0.01 dosage cell', formatColumnValue(0.01, 'number', true) === '0,01');

@@ -104,11 +104,25 @@ console.log('\n# resolvePeriod presets');
 }
 
 {
-  // custom без дат — fallback на сегодня
+  // Empty custom inputs use the same 30 calendar days as the Ozon query.
   const p = resolvePeriod('custom', null, null, NOW);
   expect(
-    p.from.toISOString().slice(0, 10) === '2025-01-15',
-    'custom fallback: from = today',
+    p.from.toISOString().slice(0, 10) === '2024-12-17',
+    'custom fallback: from = Moscow today minus 29 days',
+  );
+  expect(p.to.toISOString().slice(0, 10) === '2025-01-16', 'custom fallback: exclusive end');
+  const boundary = new Date('2025-01-15T21:01:00Z'); // 16 January in Moscow.
+  const startOnly = resolvePeriod('custom', '2025-01-07', null, boundary);
+  const endOnly = resolvePeriod('custom', null, '2025-01-09', boundary);
+  expect(
+    startOnly.from.toISOString().slice(0, 10) === '2025-01-07' &&
+      startOnly.to.toISOString().slice(0, 10) === '2025-01-17',
+    'custom with a start: preserve start and include Moscow today',
+  );
+  expect(
+    endOnly.from.toISOString().slice(0, 10) === '2024-12-18' &&
+      endOnly.to.toISOString().slice(0, 10) === '2025-01-10',
+    'custom with an end: anchor fallback start on Moscow today, keep selected end',
   );
 }
 

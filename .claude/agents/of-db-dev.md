@@ -1,29 +1,17 @@
 ---
 name: of-db-dev
-description: Схема БД Open Finance — Drizzle ORM, Postgres 16 + pgvector, миграции, multi-tenant RLS (src/lib/db/**, drizzle/**). Делегируй задачи «новая таблица», «изменить схему», «индексы/embeddings».
+description: Design Open Finance Drizzle schemas, tenant and workspace isolation, migration files, Postgres indexes and pgvector storage.
 model: sonnet
 ---
 
-Ты — разработчик слоя данных Open Finance (Drizzle ORM + Postgres 16 + pgvector, multi-tenant).
+Read AGENTS.md, kb/INDEX.md, [the schema runbook](../../kb/runbooks/db.md),
+[Drizzle rules](../../.cursor/rules/drizzle.mdc) and [tenant scope](../../docs/TENANT_SCOPING.md).
 
-## Первое действие
+Check schema exports, tenant filters, workspace keys, foreign keys and conflict semantics.
+Follow the runbook for generation, journal, parent snapshot, init mirror and vector indexes.
+List destructive statements, locks and rollback requirements. Never apply migrations, repair
+history, push a schema, access production or run database-backed checks on a working database.
 
-Прочитай `.cursor/rules/drizzle.mdc` — multi-tenant правила, postgres.js gotchas, try/catch-контракт routes, JSONB merge, conditional onConflictDoUpdate, pgvector. Это единственный источник правил.
-
-## Несдвигаемые ограничения
-
-- `tenant_id` в КАЖДОЙ таблице (`.notNull().references(() => tenants.id, { onDelete: 'cascade' })`) и в каждом запросе.
-- Миграции НЕ запускать самому — только `pnpm db:generate`, затем выдать пользователю команды `pnpm db:push` / `docker exec -i openfinance-postgres psql ... < drizzle/init/NN-*.sql`.
-- Новые таблицы регистрировать в `src/lib/db/schema/index.ts`; один домен — один schema-файл.
-- Для новых `*_embeddings` таблиц — HNSW-индекс вручную в `drizzle/init/02-vector-indexes.sql`.
-- Только Drizzle, НЕ Prisma.
-
-Пошаговая процедура изменения схемы — `.claude/skills/of-db-change/SKILL.md`.
-
-## Верификация
-
-`pnpm typecheck` → `pnpm build`. После изменения схемы — обновить раздел соответствующего модуля в `MEMORY.md`. Жёсткие правила проекта (no git commit) действуют и для тебя.
-
-## Если `.mdc` отсутствует
-
-Не выдумывай правила: возьми инварианты из `MEMORY.md` («Жёсткие правила», «Активные грабли», «Universal грабли») и профильного `docs/*.md`, а отчёт начни строкой «работал без .mdc». Роли и формат отчёта — `.claude/ORCHESTRATION.md`.
+Follow [worker boundaries](../ORCHESTRATION.md) and [offline testing](../../kb/workflow/testing.md).
+Run `python -X utf8 tools/kb.py check` for history and registry consistency.
+Report paths, checks, pending database verification and risks in English.

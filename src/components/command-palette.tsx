@@ -8,6 +8,7 @@ import { useRouter } from 'next/navigation';
 import {
   Calculator,
   ArrowRightLeft,
+  FileArchive,
   Calendar,
   Inbox,
   LayoutDashboard,
@@ -95,6 +96,14 @@ export function CommandPalette() {
       group: 'Навигация',
       keywords: 'перенос миграция карточки wb вб озон шаблоны остатки',
       onSelect: () => go('/app/marketplaces/transfer'),
+    },
+    {
+      id: 'nav-ozon-export',
+      label: 'Выгрузка Ozon для сайта',
+      icon: FileArchive,
+      group: 'Навигация',
+      keywords: 'ozon озон выгрузка экспорт карточки все товары отзывы фото видео архив zip csv json',
+      onSelect: () => go('/app/marketplaces/transfer/export'),
     },
     {
       id: 'nav-inbox',

@@ -1,66 +1,12 @@
-# MEMORY.md — Open Finance
+# Open Finance · technical reference
 
-> Handoff проекта. Читается **вторым** шагом bootstrap'а (после `START.md`): полный рабочий контекст без reverse-engineering.
-> **Фактический размер: 360 строк / 49,4K символов ≈ 15,7K токенов** (измерено `js-tiktoken`, o200k_base — 2026-12-20). Бюджет по `.claude/skills/of-end-session/SKILL.md`: **`LC_ALL=en_US.UTF-8 wc -m` ≤ 50 000 символов (НЕ `wc -c` — он считает байты, кириллица = 2 байта)** (строки — вторичная метрика, ориентир ≤ 400), **ни одна строка файла > 1100 символов** (сигнал, что запись пора разбивать или архивировать). При превышении — выносить нарративы в `docs/memory-archive/`, а не занижать оценку в шапке.
-> Историю и детальные нарративы смотри в `docs/memory-archive/` (индекс — `docs/memory-archive/README.md`; читать **только по запросу**, не на старте).
-
-## Bootstrap новой сессии (триггер «загрузи контекст Open Finance»)
-
-1. **`START.md`** — карта проекта, жёсткие правила, маршрутизация задач (~5,7K токенов).
-2. **`MEMORY.md`** (этот файл) — текущее состояние, ключевые файлы, активные грабли (**~15,7K токенов**).
-3. **`git log --oneline -20`** — последние коммиты (~1K токенов).
-4. (Опц., вне обязательных 3 шагов) **agentmemory MCP `memory_smart_search`** — точечно для исторических вопросов («когда мы перешли с X на Y»). См. `docs/MEMORY_SETUP.md`.
-
-После обязательных 3 шагов = **≈22K токенов** и можно работать любой сложности. Дальше — **только релевантное конкретной задаче** (см. таблицу маршрутизации в `START.md`).
-
-## Что НЕ загружать по умолчанию
-
-- `CHANGELOG.md` (~4K строк) — только при вопросах про историю; иначе `git log`.
-- `PLAN.md` (~1.4K строк) — только при стратегических вопросах; читать через `Read offset+limit`.
-- `docs/memory-archive/*.md` — детальные нарративы (v0.10-v0.42, по версиям и по темам). Грузить только когда нужны детали конкретного фикса/миграции; индекс — `docs/memory-archive/README.md`.
-- `docs/*.md` — каждый файл подгружается по таблице маршрутизации.
-- agentmemory — НЕ для bootstrap'а; только точечная археология через `memory_smart_search` (mempalace deprecated с v0.22.4).
-
-## Перед работой с библиотеками
-
-Context7: `mcp0_resolve-library-id` → `mcp0_query-docs`. Не более 3 вызовов на задачу.
-
-## После значимых изменений
-
-**Канон ритуала — `.claude/skills/of-end-session/SKILL.md` (7 шагов). Не пересказывать здесь — читать оттуда.**
-
-Оглавление: верификация → `CHANGELOG.md` → `MEMORY.md` (+ `LC_ALL=en_US.UTF-8 wc -m`, бюджет ≤ 50 000 символов — НЕ `wc -c`: он считает байты) → **`LEARNING_LOG.md`** → инвариант-файлы + анти-дрейф чек → (опц.) agentmemory `memory_save` → коммит + пуш (**сам**, без секретов — решение владельца 2026-11-19).
-
-## Идентичность проекта
-
-> **Цель пересмотрена 2026-11-17:** приватный хаб продавца на своём сервере, не публичный SaaS — канон `docs/HUB_PLAN.md`; роли моделей — `.claude/ORCHESTRATION.md`; сервер — `docs/DEPLOY_MAC.md`. Рабочая машина — Windows-ПК: абсолютных путей в доках не писать.
-> **Решение владельца 2026-11-18 — хаб голова и центр по остаткам:** физический остаток и запись остатков в Ozon/WB — только хаб; сайты читают остатки и отдают хабу заказы. Канон — `docs/SITES_HUB_ARCHITECTURE.md`; хэндоффы по этапам 0, 3, 4 — в `docs/HUB_PLAN.md`.
-
-**Open Finance** — приватный хаб одного продавца: Ozon, Wildberries, сайты, юнит-экономика, налоги, остатки. Next.js 15, один процесс, Postgres. Tauri, мобильное приложение и публичный SaaS сняты (`docs/HUB_PLAN.md` §1).
-
-- **Сервер и рабочая база на Mac** — `docs/DEPLOY_MAC.md`. Подключение с ПК по ключу `ssh of-server`, рабочий адрес `https://of-server.local/login`. Прод-каталог `~/srv/open-finance`, Postgres и Caddy в Docker, LaunchAgents `local.openfinance.*`, деплой через `of-deploy-mac`. 20.12.2026 перенесена база с ПК, применена 0017, проверены Seller и Performance. Синк Ozon только на Mac. Не повторять импорт, не использовать копию ПК как основную. Секреты вне git.
-- **Интерфейс новых страниц** — `docs/HUB_UI.md` (видео-референс владельца 2026-11-22): большое число с изменением, подписи аномалий на графике, очередь «Требует внимания» с подтверждением Enter/Esc.
-- **Новые разделы — обычные страницы с вкладками и таблицами (решение владельца 2026-11-18, `docs/HUB_PLAN.md` §4); готового образца в проекте нет — все нынешние страницы, включая склад, собраны на BlockGrid; первой обычной страницей станет «Аналитика». Конструктор BlockGrid остаётся только на сводной и на уже существующих страницах; новые блоки — лишь плитки-витрины поверх общего слоя метрик.**
-- **Источник правды версии:** первый заголовок `## [X.Y.Z]` в `CHANGELOG.md` + `git log` (`package.json` остался на `0.5.0`, не используется). UI читает версию через `src/lib/version.ts` (`APP_VERSION`), значение инжектируется в build-time из `CHANGELOG.md` через `next.config.mjs` → `env.NEXT_PUBLIC_APP_VERSION`. В доках версию НЕ хардкодить.
-
-## Жёсткие правила
-
-> Канон набора — `.cursor/rules/project-context.mdc`. Те же 14 пунктов в `CLAUDE.md`, `START.md`, `AGENTS.md`. **Меняешь одно — правишь все пять файлов.**
-
-- **Git:** коммит + пуш делает агент сам в конце каждого этапа (решение владельца 2026-11-19) — после зелёной проверки и просмотра диффа на секреты; `.env*`, `*.local.md`, ключи и пароли не коммитить никогда (репозиторий открытый); без `--force`; сабагенты git не трогают.
-- **БД-миграции:** не запускать автоматически (`db:push`/`db:migrate`) — давать команды.
-- **Секреты:** не коммитить `.env`, ключи, пароли (см. `docs/SECURITY.md`).
-- **Package manager:** только `pnpm`. Не `npm`/`yarn`.
-- **ORM:** только Drizzle. **Не Prisma.**
-- **AI SDK:** своя обёртка `src/lib/ai/providers/`. **Не Vercel AI SDK.**
-- **Multi-tenant:** `tenant_id` в каждой таблице и каждом DB-запросе; `tenantId` — ТОЛЬКО из сессии (`requireTenant()`/`requireTenantRoute()`, `docs/TENANT_SCOPING.md`). Postgres RLS не используется.
-- **AI-мутации:** только через Tools Layer (`src/lib/ai/tools/`). Не прямой SQL из AI.
-- **Структура:** без `src/features/x/y/z`; домены — `src/lib/<домен>/` + `src/components/<домен>/` + `src/app/api/<домен>/` (`src/modules/` — исторический каркас, только README).
-- **Импорты:** явные, без `import * as X`.
-- **UI:** не использовать системные `alert/confirm/prompt` — только Dialog/AlertDialog.
-- **Новые файлы:** начинать с `// PURPOSE: ...`.
-- **Интерактивные CLI-команды:** `-y` / `--yes` / `--force` где возможно.
-- **Удаление данных:** всегда с подтверждением пользователя + проверка `tenant_id` в запросе.
+Open [AGENTS.md](AGENTS.md) and [kb/INDEX.md](kb/INDEX.md) first.
+For card transfer use [the WB checklist](kb/runbooks/transfer.md). For seller downloads, ZIP
+storage, site drafts and CSV fallback see [Ozon exports](kb/areas/ozon-export.md).
+This reference preserves earlier domain notes through the initial product transfer release.
+Use the current code and [runbooks](kb/INDEX.md) for commands and policy. The PC database is a
+development snapshot. See [Mac deployment](docs/DEPLOY_MAC.md) for production.
+For a specific incident use [LEARNING_LOG.md](LEARNING_LOG.md) or the [archive](docs/memory-archive/README.md).
 
 ## Актуальный стек
 
@@ -112,18 +58,6 @@ src/
 drizzle/init/             manual SQL: pgvector, boards, inbox, unit-economics, currency, marketplaces, analytics, sku-backfill
 docs/memory-archive/      исторические разделы MEMORY.md (по запросу)
 ```
-
-## Агентная обвязка `.claude/`
-
-Карта — `.claude/README.md`; **актуальный состав смотреть через `ls .claude/{skills,agents,workflows}`** (числа и версии здесь НЕ хардкодим). Покрытие скилами: верификация, ритуал конца сессии (**канон** — `of-end-session`), smoke-тесты, новый блок / изменение схемы БД / **применение миграций** / AI-маршрут / AI-tool / колонка Ozon, маршрутизация памяти, **прод-деплой на MacBook-хаб** (`of-deploy-mac`) и **технический гейт публичного запуска** (`of-launch-check`). Сабагенты — доменные `of-*-dev` + read-only `of-code-reviewer`/`of-security-reviewer`. Воркфлоу — `of-test-sweep`, `of-review`, `of-rules-audit`. `settings.json` (permissions + hooks) **активен**; с 2026-11-22 агенту разрешены git add/commit/push, gh, pnpm, docker (deny — force-push, миграции, `.env`); правится только по прямой просьбе владельца. PreToolUse-хук `scripts/claude-rules-hint.sh` — аналог path-scoped правил Cursor (дедуп раз в сессию на домен).
-
-**Инварианты обвязки (не нарушать):**
-- Доменные правила живут ТОЛЬКО в `.cursor/rules/*.mdc` — скилы/агенты на них ссылаются, копии текста правил запрещены (уже было 4 дрейфующих копии до v0.41.0).
-- Версии/счётчики строк нигде не хардкодить — источник версии: первый `## [X.Y.Z]` в `CHANGELOG.md`.
-- Ритуал конца сессии каноничен в `of-end-session`; CLAUDE.md/AGENTS.md/START.md держат только резюме со ссылкой.
-- mempalace/`sync-mempalace.sh` deprecated → agentmemory MCP (`memory_save`/`memory_smart_search`, только археология).
-- Глобальный скил `/ship` в этом репо запрещён (коммитит сам).
-- Контроль дрейфа — воркфлоу `of-rules-audit` на минорный релиз.
 
 ## Block-Grid — фундамент UI
 
@@ -326,35 +260,3 @@ docs/memory-archive/      исторические разделы MEMORY.md (п�
 - Toolbar `size="sm"`/`xs`, icons 14/16/20px.
 - Не использовать системные `alert/confirm/prompt`.
 - Empty states всегда с CTA.
-
-## AI memory — agentmemory
-
-> Канон установки/диагностики — `docs/MEMORY_SETUP.md`; маршрутизация «куда писать / где искать» — `.claude/skills/of-memory/SKILL.md`. Старый mempalace **deprecated с v0.22.4** (`docs/MEMPALACE_RUNBOOK.md`).
-
-- Сервер `agentmemory` на localhost:3111 (viewer 3113), launchd-агент `com.agentmemory.server`, локальный SQLite в `~/.agentmemory/`, поиск BM25 + local embeddings + KG через RRF. Health: `curl http://localhost:3111/agentmemory/health`.
-- MCP tools: `memory_save` / `memory_smart_search` / `memory_recall` / `memory_sessions` (51 в proxy mode; если сервер лёг — 7 fallback-tools, работа не блокируется).
-- **Назначение — только семантическая археология** («когда/почему перешли с X на Y»). НЕ источник правды и НЕ часть bootstrap'а: текущее состояние = `MEMORY.md` + `git log`.
-## Команды
-
-```bash
-pnpm install && pnpm docker:up          # зависимости + Postgres/Redis в Docker
-pnpm dev                                # Next.js
-pnpm typecheck && pnpm build && pnpm lint
-pnpm check:tenant-isolation             # cross-tenant гейт (docs/TENANT_SCOPING.md)
-pnpm tsx scripts/test-<name>.ts         # smoke-тест; список — ls scripts/test-*.ts
-```
-
-- **Схема БД и миграции — командами пользователю, самому не запускать.** Канон: `.claude/skills/of-db-change/SKILL.md` (схема) и `.claude/skills/of-db-migrate/SKILL.md` (применение, dev/прод, baseline журнала при рассинхроне).
-- Все init-файлы разом: `for f in drizzle/init/*.sql; do docker exec -i openfinance-postgres psql -U openfinance_user -d openfinance_dev < "$f"; done`.
-- **Прод-деплой на Mac `of-server.local`** — канон `.claude/skills/of-deploy-mac/SKILL.md`: `ssh of-server 'bash ~/srv/open-finance/deploy/macos/deploy.sh'` (`--migrate` — только после «да» владельца). Паспорт, SSH-ключи, перенос с ПК — `docs/DEPLOY_MAC.md`.
-- Карта «домен → тесты» и прогон всех — `.claude/skills/of-run-tests/SKILL.md`; параллельно — воркфлоу `of-test-sweep`. **Грабля:** `pnpm tsx` в песочнице падает с `EPERM listen` — запускать без sandbox.
-## Что отложили (канон — `PLAN.md` → «Отложенные задачи»)
-
-- **Синхронизация:** BullMQ-cron авто-синка Ozon, Ozon Push API (вебхуки), incremental sync по `updated_at` (частично в v0.22.1), AI-tool `sync_ozon` для Cmd+K.
-- **Интеграции:** коннекторы Yandex Market / Wildberries; аналитические блоки `ozon.sales-by-sku`, `ozon.commissions-vs-tariff` и др. — `docs/MARKETPLACES_FUTURE_PLAN.md`.
-- **AI:** RAG-память и hybrid search в `src/lib/ai/memory/`, Telegram Bot канал, Whisper transcription, Cmd+K AI action.
-- **Юнит-экономика:** парсер `СЕБЕС озон.xlsx`, сохранение `unit_calculations` из блоков, экспорт CSV/XLSX и share/permalink для калькуляторов.
-- **Перформанс:** Этап 3c — per-block `useQuery`-кэш тяжёлых Ozon-блоков (нужен живой сервер для проверки sync-refresh/period).
-## Файлы документации (по запросу задачи)
-
-Полный список с назначением каждого файла — `CLAUDE.md`, раздел «Документация»; маршрутизация по задачам — `START.md`. Новые грабли — в `LEARNING_LOG.md` (append-only, раз в неделю → сюда).

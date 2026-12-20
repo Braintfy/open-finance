@@ -2,7 +2,7 @@
 name: of-db-change
 version: 1.0.0
 description: |
-  Procedure for Open Finance DB schema changes (Drizzle + Postgres 16 + pgvector, multi-tenant): schema file → index registration → init SQL → generate → hand migration commands to the user.
+  Prepare an Open Finance Drizzle schema change, journal entry, idempotent mirror and verification plan.
   TRIGGER when: user asks for a new table, schema change, new column, index, or embeddings table.
   DO NOT TRIGGER when: query-only changes without schema impact.
 allowed-tools:
@@ -14,42 +14,23 @@ allowed-tools:
   - Bash
 ---
 
-# Изменение схемы БД
+# Prepare a schema change
 
-> Правила домена (multi-tenant, postgres.js gotchas, JSONB merge, onConflictDoUpdate) — в `.cursor/rules/drizzle.mdc`. **Прочитать первым шагом.**
+Read [AGENTS.md](../../../AGENTS.md), [the index](../../../kb/INDEX.md) and
+[the database runbook](../../../kb/runbooks/db.md). Follow [Drizzle rules](../../../.cursor/rules/drizzle.mdc)
+and [tenant scoping](../../../docs/TENANT_SCOPING.md).
 
-## Чеклист
+1. Map the affected schema, query layer, route and consumers. Check tenant predicates, workspace
+   constraints, foreign keys, deletion semantics and the exact unique index for each upsert.
+2. Register exports in `src/lib/db/schema/index.ts`. Generate files with `pnpm db:generate`.
+   Review the SQL, snapshot parent, index names and `drizzle/meta/_journal.json` together.
+   Use `python -X utf8 tools/kb.py check` to detect missing entries and ordering drift.
+3. Include an idempotent schema mirror in `drizzle/init/`. Check HNSW indexes in
+   `drizzle/init/02-vector-indexes.sql` for embeddings. Separate one-off data fixes in
+   `drizzle/data/`. Document dependent backfills, lock impact and rollback.
+4. Follow [offline testing](../../../kb/workflow/testing.md). Keep database-backed checks
+   on disposable fixtures. Record unverified checks and any destructive operation.
 
-1. **Schema-файл:** `src/lib/db/schema/<домен>.ts` (один домен — один файл, kebab-case, `// PURPOSE: ...`). КАЖДАЯ таблица: `tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' })`. `relations()` рядом с таблицей.
-2. **Регистрация:** `src/lib/db/schema/index.ts`.
-3. **Workspace-скоуп:** таблица с пользовательскими раскладками/вкладками заводится сразу с `workspace_id uuid NOT NULL` (FK на `workspaces`, `onDelete: 'cascade'`) и уникальностью по `(workspace_id, page_key)`, а НЕ по `(tenant_id, user_id, page_key)` — детали в `drizzle.mdc` §«Workspace-скоуп».
-4. **Идемпотентный миррор:** каждая схемная новинка дублируется в `drizzle/init/NN-<имя>.sql` (следующий номер по порядку, всё через `IF NOT EXISTS`) — им наливают дев-базы и восстанавливают руками. Для `*_embeddings` — HNSW-индекс в `drizzle/init/02-vector-indexes.sql`. Разовые data-фиксы (не DDL) — `drizzle/data/YYYY-MM-DD_<имя>.sql`, вне журнала.
-5. **Генерация:** `pnpm db:generate` (это можно выполнять самому). **Сразу после — проверить, что миграция попала в журнал:**
-
-```bash
-python3 -c "
-import json,glob,os
-j={e['tag'] for e in json.load(open('drizzle/meta/_journal.json'))['entries']}
-f={os.path.basename(p)[:-4] for p in glob.glob('drizzle/*.sql')}
-print('нет в журнале:', sorted(f-j) or '—'); print('нет файла:', sorted(j-f) or '—')"
-```
-
-Файл вне `_journal.json` мигратор просто не увидит. Если пара миграций осмысленна только вместе (двухфазный бэкфилл: nullable → `UPDATE` → `NOT NULL` → swap uniq) — пометить это в `CHANGELOG.md`: накатываются одним заходом.
-
-6. **Применение — ТОЛЬКО командами для пользователя** (самому НЕ запускать). Процедура, прод-путь и починка рассинхрона журнала — **`.claude/skills/of-db-migrate/SKILL.md`**. Коротко:
-
-```bash
-pnpm db:migrate             # канонический путь; на проде — ТОЛЬКО он, никогда db:push
-docker exec -i openfinance-postgres psql -U openfinance_user -d openfinance_dev < drizzle/init/NN-имя.sql
-```
-
-**В базе, где хоть раз выполнялся `db:migrate`, `db:push` запрещён навсегда** (и наоборот) — смешение режимов ломает журнал.
-
-7. **Queries-слой:** доступ через queries-модуль домена, фильтрация по `session.tenantId` в каждом запросе; routes — top-level try/catch + `NextResponse.json({ ok, ... })`.
-8. **Документация:** `MEMORY.md` — раздел соответствующего модуля; запись в CHANGELOG при релизе.
-
-## Частые грабли (детали в drizzle.mdc)
-
-- `Date` в raw `sql\`...\`` → `TypeError`; только `.toISOString()` + `::timestamp` cast.
-- JSONB merge через `|| ${JSON.stringify(meta)}::jsonb`.
-- Поздние sync-стейджи не затирают ранние: `COALESCE(${value}, table.column)` в `onConflictDoUpdate.set`.
+Generation does not authorize application. Never apply migrations automatically or push
+a schema directly. Use [read-only diagnostics](../of-db-migrate/SKILL.md) before any
+[authorized release](../../../kb/runbooks/release.md).

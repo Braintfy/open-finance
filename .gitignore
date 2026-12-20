@@ -190,3 +190,6 @@ of-backup-*
 /*.xls
 /*.csv
 *.dump
+# Private Ozon downloads, even if saved in the checkout by mistake.
+.openfinance-ozon-exports/
+ozon-*.zip

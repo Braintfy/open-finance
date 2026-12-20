@@ -1,52 +1,41 @@
-# ORCHESTRATION.md — кто думает, кто делает
+# Open Finance · orchestration
 
-> Канон распределения ролей между моделями в Open Finance. `CLAUDE.md`, `AGENTS.md`, `START.md` держат только ссылку сюда.
-> Принцип владельца (2026-11-17): **старшие модели следят и управляют, младшие работают агентами.**
+Start with [AGENTS.md](../AGENTS.md), [the index](../kb/INDEX.md) and the matching runbook.
+Follow [the Claude Code entry](README.md) for skills and saved workflows.
 
-## Роли
+## Roles
 
-| Роль | Модель | Что делает | Чего НЕ делает |
-|---|---|---|---|
-| **Оркестратор** (главная сессия) | старшая: Fable / Opus | понимает цель, режет задачу на куски, пишет брифы, принимает работу, решает спорное, говорит с владельцем | не пишет объёмный код сам, не читает десятки файлов в свой контекст |
-| **Ревьюер** (`of-code-reviewer`, `of-security-reviewer`, воркфлоу `of-review`) | старшая (наследует модель сессии) | read-only проверка диффа по инвариантам, вердикт «блокирует / желательно» | ничего не правит |
-| **Исполнитель** (`of-*-dev`) | младшая: Sonnet (`model: sonnet` во frontmatter агента) | пишет код по брифу в своём домене, сам гоняет typecheck и доменные smoke-тесты | не меняет границы задачи, не трогает чужой домен, не принимает архитектурных решений |
-| **Разведчик / прогонщик** (`Explore`, тесты, грепы, сводки) | самая младшая: Haiku, для аудитов с выводами — Sonnet | ищет, считает, запускает, возвращает факты с `файл:строка` | не оценивает и не чинит |
+| Role                                                                                                | Responsibility                                                                                                                                                    |
+| --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lead session                                                                                        | Understand the owner's goal, choose architecture, divide work, inspect results, resolve conflicts and report in Russian. Keep owner decisions with the owner.     |
+| [Scout](agents/of-scout.md)                                                                         | Use read-only lookup to locate the first relevant card, source, procedure and offline tests. No command execution.                                                |
+| Domain worker                                                                                       | Implement within an explicit file boundary. Developer agents use the model declared in their frontmatter. Return verifiable results and uncertainties in English. |
+| [Code reviewer](agents/of-code-reviewer.md) and [security reviewer](agents/of-security-reviewer.md) | Inherit the session model. Inspect changes read-only, verify concrete issues and cite evidence.                                                                   |
 
-Модель исполнителя задаётся во frontmatter `.claude/agents/of-*-dev.md`. Ревьюеры `model` не задают намеренно — наследуют старшую модель сессии. Поднять исполнителя до старшей модели можно разово параметром `model` при вызове, если задача оказалась архитектурной — но тогда это сигнал, что её надо было сначала спроектировать оркестратору.
+Keep design, acceptance and cross-domain decisions with the lead. Reuse workers for follow-ups.
+In Claude Code, the senior session leads and reviews. Sonnet handles domain implementation,
+and lighter models can gather facts. Preserve the owner's approved goals and order of work.
+Handle small changes directly when delegation adds no value. Use independent review for large
+changes and security review for auth, credentials, deployment, billing or permission boundaries.
 
-## Цикл одной задачи
+## Brief and execution
 
-1. **Разведка** — младшие агенты параллельно собирают факты. Оркестратор читает сам только то, по чему принимает решение.
-2. **План** — оркестратор формулирует, что меняется и что считается готовым. Для задач на несколько доменов — `EnterPlanMode` и согласование с владельцем.
-3. **Бриф** — по одному исполнителю на домен. Двое пишущих агентов никогда не трогают одни и те же файлы; при пересечении — последовательно.
-4. **Исполнение** — исполнитель делает и возвращает отчёт: что изменил (файлы), что проверил (команда + результат), что НЕ сделал и почему.
-5. **Приёмка** — оркестратор смотрит дифф (`git diff --stat`, затем по существу), запускает `of-verify`. Отчёт агента — заявление, а не доказательство.
-6. **Ревью** — для значимых правок `of-code-reviewer`; при касании auth/секретов/`deploy/`/env — ещё и `of-security-reviewer`; для крупных диффов — воркфлоу `of-review`.
-7. **Возврат на доработку** — находки уходят тому же исполнителю (`SendMessage`, контекст сохранён), а не новому агенту.
-8. **Закрытие** — `of-end-session`; git-команды и миграции — владельцу.
-
-## Что обязано быть в брифе исполнителю
-
-- цель одной фразой и зачем она нужна;
-- точные файлы или каталог, за пределы которых выходить нельзя;
-- что уже выяснено и исключено (чтобы не переоткрывать);
-- критерий готовности, проверяемый командой;
-- запреты: git-мутации, миграции, `.env`, правка `.claude/settings.json`;
-- формат отчёта (п. 4 выше).
-
-Если бриф не получается написать ясно — задача ещё не понята, делегировать рано.
-
-## Когда оркестратор делает сам
-
-- правка в один-два файла, где бриф длиннее самой правки;
-- решение, требующее всего контекста разговора с владельцем;
-- документы-каноны (планы, правила, этот файл);
-- разбор конфликта между отчётами двух агентов.
-
-## Что эскалируется владельцу, а не решается агентами
-
-Удаление кода или данных, смена цели или порядка этапов, всё необратимое на сервере (диски, миграции, секреты), любые расходы и внешние публикации.
-
-## Если нет доменного правила `.mdc`
-
-Доменные правила живут в `.cursor/rules/*.mdc`. Если файла нет в рабочем дереве (каталог не был под git до 2026-11-17 — см. `.claude/README.md`), агент **не выдумывает правила**: берёт инварианты из `MEMORY.md` (разделы «Жёсткие правила», «Активные грабли», «Universal грабли») и профильного `docs/*.md`, а в отчёте первой строкой пишет, что работал без `.mdc`.
+1. Check branch, worktrees and related sessions. Assign non-overlapping paths or serialize
+   writes. Give parallel writers isolated worktrees. Preserve other sessions and uncommitted work.
+2. Brief in English. Include the goal, relevant owner constraints, card links, exact allowed
+   files, exclusions, prior findings, success criteria, commands and required report.
+   Share no credentials, private records or internal dumps.
+3. Follow [testing](../kb/workflow/testing.md). The lead owns the full before/after baseline.
+   Workers use approved offline checks on synthetic inputs, with a regression per repeatable bug.
+   Keep shared build caches and running services intact. Follow [disk rules](../kb/workflow/disk.md).
+4. Workers never commit, push, migrate, deploy, change permissions or edit Claude settings.
+   Keep seller access within the owner's authorized task and out of offline checks.
+   Do not delete code or data, publish externally, incur costs or perform
+   irreversible work without the required owner authorization. If a rule is missing, report
+   the gap, consult the matching card and verified code, and flag any unresolved constraint.
+5. Report changed paths, command results, unverified items and specific risks. The lead inspects
+   the actual diff and repeats relevant checks. For visible work follow the
+   [browser checklist](../kb/workflow/ui.md). Send concrete corrections to the responsible worker.
+6. Compare results with the owner's words. Follow [finish](../kb/workflow/finish.md) for pitfalls,
+   release notes, receipts and the lead's reviewed commit and push. Production work needs the
+   [release procedure](../kb/runbooks/release.md) and its own authorization.

@@ -1,0 +1,28 @@
+---
+id: ozon-export
+title: Ozon products, reviews and website drafts
+read_when: Full card or review export, local media and CSV
+owns: ["src/instrumentation.ts","src/lib/ozon-export/**","src/components/ozon-export/**","src/app/api/ozon-export/**","src/app/app/marketplaces/transfer/export/**","scripts/test-ozon-export-*.ts","tools/test_export_zip.py"]
+sources: ["docs/OZON_EXPORT.md","src/lib/ozon-export/archive.ts","src/lib/ozon-export/jobs.ts","src/lib/ozon-export/media.ts","src/app/api/ozon-export/route.ts","src/components/ozon-export/export-page.tsx"]
+guides: ["transfer","testing"]
+tests: ["ozon-export-*"]
+tags: ["export","ozon-export","photo","csv","reviews","cards","zip","отзывы","сайт","выгрузка","фото","фотографии","рич-контент"]
+updated: 2026-12-20
+---
+<!-- // PURPOSE: Ozon products, reviews and website drafts. -->
+# Ozon products, reviews and website drafts
+
+1. See the [archive guide](../../docs/OZON_EXPORT.md). Trace /app/marketplaces/transfer/export → export-page → /api/ozon-export → jobs → archive.
+   Check owner/admin, exact actor, tenant and active Ozon store on every request. Never import
+   WB mutation code. An API subscription denial is a visible limitation. Use a seller CSV if available.
+2. Product list covers ALL and ARCHIVED. Compare actual count, descriptions, galleries, videos,
+   category values, prices and stocks. Preserve native fields in the optional private directory.
+   Count reviews, scan list and details plus approved replies. No status changes. Missing or conflicting
+   SKUs require review. Keep CSV and API matching consistent. Exclude cancelled, restricted
+   and conflicting reviews and their files from site drafts. Verify reply status per record.
+3. Allowlist direct CDN files with DNS checks and no redirects. Check sizes, signatures, cancellation,
+   ZIP integrity, HTML escaping and spreadsheet formula safety. Never put private seller data or author
+   names in site projections. Nothing auto-publishes. Validate the JSON part index and warning counts.
+4. Verify the 24 h private cache, range requests, limits and restart handling. Keep files outside public
+   and Git. Use synthetic actors, browser fixtures and Python zipfile verification. On Mac, authorized
+   reads only. Never record actual seller content in receipts or issue trackers.

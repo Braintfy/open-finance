@@ -31,7 +31,10 @@ export const createTransactionTool: Tool = {
 };
 ```
 
-Это **канонический** пример tool'а (`CLAUDE.md` и `AGENTS.md` ссылаются сюда). Живой образец — `src/lib/ai/tools/query-inbox-messages.ts`, тип — `src/lib/ai/types.ts`. Регистрировать в `src/lib/ai/tools/index.ts` (сейчас там каркас с 1 зарегистрированным tool — Этап 4 PLAN.md). Документировать в `docs/AI_TOOLS.md`.
+Follow [the AI tool checklist](../../kb/runbooks/ai.md#tool-or-mutation).
+Check `src/lib/ai/types.ts` and `src/lib/ai/tools/query-inbox-messages.ts`.
+Register in `src/lib/ai/tools/index.ts`, verify dispatch through a real caller and update
+[the tool reference](../../docs/AI_TOOLS.md).
 
 Tenant-скоуп внутри `handler` — только `ctx.tenantId` (канон — `security.mdc` + `docs/TENANT_SCOPING.md`). Postgres RLS в проекте нет, «БД сама защитит» — неверно.
 
@@ -78,7 +81,8 @@ Tenant-скоуп внутри `handler` — только `ctx.tenantId` (кан
 - **Паритет токенов**: единая pure-функция сборки контекста (стиль `assembleSectionContext` в `src/lib/ai/section-insights.ts`) для клиент-счётчика и сервер-промпта; `js-tiktoken` — только lazy client-only import (`js-tiktoken/lite` + ranks динамически).
 - **Server/client разделение**: shared типы и pure-логика — в файле без `'use client'`; типы из route-файлов — только `import type`.
 
-Пошаговая процедура нового AI-маршрута: `.claude/skills/of-new-ai-route/SKILL.md`.
+Use [the AI route checklist](../../kb/runbooks/ai.md#route-or-streamed-report)
+and [verification steps](../../kb/workflow/testing.md).
 
 ## Vision
 

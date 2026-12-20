@@ -1,0 +1,7 @@
+{
+  "date": "2026-12-20",
+  "release": "Product transfer · 0.61.0",
+  "summary": "Mac main advanced 7ff737a → f995f68 after approval. Migration 0018 added product_transfer_drafts and product_transfers.",
+  "checks": "two protected local archives, all four payload digests and full pg_restore decode, unchanged old business row counts, migration tip and constraints, health, HTTPS, authenticated catalog read and analytics, no WB writes.",
+  "rollback": "Return to the prior application build after stopping writes. Preserve additive tables. Restore a database only with separate consent and a fresh backup. See the release runbook."
+}

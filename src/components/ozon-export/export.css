@@ -1,0 +1,387 @@
+/* PURPOSE: Container-based layout for the Ozon site archive inside the transfer workspace. */
+.oe-page {
+  container-name: ozon-export;
+  container-type: inline-size;
+  max-width: 1220px;
+}
+.oe-page h2,
+.oe-page legend {
+  font-size: 15px;
+  line-height: 1.4;
+  font-weight: 600;
+}
+.oe-back {
+  width: fit-content;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: hsl(var(--muted-foreground));
+}
+.oe-back:hover {
+  color: var(--ot-ink);
+  text-decoration: underline;
+}
+.oe-head,
+.oe-source,
+.oe-options footer,
+.oe-history header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.oe-store {
+  position: relative;
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+}
+.oe-store svg {
+  position: absolute;
+  left: 12px;
+  pointer-events: none;
+}
+.oe-store select.ot-input {
+  padding: 7px 12px 7px 36px;
+  max-width: min(300px, 100%);
+  text-overflow: ellipsis;
+}
+.oe-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(340px, 1fr);
+  align-items: start;
+  gap: 18px;
+}
+.oe-aside,
+.oe-panel,
+.oe-job {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.oe-panel {
+  padding: 22px;
+}
+.oe-options {
+  gap: 20px;
+}
+.oe-options fieldset {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+}
+.oe-options fieldset:not(:first-child),
+.oe-options footer {
+  border-top: 1px solid var(--ot-line);
+  padding-top: 20px;
+}
+.oe-options legend {
+  float: left;
+  width: 100%;
+}
+.oe-choices {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.oe-choices label,
+.oe-switch label {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  gap: 8px;
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.35;
+  font-weight: 500;
+}
+.oe-choices label {
+  padding: 14px 6px;
+  flex-direction: column;
+  border: 1px solid var(--ot-line);
+  border-radius: 12px;
+}
+.oe-choices input,
+.oe-switch input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  cursor: inherit;
+}
+.oe-choices label:has(:checked) {
+  background: var(--ot-soft);
+  border-color: #91b143;
+  box-shadow: inset 0 0 0 1px #91b143;
+}
+.oe-choices label:has(:focus-visible),
+.oe-switch label:has(:focus-visible) {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+.oe-options fieldset:disabled label {
+  cursor: default;
+}
+.oe-switch {
+  display: inline-flex;
+  gap: 2px;
+  border-radius: 10px;
+  padding: 3px;
+  background: hsl(var(--muted));
+}
+.oe-switch label {
+  padding: 8px 13px;
+  border-radius: 8px;
+  color: hsl(var(--muted-foreground));
+}
+.oe-switch label:has(:checked) {
+  background: hsl(var(--card));
+  box-shadow: 0 1px 4px rgb(0 0 0/10%);
+  color: var(--ot-ink);
+}
+.oe-file {
+  background: hsl(var(--muted) / 0.32);
+  border: 1px dashed hsl(var(--muted-foreground) / 0.55);
+  padding: 14px;
+  border-radius: 12px;
+  font-size: 13px;
+}
+.oe-file input {
+  display: block;
+  max-width: 100%;
+  width: 100%;
+  margin-top: 12px;
+  font-size: 12px;
+}
+.oe-file input::file-selector-button {
+  border: 1px solid var(--ot-line);
+  background: hsl(var(--background));
+  border-radius: 8px;
+  color: inherit;
+  padding: 7px 12px;
+  cursor: pointer;
+  margin-right: 10px;
+}
+.oe-small {
+  display: block;
+  font-size: 12px;
+  line-height: 1.55;
+  color: hsl(var(--muted-foreground));
+}
+.oe-flags {
+  display: grid;
+  gap: 14px;
+}
+.oe-flags label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.oe-flags b {
+  font-weight: 550;
+}
+.oe-flags input {
+  width: 18px;
+  height: 18px;
+  accent-color: #2e6618;
+  margin: 2px;
+  cursor: inherit;
+}
+.oe-options footer button {
+  height: 40px;
+  padding-inline: 20px;
+}
+.oe-jump {
+  display: none;
+}
+.oe-history {
+  scroll-margin-top: 100px;
+  overflow: hidden;
+}
+.oe-history header {
+  padding: 14px 18px;
+}
+.oe-history > p {
+  padding: 0 18px 20px;
+}
+.oe-empty {
+  margin: 0 18px 18px;
+  padding: 28px 16px;
+  display: grid;
+  justify-items: center;
+  gap: 9px;
+  text-align: center;
+  border-radius: 12px;
+  background: hsl(var(--muted) / 0.5);
+  font-size: 14px;
+}
+.oe-empty svg {
+  color: hsl(var(--muted-foreground));
+}
+.oe-empty p {
+  max-width: 250px;
+}
+.oe-job {
+  padding: 18px;
+  gap: 12px;
+  border-top: 1px solid var(--ot-line);
+}
+.oe-job > p:first-of-type {
+  margin-top: -6px;
+}
+.oe-tag,
+.oe-notes {
+  padding: 4px 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  background: hsl(var(--muted));
+  border-radius: 7px;
+}
+.oe-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+}
+.oe-notes {
+  padding: 10px 12px;
+  font-size: 13px;
+}
+.oe-notes p + p {
+  margin-top: 6px;
+}
+.oe-page [data-tone='warn'] {
+  color: var(--ot-warn);
+  background: var(--ot-warnbg);
+}
+.oe-page [data-tone='ok'] {
+  color: var(--ot-ok);
+  background: var(--ot-okbg);
+}
+.oe-page [data-tone='error'] {
+  color: var(--ot-error);
+  background: var(--ot-errorbg);
+}
+.oe-page [data-tone='active'] {
+  color: var(--ot-link);
+  background: var(--ot-source);
+}
+.oe-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.oe-summary div {
+  background: hsl(var(--muted) / 0.6);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: end;
+  align-items: start;
+  gap: 4px;
+  padding: 10px;
+}
+.oe-summary dt {
+  color: hsl(var(--muted-foreground));
+  font-size: 11px;
+}
+.oe-summary dd {
+  font-size: 18px;
+  line-height: 1.15;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+.oe-detail {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  font-size: 12px;
+  gap: 6px;
+  margin: 10px 0;
+}
+.oe-detail dd {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.oe-guide ol {
+  display: grid;
+  gap: 10px;
+  list-style: decimal;
+  padding-left: 19px;
+}
+.oe-guide li {
+  padding-left: 4px;
+}
+.oe-guide code {
+  font-size: 12px;
+  background: hsl(var(--muted));
+  border-radius: 4px;
+  padding: 1px 3px;
+}
+@container ozon-export (max-width:850px) {
+  .oe-jump {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    width: fit-content;
+    color: var(--ot-link);
+    font-size: 14px;
+    min-height: 36px;
+  }
+  .oe-columns {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .oe-aside {
+    gap: 12px;
+  }
+  .oe-options {
+    padding: 18px;
+  }
+}
+@container ozon-export (max-width:490px) {
+  .oe-store,
+  .oe-store select.ot-input {
+    width: 100%;
+    max-width: 100%;
+  }
+  .oe-panel,
+  .oe-job {
+    padding: 15px;
+  }
+  .oe-choices {
+    gap: 6px;
+  }
+  .oe-choices label {
+    padding: 12px 6px;
+    font-size: 12px;
+  }
+  .oe-options footer button {
+    width: 100%;
+  }
+  .oe-options footer {
+    text-align: center;
+    justify-content: center;
+  }
+  .oe-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .oe-source > button {
+    height: 36px;
+  }
+  .oe-history header {
+    padding: 12px 15px;
+  }
+}

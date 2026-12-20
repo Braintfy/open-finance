@@ -5,6 +5,10 @@ globs:
   - "src/lib/product-transfer/**"
   - "src/components/product-transfer/**"
   - "src/app/api/product-transfer/**"
+  - "src/lib/ozon-export/**"
+  - "src/components/ozon-export/**"
+  - "src/app/api/ozon-export/**"
+  - "scripts/test-ozon-export-*.ts"
   - "src/app/api/marketplaces/**"
   - "src/components/unit-economics/ozon-*"
   - "src/components/marketplaces/**"
@@ -13,6 +17,11 @@ globs:
 ---
 
 # Marketplace integrations — Ozon и Wildberries
+
+For catalog and review downloads use [the export checklist](../../kb/areas/ozon-export.md).
+Keep seller data in a private archive, isolate site drafts and block arbitrary download hosts.
+Reading the review list never changes processing status. Preserve missing fields and subscription
+denials explicitly. No publication or reuse of WB write methods in the export flow.
 
 Для переноса Ozon → WB открыть [инструкцию и схему](../../docs/PRODUCT_TRANSFER.md). Справочники и предварительная загрузка работают на чтение. Создание карточек и начальные остатки требуют раздельного подтверждения. При добавлении вызова API проверить тип площадки до расшифровки ключа.
 

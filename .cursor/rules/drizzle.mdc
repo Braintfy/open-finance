@@ -59,19 +59,15 @@ export async function GET(req: NextRequest) {
 
 На клиенте — паттерн `parseJsonResponse(response)` (терпимый разбор JSON-ответа; пример — локальный helper в `src/lib/blocks/catalog/currency-rates.tsx`, общего модуля пока нет).
 
-## Миграции — НЕ запускать автоматически
+## Migration boundaries
 
-Давать пользователю команды:
-```bash
-pnpm db:generate            # сгенерировать из schema
-pnpm db:push                # применить напрямую (dev)
-pnpm db:migrate             # применить миграции (prod-style)
-```
-
-Manual SQL для drizzle/init/*.sql:
-```bash
-docker exec -i openfinance-postgres psql -U openfinance_user -d openfinance_dev < drizzle/init/XX-name.sql
-```
+Follow [the database runbook](../../kb/runbooks/db.md) and
+[read-only journal checks](../../.claude/skills/of-db-migrate/SKILL.md).
+Never apply migrations automatically, push a schema directly or mix migration modes.
+Run `pnpm check:tenant-isolation` only on a verified disposable database. It writes fixtures.
+For production use [the Mac release procedure](../../kb/runbooks/release.md).
+Only the lead may use `deploy.sh --migrate` after explicit owner approval of the exact
+migration set and verified backups. Journal repair and restore require separate authorization.
 
 ## JSONB merge
 
@@ -110,8 +106,9 @@ docker exec -i openfinance-postgres psql -U openfinance_user -d openfinance_dev 
 - Один домен — один файл в `src/lib/db/schema/` (актуальный список — `ls src/lib/db/schema/`; ключевые: tenants, users, workspaces, transactions, boards, block-layouts, inbox, unit-economics, unit-economics-tabs, currency, marketplaces, ai, section-ai-reports, block-ai-reports, ozon-ai-insights, user-ai-credentials).
 - `relations()` определять рядом с таблицей.
 
-## После изменений schema
+## After a schema change
 
-1. `pnpm db:generate` → создаёт `drizzle/XXXX_*.sql`.
-2. Дать пользователю `pnpm db:push` или migration command.
-3. Обновить `MEMORY.md` в разделе соответствующего модуля.
+1. Generate with `pnpm db:generate`. Review numbered SQL, snapshot parent, journal and init mirror.
+2. Run `python -X utf8 tools/kb.py check`. Report destructive operations and linked data changes.
+3. Update the owning card and follow [verification](../../kb/workflow/testing.md)
+   and [handover](../../kb/workflow/finish.md).

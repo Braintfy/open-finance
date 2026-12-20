@@ -38,16 +38,17 @@ class RateLimiter {
     this.lastUsedAt = Date.now();
   }
 
-  async acquire(): Promise<void> {
+  async acquire(signal?: AbortSignal): Promise<void> {
     this.lastUsedAt = Date.now();
     while (true) {
+      signal?.throwIfAborted();
       this.refill();
       if (this.tokens >= 1) {
         this.tokens -= 1;
         return;
       }
       const waitMs = Math.max(10, Math.ceil((1 - this.tokens) / this.refillPerMs));
-      await sleep(waitMs);
+      await sleep(waitMs, signal);
     }
   }
 
@@ -81,8 +82,19 @@ function getLimiter(clientId: string): RateLimiter {
   return limiter;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', cancel);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', cancel, { once: true });
+  });
 }
 
 export type OzonCredentials = {
@@ -127,7 +139,7 @@ export class OzonClient {
     path: string,
     body: unknown,
     schema?: ZodSchema<T>,
-    options?: { timeoutMs?: number; retry?: number; strict?: boolean },
+    options?: { timeoutMs?: number; retry?: number; strict?: boolean; signal?: AbortSignal },
   ): Promise<T> {
     const limiter = getLimiter(this.creds.clientId);
     let attempt = 0;
@@ -135,7 +147,7 @@ export class OzonClient {
     const maxRetry = options?.retry ?? MAX_RETRIES;
 
     while (attempt <= maxRetry) {
-      await limiter.acquire();
+      await limiter.acquire(options?.signal);
       const controller = new AbortController();
       const timeout = setTimeout(
         () => controller.abort(),
@@ -153,13 +165,15 @@ export class OzonClient {
             Accept: 'application/json',
           },
           body: JSON.stringify(body ?? {}),
-          signal: controller.signal,
+          signal: options?.signal
+            ? AbortSignal.any([controller.signal, options.signal])
+            : controller.signal,
         });
 
         if (res.status === 429 || res.status >= 500) {
           const text = await res.text().catch(() => '');
           if (attempt < maxRetry) {
-            await sleep(backoffMs(attempt));
+            await sleep(backoffMs(attempt), options?.signal);
             attempt += 1;
             continue;
           }
@@ -172,6 +186,7 @@ export class OzonClient {
         }
 
         const json = (await res.json().catch(() => null)) as unknown;
+        options?.signal?.throwIfAborted();
         if (!res.ok) {
           throw new OzonApiError(
             `Ozon ${res.status} on ${path}: ${describeError(json)}`,
@@ -203,13 +218,14 @@ export class OzonClient {
         }
         return parsed.data;
       } catch (e) {
+        options?.signal?.throwIfAborted();
         lastError = e;
         // Сетевые ошибки (AbortError, fetch failed) — тоже ретраим.
         if (
           attempt < maxRetry &&
           !(e instanceof OzonApiError && e.status !== 0 && e.status < 500 && e.status !== 429)
         ) {
-          await sleep(backoffMs(attempt));
+          await sleep(backoffMs(attempt), options?.signal);
           attempt += 1;
           continue;
         }

@@ -2,9 +2,9 @@
 name: of-db-migrate
 version: 1.0.0
 description: |
-  Safely applying Drizzle migrations in Open Finance (dev and prod) and repairing a desynced `drizzle.__drizzle_migrations` journal: diagnostics, baseline insert, index-name check, and the never-mix-push-and-migrate rule.
+  Diagnose Postgres and Drizzle journal drift safely and identify the approval and backup gates for a Mac migration.
   TRIGGER when: user says «накати миграции», «db:migrate падает», «already exists при миграции», «журнал миграций разъехался», or a finished schema change needs to reach a database.
-  DO NOT TRIGGER when: designing the schema itself (use `of-db-change`) or doing a full production deploy (use `of-deploy-mac`, which calls this one for the migration step).
+  DO NOT TRIGGER when: designing the schema itself (use `of-db-change`) or doing a full production deploy (use `of-deploy-mac` and the release runbook).
 allowed-tools:
   - Bash
   - Read
@@ -12,108 +12,69 @@ allowed-tools:
   - Glob
 ---
 
-# Применение миграций Open Finance
+# Diagnose migration state
 
-> Правила домена (multi-tenant, `workspace_id`-скоуп, postgres.js-грабли, JSONB merge) — `.cursor/rules/drizzle.mdc`. **Прочитать первым шагом.**
-> Проектирование схемы и генерация миграции — `.claude/skills/of-db-change/SKILL.md`. Прод-контур — `.claude/skills/of-deploy-mac/SKILL.md`.
-> Первоисточник свежей грабли про журнал — `LEARNING_LOG.md`, запись **2026-08-12 «`db:push` в дев-БД ломает журнал Drizzle»**. Здесь — процедура, текст граблей не дублируем.
+Read [AGENTS.md](../../../AGENTS.md), [the index](../../../kb/INDEX.md),
+[database checks](../../../kb/runbooks/db.md) and [Mac release](../../../kb/runbooks/release.md).
+Use [schema preparation](../of-db-change/SKILL.md) for generation. Never push a schema
+directly, mix migration modes or apply migrations automatically.
 
-## Главное правило
+## Offline
 
-**Одна база — один режим.** `db:push` синхронизирует схему «как есть» и НЕ пишет в журнал; `db:migrate` проигрывает историю по журналу. Общего состояния у них нет.
+Run `python -X utf8 tools/kb.py check`. Review the ordered entries in
+`drizzle/meta/_journal.json`, their numbered SQL files and snapshot parents.
+Identify coupled steps, data fixes, locks and destructive operations. A mirror in
+`drizzle/init/` cannot substitute for a missing journal entry.
 
-- В базе, где хоть раз выполнялся `db:migrate`, **`db:push` запрещён навсегда** (в т.ч. на дев-БД).
-- На проде — **только `db:migrate`**: `push` сносит HNSW/FTS/trgm-индексы, которых нет в Drizzle-схеме.
-- Оба режима — **жёсткое правило проекта: агент их не запускает**, только выдаёт команды пользователю (локально `pnpm db:migrate` и так стоит в `deny` в `.claude/settings.json`).
+## Authorized read-only inspection
 
-## 1. Пред-проверки перед выдачей команд
+Confirm the intended host and database first. For Mac health, start with the
+[status helper](../../../deploy/macos/status.sh). It compares the count and latest
+timestamp and hash. For deeper diagnosis use an existing authenticated, verified
+connection with psql options `-X -w -v ON_ERROR_STOP=1`. Never interpolate credentials,
+load private environment files or print connection details. Run only metadata queries.
 
-### 1.1 Миграция попала в журнал
-
-`drizzle-kit generate` иногда оставляет `.sql`-файл без записи в `_journal.json` (ручное переименование, слияние веток, оборванный запуск). Мигратор такой файл **не увидит**, а `drizzle/init/*.sql` его не подстрахует.
-
-```bash
-ls drizzle/*.sql | wc -l
-python3 -c "import json;print(len(json.load(open('drizzle/meta/_journal.json'))['entries']))"
-python3 -c "
-import json,glob,os
-j={e['tag'] for e in json.load(open('drizzle/meta/_journal.json'))['entries']}
-f={os.path.basename(p)[:-4] for p in glob.glob('drizzle/*.sql')}
-print('нет в журнале:', sorted(f-j) or '—')
-print('нет файла:', sorted(j-f) or '—')"
+```sql
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '5s';
+SET LOCAL lock_timeout = '1s';
+SELECT to_regclass('drizzle.__drizzle_migrations') IS NOT NULL AS has_journal,
+       count(*) AS public_tables
+FROM information_schema.tables
+WHERE table_schema = 'public' AND table_type = 'BASE TABLE';
+ROLLBACK;
 ```
 
-Файл вне журнала — это либо забытая миграция (добавить запись), либо **дубль-сирота** (тот же DDL уже есть в другой, журнальной миграции) → удалить, чтобы не сбивать диагностику. Различить можно `grep`'ом по DDL в остальных `drizzle/*.sql`.
+If the journal is missing or inaccessible, stop and investigate. Otherwise compare privately.
 
-### 1.2 Парные миграции
-
-Если пара миграций осмысленна только вместе (двухфазный бэкфилл: nullable → `UPDATE` → `NOT NULL` → swap uniq), это отмечается в `CHANGELOG.md`/`MEMORY.md` и они **накатываются одним заходом**. Промежуточное состояние ломает приложение.
-
-### 1.3 Что реально применено в целевой базе
-
-```bash
-docker exec openfinance-postgres psql -U openfinance_user -d openfinance_dev -tAc \
-  "SELECT count(*) FROM drizzle.__drizzle_migrations"
-docker exec openfinance-postgres psql -U openfinance_user -d openfinance_dev -tAc \
-  "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'"
+```sql
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '5s';
+SET LOCAL lock_timeout = '1s';
+SELECT count(*) AS applied, count(DISTINCT created_at) AS distinct_timestamps
+FROM drizzle.__drizzle_migrations;
+SELECT created_at, hash FROM drizzle.__drizzle_migrations ORDER BY created_at, id;
+SELECT tablename, indexname FROM pg_catalog.pg_indexes
+WHERE schemaname = 'public' ORDER BY tablename, indexname;
+ROLLBACK;
 ```
 
-Симптом рассинхрона: **записей в журнале сильно меньше, чем файлов миграций, при том что таблицы уже есть** → схему наливал `db:push`. Прямой запуск `db:migrate` в таком состоянии упадёт на первом `CREATE TABLE ... already exists`.
+Match each applied entry to the corresponding journal prefix. Compare `created_at` to
+`when` in milliseconds and `hash` to SHA-256 of the exact release SQL bytes. Check line
+endings and previous SQL edits. Verify affected columns, constraints and index names
+against pending operations. Equal counts alone cannot establish compatibility.
+Stop on unexplained drift, duplicate timestamps or existing objects ahead of history.
+Never insert baseline rows, rename indexes or rewrite applied SQL as a diagnostic.
 
-## 2. Штатное применение
+## Approval boundary
 
-```bash
-# dev (Docker, база openfinance_dev)
-pnpm db:migrate
+Exit 3 from the standard deploy signals pending migrations. Stop for explicit owner
+authorization of the exact migration set. Verify the reviewed release tip, a complete
+backup and independent copy, manifest hashes and archive listing per the
+[Mac procedure](../../../kb/runbooks/release.md). Also [decode the complete archive](../../../kb/workflow/pitfalls.md)
+to a null sink without a database target. Respect active sync and deployment locks.
+Only the authorized lead uses `bash deploy/macos/deploy.sh --migrate` on the Mac.
+Check its new backup, indexes, journal tip, API health and changed behavior afterward.
 
-# прод (CLI читает только .env.local/.env → DATABASE_URL передавать ЯВНО)
-DATABASE_URL='postgresql://openfinance_user:<пароль>@127.0.0.1:5434/openfinance' pnpm db:migrate
-
-# после схемных операций — повторить векторные индексы
-docker exec -i openfinance-postgres psql -U openfinance_user -d <база> -v ON_ERROR_STOP=1 \
-  < drizzle/init/02-vector-indexes.sql
-```
-
-Перед прод-миграцией — **`pg_dump -Fc` без исключений** (см. `of-deploy-mac` §2).
-
-## 3. Рассинхрон журнала → baseline (а не `push` поверх)
-
-Цель: объявить уже применённые миграции применёнными, чтобы `db:migrate` накатил ровно недостающие.
-
-1. **Бэкап:** `pg_dump -Fc` целевой базы. Без него дальше не идти.
-2. **Определить границу:** какие теги фактически применены (сверить состав таблиц/колонок с содержимым `drizzle/NNNN_*.sql`). Ошибка в границе = либо повторное применение, либо пропуск.
-3. **Проверить имена индексов, которые ближайшие миграции ДРОПАЮТ.** `db:push` мог создать их под другими именами; `DROP INDEX` без `IF EXISTS` тогда упадёт:
-
-```bash
-grep -n "DROP INDEX" drizzle/*.sql
-docker exec openfinance-postgres psql -U openfinance_user -d <база> -tAc \
-  "SELECT indexname FROM pg_indexes WHERE schemaname='public' ORDER BY 1"
-```
-
-Расхождение — переименовать индекс в базе под ожидаемое имя (`ALTER INDEX ... RENAME TO ...`), а не править файл миграции.
-
-4. **Вставить baseline-записи.** Для каждого применённого тега: `hash` = **sha256 содержимого файла `drizzle/<tag>.sql`**, `created_at` = поле `when` соответствующей записи из `drizzle/meta/_journal.json` (миллисекунды).
-
-```bash
-# посчитать хеши (сверить с тем, что ждёт мигратор)
-for f in drizzle/0000_*.sql drizzle/0001_*.sql; do echo "$(shasum -a 256 "$f")"; done
-
-# сам INSERT — командой пользователю, по одной строке на тег:
-# INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ('<sha256>', <when_ms>);
-```
-
-5. **Проверка:** `SELECT count(*) FROM drizzle.__drizzle_migrations` = число применённых тегов; затем `pnpm db:migrate` — должен накатить только недостающие и завершиться без ошибок.
-
-Мигратор берёт `max(created_at)` последней записи и применяет всё, у чего `folderMillis` больше — поэтому важны именно `created_at` из `_journal.json`, а не «сейчас».
-
-## 4. Конвенции миграций проекта (проверять при генерации)
-
-- **Numbered-миграция + идемпотентный миррор** `drizzle/init/NN-<имя>.sql` для схемных нововведений — миррор используется при ручной наливке и на свежих дев-базах, поэтому пишется через `IF NOT EXISTS`.
-- **Разовые data-фиксы** (не DDL) — `drizzle/data/YYYY-MM-DD_<имя>.sql`, вне журнала, применяются осознанно.
-- **Новая таблица с пользовательскими раскладками/вкладками** заводится сразу с `workspace_id NOT NULL` + uniq `(workspace_id, page_key)` — детали в `drizzle.mdc` §«Workspace-скоуп».
-- `ON CONFLICT` в upsert обязан совпадать с реальным уникальным индексом (иначе рантайм-ошибка, а не ошибка типов).
-- RLS в базе нет — изоляция только через `requireTenant()`/`requireTenantRoute()`; после схемных правок прогонять `pnpm check:tenant-isolation`.
-
-## 5. Отчёт
-
-Сообщить: какие теги применены, какие пропущены и почему, путь к бэкапу, потребовался ли baseline (и на каких тегах), результат повторного `db:migrate`.
+Report safe counts, pending tags, verification results and unresolved drift. A repair or
+restore requires a separate owner decision. Never disclose database rows or raw logs.
