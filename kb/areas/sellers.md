@@ -13,7 +13,7 @@ updated: 2026-12-20
 # Ozon integrations and sync
 
 Use the [sync checklist](../runbooks/ozon.md). Separate Ozon Seller, Performance and WB credentials,
-permissions and HTTP clients. Work in Moscow calendar days. Verify completed windows before replacing rows.
+permissions and HTTP clients. Work in Moscow calendar days. Store job timestamps in UTC, including pending jobs. Verify completed windows before replacing rows.
 Check account, tenant, stage, pagination, cancellation, retries and sync timestamps. Compare buyer payments before refunds across KPI, chart and products. Reconcile ABC positive groups
 with separate negative SKUs. Check net payments and seller settlements independently. Never start a second daily sync from Windows.
 

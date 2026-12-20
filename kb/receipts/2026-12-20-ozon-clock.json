@@ -1,0 +1,7 @@
+{
+  "date": "2026-12-20",
+  "release": "Ozon sync clock · 0.63.1",
+  "summary": "Keep job admission, activity, stale checks and history on the same UTC clock even with a Moscow database session. No schema changes, data rewrite or changes to marketplace report dates.",
+  "checks": "the full Mac command on 0.63.0, both closed months and every enabled stage. Reproduced a pending job 10,800 seconds ahead in disposable Postgres. On the patch verified UTC job creation, an expired pending job, the CLI dry run with 0, 89 and 91 minute heartbeats, 83 offline scripts before and after, 53 harness tests, typecheck, lint and build.",
+  "rollback": "Drain background jobs and exports. Review a forward revert to 0.63.0 and use the Mac release runbook. Verify the job clock before starting another sync. Keep all stored reports and backups."
+}

@@ -194,8 +194,6 @@ type ActiveJobRow = {
   id: string;
   status: string;
   kind: string;
-  createdAt: Date;
-  startedAt: Date | null;
   updatedAt: Date;
 };
 
@@ -311,8 +309,6 @@ async function main(): Promise<number> {
         id: ozonSyncJobs.id,
         status: ozonSyncJobs.status,
         kind: ozonSyncJobs.kind,
-        createdAt: ozonSyncJobs.createdAt,
-        startedAt: ozonSyncJobs.startedAt,
         updatedAt: ozonSyncJobs.updatedAt,
       })
       .from(ozonSyncJobs)
@@ -323,17 +319,18 @@ async function main(): Promise<number> {
           inArray(ozonSyncJobs.status, ['pending', 'running']),
         ),
       )
-      .orderBy(desc(ozonSyncJobs.createdAt))
+      .orderBy(desc(ozonSyncJobs.updatedAt))
       .limit(10);
 
+    // Same clock and column as expireInactiveJobs. Older creation timestamps can be in local time.
     const staleCutoff = new Date(Date.now() - opts.staleMinutes * 60_000);
-    const live = activeJobs.filter((j) => lastActivity(j) >= staleCutoff);
-    const stale = activeJobs.filter((j) => lastActivity(j) < staleCutoff);
+    const live = activeJobs.filter((j) => j.updatedAt >= staleCutoff);
+    const stale = activeJobs.filter((j) => j.updatedAt < staleCutoff);
 
     if (live.length > 0) {
       for (const j of live) {
         console.log(
-          `      идёт job ${shortId(j.id)}… (${j.kind}, ${j.status}, активность ${fmtAgo(lastActivity(j), startedAt)})`,
+          `      идёт job ${shortId(j.id)}… (${j.kind}, ${j.status}, активность ${fmtAgo(j.updatedAt, startedAt)})`,
         );
       }
       console.log('      ⏭ ПРОПУСК: синк уже идёт — второй запуск порвал бы job и token-bucket');
@@ -344,7 +341,7 @@ async function main(): Promise<number> {
     if (stale.length > 0) {
       for (const j of stale) {
         console.log(
-          `      ⚠ подвисший job ${shortId(j.id)}… (${j.kind}, ${j.status}, без активности ${fmtAgo(lastActivity(j), startedAt)})`,
+          `      ⚠ подвисший job ${shortId(j.id)}… (${j.kind}, ${j.status}, без активности ${fmtAgo(j.updatedAt, startedAt)})`,
         );
       }
       if (!opts.takeOverStale) {
@@ -473,16 +470,6 @@ async function main(): Promise<number> {
 // ---------------------------------------------------------------------------
 // Хелперы
 // ---------------------------------------------------------------------------
-
-function lastActivity(job: ActiveJobRow): Date {
-  return new Date(
-    Math.max(
-      job.updatedAt?.getTime() ?? 0,
-      job.startedAt?.getTime() ?? 0,
-      job.createdAt?.getTime() ?? 0,
-    ),
-  );
-}
 
 /**
  * Кто «запускает» синк, когда сессии нет. `ctx.userId` уходит в

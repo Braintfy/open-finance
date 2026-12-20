@@ -62,7 +62,11 @@ async function transactions() {
       events.push('active');
       return alreadyBusy ? [{ id: 'running' }] : [];
     } }) }) }),
-    insert: () => ({ values: () => ({ returning: () => {
+    insert: () => ({ values: (payload: typeof ozonSyncJobs.$inferInsert) => ({ returning: () => {
+      // Mac sessions use Moscow time. A database default here moves a pending job three hours ahead of heartbeats.
+      assert.ok(payload.createdAt instanceof Date && payload.updatedAt instanceof Date);
+      assert.equal(payload.updatedAt.getTime(), payload.createdAt.getTime());
+      assert.ok(Math.abs(payload.updatedAt.getTime() - Date.now()) < 5_000);
       events.push('insert');
       return [{ id: 'new' }];
     } }) }),

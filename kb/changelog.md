@@ -29,3 +29,10 @@ Schedule numbered monthly reports and reconcile sales, returns, fees, advertisin
 
 - Checked Baseline 72 offline scripts, 83 after changes, 53 harness tests. Typecheck, lint, production build, isolated Postgres tenancy, job admission, stale ownership, replay, failed refresh, synthetic browser controls at 375/768/1400. Verified host archive hashes and full decode, read real reports and checked closed-month postings, all service groups and balance. Profit still requires stock history. No marketplace sales mutations.
 - Recovery · Wait for sync and exports, review a forward revert to 0.62.1 using the Mac runbook. Keep enhanced monthly rows and backups, pause the old realization writer or retain the new reader and writer together to avoid losing report metadata. Recheck host and job statuses.
+
+## 2026-12-20 · Ozon sync clock · 0.63.1
+
+Keep job admission, activity, stale checks and history on the same UTC clock even with a Moscow database session. No schema changes, data rewrite or changes to marketplace report dates.
+
+- Checked the full Mac command on 0.63.0, both closed months and every enabled stage. Reproduced a pending job 10,800 seconds ahead in disposable Postgres. On the patch verified UTC job creation, an expired pending job, the CLI dry run with 0, 89 and 91 minute heartbeats, 83 offline scripts before and after, 53 harness tests, typecheck, lint and build.
+- Recovery · Drain background jobs and exports. Review a forward revert to 0.63.0 and use the Mac release runbook. Verify the job clock before starting another sync. Keep all stored reports and backups.

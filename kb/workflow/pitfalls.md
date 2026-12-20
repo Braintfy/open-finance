@@ -39,6 +39,7 @@ updated: 2026-12-20
 | Stale digest | Rows unchanged? | Verify content and amounts under revision lock. Preserve old rows and mark refresh failure. |
 | Ad drift | Adjustment without SKU? | Reconcile daily, verify correction, show residuals. Never double charge. |
 | Sync race | Write owner? | Lock tenant/shop, renew heartbeat, check in transaction, cap retries. |
+| Delayed Ozon retry | Which clock wrote the row? | Set both initial timestamps in UTC and check updated_at for stale jobs. |
 | DRR ×100 | Ratio or cash? | Kopecks for cash, preserve unknowns, compare UI, server, sheets and exports. |
 | Wide SKU | Status anchor? | Position scrollport, test all columns with keyboard and mobile. |
 | Divergent files | Correct export? | Bind UUID, cap decoded bytes, retry cached conflicts once. |

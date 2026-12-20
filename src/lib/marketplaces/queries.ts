@@ -390,13 +390,6 @@ export async function createSyncJob(input: {
   /** Manual runs recover abandoned jobs. The daily CLI can opt out or supply its own threshold. */
   reclaimAfterMinutes?: number | false;
 }): Promise<OzonSyncJob> {
-  const payload: NewOzonSyncJob = {
-    tenantId: input.tenantId,
-    accountId: input.accountId,
-    kind: input.kind,
-    status: 'pending',
-    stages: input.stages,
-  };
   // Serialise only admission, never hold a transaction open during an API call.
   return db.transaction(async (tx) => {
     const key = `ozon-sync:${input.tenantId}:${input.accountId}`.toLowerCase();
@@ -414,6 +407,18 @@ export async function createSyncJob(input: {
       inArray(ozonSyncJobs.status, ['pending', 'running']),
     )).limit(1);
     if (active) throw new SyncInProgressError();
+    // Jobs use UTC instants in timestamp-without-time-zone columns. PostgreSQL default now()
+    // uses the session's wall clock on a fresh pending row, unlike all later Drizzle heartbeats.
+    const now = new Date();
+    const payload: NewOzonSyncJob = {
+      tenantId: input.tenantId,
+      accountId: input.accountId,
+      kind: input.kind,
+      status: 'pending',
+      stages: input.stages,
+      createdAt: now,
+      updatedAt: now,
+    };
     const [row] = await tx.insert(ozonSyncJobs).values(payload).returning();
     return row;
   });
@@ -545,7 +550,8 @@ export async function listSyncJobs(args: {
         eq(ozonSyncJobs.accountId, args.accountId),
       ),
     )
-    .orderBy(desc(ozonSyncJobs.createdAt))
+    // Older jobs may have a local creation time later than their UTC finish time.
+    .orderBy(desc(ozonSyncJobs.updatedAt), desc(ozonSyncJobs.createdAt))
     .limit(args.limit ?? 20);
 }
 
