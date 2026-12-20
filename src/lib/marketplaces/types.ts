@@ -2,6 +2,7 @@
 // Поведенческие типы тогглов синхронизации, summary'ы, утилитарные
 // type-aliases. Без зависимостей от React/DB.
 
+import { decodeJwt } from 'jose';
 import { z } from 'zod';
 import type {
   MarketplaceKind,
@@ -69,6 +70,7 @@ export type OzonLegacyStageKind = (typeof OZON_LEGACY_STAGES)[number];
 export const DEFAULT_OZON_SYNC_SETTINGS: Required<
   Pick<
     OzonSyncSettings,
+    | 'transferOnly'
     | 'products'
     | 'prices'
     | 'stocks'
@@ -94,6 +96,7 @@ export const DEFAULT_OZON_SYNC_SETTINGS: Required<
     | 'fbsWarehouseStocks'
   >
 > = {
+  transferOnly: false,
   products: true,
   prices: true,
   stocks: true,
@@ -125,8 +128,17 @@ export const DEFAULT_OZON_SYNC_SETTINGS: Required<
   analyticsWindowDays: 90,
 };
 
+// Legacy accounts have no marker. autoSyncEnabled is unrelated to the server timer.
+export function isTransferOnly(settings?: OzonSyncSettings | null): boolean {
+  return settings?.transferOnly === true;
+}
+
+export const TRANSFER_ONLY_MESSAGE =
+  'Магазин подключён только для переноса товаров. Включить синхронизацию можно в настройках интеграций.';
+
 export const OzonSyncSettingsSchema = z
   .object({
+    transferOnly: z.boolean().optional(),
     products: z.boolean().optional(),
     prices: z.boolean().optional(),
     stocks: z.boolean().optional(),
@@ -154,31 +166,73 @@ export const OzonSyncSettingsSchema = z
   })
   .strict();
 
+// A format check prevents sending a misplaced token to a different API.
+// Only WB can authenticate the token or authorize an operation.
+export function looksLikeWbToken(value: string): boolean {
+  const token = value.trim().replace(/^Bearer +/i, '');
+  if (!token.includes('.') || token.length > 16_384) return false;
+  try {
+    const { s } = decodeJwt(token);
+    return typeof s === 'number' && Number.isSafeInteger(s) && s >= 0;
+  } catch {
+    return false;
+  }
+}
+
+// Check the account tag before opening its secret, then check the contents for legacy mix-ups.
+export function checkedMarketplaceKey(
+  actual: MarketplaceKind,
+  expected: MarketplaceKind,
+  read: () => string,
+): string {
+  if (actual !== expected) throw new Error('Ключ принадлежит другому маркетплейсу.');
+  const key = read();
+  if ((expected === 'wb') !== looksLikeWbToken(key)) {
+    throw new Error('Проверьте формат ключа и подключение маркетплейса.');
+  }
+  return key;
+}
+
+function genericCredential(min: number, max: number) {
+  return z.string().trim().min(min).max(max)
+    .refine((value) => !/[\r\n]/.test(value) && !value.includes('\0'), 'Проверьте формат ключа.')
+    .refine((value) => !looksLikeWbToken(value), 'Подключите токен WB в разделе «Перенос товаров».');
+}
+const clientIdentifier = genericCredential(1, 200);
+const clientSecret = genericCredential(8, 500);
+
 export const CreateAccountSchema = z
   .object({
     marketplace: z.enum(['ozon', 'yandex', 'wb']),
     name: z.string().min(1).max(200),
-    clientId: z.string().min(1).max(200),
-    apiKey: z.string().min(8).max(500),
+    clientId: clientIdentifier,
+    apiKey: clientSecret,
     /** Performance API Client ID (опциональный). */
-    perfClientId: z.string().min(1).max(200).optional(),
+    perfClientId: clientIdentifier.optional(),
     /** Performance API Client Secret (опциональный, до 500 символов). */
-    perfClientSecret: z.string().min(8).max(500).optional(),
+    perfClientSecret: clientSecret.optional(),
     syncSettings: OzonSyncSettingsSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine((body) => body.marketplace === 'ozon' || !isTransferOnly(body.syncSettings),
+    'Для переноса товаров подключите магазин Ozon.');
 
 export const UpdateAccountSchema = z
   .object({
     name: z.string().min(1).max(200).optional(),
-    clientId: z.string().min(1).max(200).optional(),
-    apiKey: z.string().min(8).max(500).optional(),
-    perfClientId: z.string().min(1).max(200).optional().nullable(),
-    perfClientSecret: z.string().min(8).max(500).optional().nullable(),
+    clientId: clientIdentifier.optional(),
+    apiKey: clientSecret.optional(),
+    perfClientId: clientIdentifier.optional().nullable(),
+    perfClientSecret: clientSecret.optional().nullable(),
     status: z.enum(['active', 'error', 'disabled']).optional(),
     syncSettings: OzonSyncSettingsSchema.optional(),
   })
-  .strict();
+  .strict()
+  // Enabling normal sync is a separate decision. A bulk settings save cannot do it.
+  .refine((body) => body.syncSettings?.transferOnly === undefined ||
+    (body.syncSettings.transferOnly === false &&
+      Object.keys(body.syncSettings).length === 1 && Object.keys(body).length === 1),
+    'Подтвердите включение синхронизации отдельно от изменения настроек.');
 
 export type CreateAccountInput = z.infer<typeof CreateAccountSchema>;
 export type UpdateAccountInput = z.infer<typeof UpdateAccountSchema>;

@@ -40,6 +40,8 @@ import {
   OZON_FULL_STAGES,
   OZON_LEGACY_STAGES,
   DEFAULT_OZON_SYNC_SETTINGS,
+  isTransferOnly,
+  TRANSFER_ONLY_MESSAGE,
   type OzonStageKind,
 } from '@/lib/marketplaces/types';
 import type {
@@ -151,7 +153,7 @@ export async function runFullSync(args: RunFullSyncArgs): Promise<void> {
 
 async function runFullSyncInner(args: RunFullSyncArgs): Promise<void> {
   const account = await getAccount({ tenantId: args.tenantId, id: args.accountId });
-  if (!account) {
+  if (!account || account.marketplace !== 'ozon') {
     await finishSyncJob({
       jobId: args.jobId,
       status: 'error',
@@ -160,6 +162,15 @@ async function runFullSyncInner(args: RunFullSyncArgs): Promise<void> {
     return;
   }
 
+  // Recheck before decrypting, even for background callers or forced single stages.
+  if (isTransferOnly(account.syncSettings)) {
+    await finishSyncJob({
+      jobId: args.jobId,
+      status: 'error',
+      errors: [{ message: TRANSFER_ONLY_MESSAGE, at: new Date().toISOString() }],
+    });
+    return;
+  }
   const apiKey = decryptAccountApiKey(account);
   const client = new OzonClient({ clientId: account.clientId, apiKey });
   const settings = { ...DEFAULT_OZON_SYNC_SETTINGS, ...(account.syncSettings ?? {}) };

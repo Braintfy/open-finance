@@ -22,6 +22,7 @@ import {
   Coins,
   Calculator,
   Plug,
+  ArrowRightLeft,
   ChevronRight,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -63,6 +64,12 @@ const MAIN_NAV: NavItem[] = [
     label: 'Юнит-экономика',
     description: 'Калькуляторы Ozon и Яндекс Маркет',
     icon: Calculator,
+  },
+  {
+    key: 'product-transfer',
+    label: 'Перенос товаров',
+    description: 'Карточки из Ozon в Wildberries, шаблоны и остатки',
+    icon: ArrowRightLeft,
   },
   {
     key: 'boards',

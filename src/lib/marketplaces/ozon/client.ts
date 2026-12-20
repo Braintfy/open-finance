@@ -144,6 +144,8 @@ export class OzonClient {
       try {
         const res = await fetch(`${BASE_URL}${path}`, {
           method: 'POST',
+          redirect: 'error',
+          cache: 'no-store',
           headers: {
             'Client-Id': this.creds.clientId,
             'Api-Key': this.creds.apiKey,

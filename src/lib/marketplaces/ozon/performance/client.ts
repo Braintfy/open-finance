@@ -5,7 +5,9 @@
 // - Lenient Zod валидация по умолчанию.
 // - Никогда не логируем client_secret.
 
+import { createHash } from 'node:crypto';
 import type { ZodSchema } from 'zod';
+import { looksLikeWbToken } from '@/lib/marketplaces/types';
 
 const BASE_URL = 'https://api-performance.ozon.ru';
 const TOKEN_PATH = '/api/client/token';
@@ -14,7 +16,7 @@ const MAX_RETRIES = 3;
 const TOKEN_TTL_SAFETY_SEC = 60; // выписываем за минуту до истечения
 
 // In-memory fallback токенов (когда Redis недоступен / dev-окружение).
-const TOKEN_MEMORY = new Map<string, { token: string; expiresAt: number }>();
+const TOKEN_MEMORY = new Map<string, { value: string; expiresAt: number }>();
 
 // In-memory token-bucket аналогично OzonClient.
 const RATE_LIMITERS = new Map<string, PerfRateLimiter>();
@@ -88,13 +90,11 @@ export type OzonPerfCredentials = {
 export class OzonPerfApiError extends Error {
   readonly status: number;
   readonly path: string;
-  readonly body?: unknown;
-  constructor(message: string, status: number, path: string, body?: unknown) {
+  constructor(message: string, status: number, path: string) {
     super(message);
     this.name = 'OzonPerfApiError';
     this.status = status;
     this.path = path;
-    this.body = body;
   }
 }
 
@@ -116,7 +116,9 @@ export function parseTokenResponse(payload: unknown): {
       : typeof p.expires_in === 'string'
         ? Number(p.expires_in)
         : NaN;
-  if (!token) throw new Error('Performance API: access_token отсутствует');
+  if (!token || !/^[\x21-\x7e]{1,16384}$/.test(token)) {
+    throw new Error('Performance API: неверный формат access_token');
+  }
   if (!Number.isFinite(expires) || expires <= 0)
     throw new Error('Performance API: некорректный expires_in');
   return { token, expiresInSec: expires };
@@ -133,10 +135,20 @@ export function calcTokenTtl(expiresInSec: number): number {
 }
 
 export class OzonPerformanceClient {
-  private readonly creds: OzonPerfCredentials;
+  readonly #creds: OzonPerfCredentials;
+  readonly #cacheKey: string;
+  readonly #prefix: string;
 
   constructor(creds: OzonPerfCredentials) {
-    this.creds = creds;
+    if (looksLikeWbToken(creds.clientSecret) || looksLikeWbToken(creds.clientId)) {
+      throw new Error('Проверьте данные Ozon Performance.');
+    }
+    this.#creds = { ...creds };
+    this.#cacheKey = `perf:token:${creds.accountId}`;
+    // One entry per connection. A saved token is invalid immediately after a credential change.
+    this.#prefix = createHash('sha256')
+      .update(JSON.stringify([creds.accountId, creds.clientId, creds.clientSecret]))
+      .digest('hex') + ':';
   }
 
   /**
@@ -144,7 +156,7 @@ export class OzonPerformanceClient {
    * Redis — основной кэш; in-memory — fallback.
    */
   async getAccessToken(): Promise<string> {
-    const cacheKey = `perf:token:${this.creds.accountId}`;
+    const cacheKey = this.#cacheKey;
     const now = Date.now();
 
     // 1. Redis-like кэш (см. src/lib/redis.ts; пока in-memory shim).
@@ -152,64 +164,94 @@ export class OzonPerformanceClient {
       const { getRedis } = await import('@/lib/redis');
       const redis = getRedis();
       const cached = await redis.get(cacheKey);
-      if (cached) return cached;
+      if (cached?.startsWith(this.#prefix)) return cached.slice(this.#prefix.length);
     } catch {
       // Cache недоступен — fallback на локальный Map.
     }
 
     // 2. Доп-fallback на локальный Map модуля.
     const mem = TOKEN_MEMORY.get(cacheKey);
-    if (mem && mem.expiresAt > now + TOKEN_TTL_SAFETY_SEC * 1000) {
-      return mem.token;
+    if (mem && mem.expiresAt > now && mem.value.startsWith(this.#prefix)) {
+      return mem.value.slice(this.#prefix.length);
     }
 
-    // 3. Запрашиваем свежий.
+    return (await this.issueToken()).token;
+  }
+
+  /** A connection check always contacts Ozon, even if the token cache is warm. */
+  async testConnection(): Promise<number> {
+    return (await this.issueToken()).expiresInSec;
+  }
+
+  private async invalidateToken() {
+    if (TOKEN_MEMORY.get(this.#cacheKey)?.value.startsWith(this.#prefix)) {
+      TOKEN_MEMORY.delete(this.#cacheKey);
+    }
+    try {
+      const { getRedis } = await import('@/lib/redis');
+      const redis = getRedis();
+      if ((await redis.get(this.#cacheKey))?.startsWith(this.#prefix)) {
+        await redis.del(this.#cacheKey);
+      }
+    } catch {
+      // A cache failure must not mask the provider's authentication error.
+    }
+  }
+
+  private async issueToken() {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
     try {
       const res = await fetch(`${BASE_URL}${TOKEN_PATH}`, {
         method: 'POST',
+        redirect: 'error',
+        cache: 'no-store',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
         body: JSON.stringify({
-          client_id: this.creds.clientId,
-          client_secret: this.creds.clientSecret,
+          client_id: this.#creds.clientId,
+          client_secret: this.#creds.clientSecret,
           grant_type: 'client_credentials',
         }),
         signal: controller.signal,
       });
-      const json = (await res.json().catch(() => null)) as unknown;
       if (!res.ok) {
-        // Не логируем сам секрет, но статус + summary полезно.
+        await res.body?.cancel().catch(() => {});
+        if ([400, 401, 403].includes(res.status)) await this.invalidateToken();
         throw new OzonPerfApiError(
           `Performance API token: HTTP ${res.status}`,
           res.status,
           TOKEN_PATH,
-          json,
         );
       }
-      const { token, expiresInSec } = parseTokenResponse(json);
+      const { token, expiresInSec } = parseTokenResponse(await res.json().catch(() => null));
       const ttl = calcTokenTtl(expiresInSec);
 
-      // Кэшируем.
+      const value = this.#prefix + token;
+      const cacheKey = this.#cacheKey;
       try {
         const { getRedis } = await import('@/lib/redis');
         const redis = getRedis();
-        await redis.set(cacheKey, token, 'EX', ttl);
+        await redis.set(cacheKey, value, 'EX', ttl);
       } catch {
         // ignore: упадём только на in-memory map
       }
-      TOKEN_MEMORY.set(cacheKey, { token, expiresAt: now + ttl * 1000 });
-      return token;
+      const oldest = TOKEN_MEMORY.keys().next().value;
+      if (TOKEN_MEMORY.size >= 512 && oldest && !TOKEN_MEMORY.has(cacheKey)) TOKEN_MEMORY.delete(oldest);
+      TOKEN_MEMORY.set(cacheKey, { value, expiresAt: Date.now() + ttl * 1000 });
+      return { token, expiresInSec };
+    } catch (error) {
+      if (error instanceof OzonPerfApiError) throw error;
+      throw new OzonPerfApiError('Не удалось получить токен Ozon Performance.', 0, TOKEN_PATH);
     } finally {
       clearTimeout(timeout);
     }
   }
 
   /**
-   * Низкоуровневый GET-запрос к Performance API. Bearer-авторизация.
+   * Низкоуровневый POST-запрос к Performance API. Bearer-авторизация.
    * Lenient валидация (warning + raw).
    */
   async post<T>(
@@ -242,7 +284,11 @@ export class OzonPerformanceClient {
     schema?: ZodSchema<T>,
     options?: { timeoutMs?: number; retry?: number; strict?: boolean; binary?: boolean },
   ): Promise<T> {
-    const limiter = getLimiter(this.creds.clientId);
+    if (!path.startsWith('/') || path.startsWith('//') || /[\\\r\n]/.test(path)) {
+      throw new OzonPerfApiError('Некорректный путь Ozon Performance.', 400, '');
+    }
+    const endpoint = path.split(/[?#]/, 1)[0];
+    const limiter = getLimiter(this.#creds.clientId);
     let attempt = 0;
     let lastError: unknown = null;
     const maxRetry = options?.retry ?? MAX_RETRIES;
@@ -276,70 +322,44 @@ export class OzonPerformanceClient {
         }
         const res = await fetch(url, {
           method,
+          redirect: 'error',
+          cache: 'no-store',
           headers,
           body: method === 'POST' && body !== undefined ? JSON.stringify(body) : undefined,
           signal: controller.signal,
         });
 
-        if (res.status === 429 || res.status >= 500) {
-          const text = await res.text().catch(() => '');
-          if (attempt < maxRetry) {
-            await sleep(backoffMs(attempt));
-            attempt += 1;
-            continue;
-          }
-          throw new OzonPerfApiError(
-            `Ozon Perf ${res.status} on ${path}: ${text.slice(0, 200)}`,
-            res.status,
-            path,
-            text,
-          );
+        if (!res.ok) {
+          // The catch block handles temporary failures. Never expose an echoed credential.
+          await res.body?.cancel().catch(() => {});
+          if (res.status === 401) await this.invalidateToken();
+          throw new OzonPerfApiError(`Ozon Performance: HTTP ${res.status}`, res.status, endpoint);
         }
 
         if (options?.binary) {
           // CSV / отчёты: возвращаем текст как есть.
-          const text = await res.text();
-          if (!res.ok) {
-            throw new OzonPerfApiError(
-              `Ozon Perf ${res.status} on ${path}: ${text.slice(0, 200)}`,
-              res.status,
-              path,
-              text,
-            );
-          }
-          return text as unknown as T;
+          return (await res.text()) as T;
         }
 
         const json = (await res.json().catch(() => null)) as unknown;
-        if (!res.ok) {
-          throw new OzonPerfApiError(
-            `Ozon Perf ${res.status} on ${path}: ${describeError(json)}`,
-            res.status,
-            path,
-            json,
-          );
-        }
         if (!schema) return json as T;
         const parsed = schema.safeParse(json);
         if (!parsed.success) {
-          const summary = parsed.error.issues
-            .map((i) => i.path.join('.') + ': ' + i.message)
-            .slice(0, 3)
-            .join('; ');
           if (options?.strict) {
             throw new OzonPerfApiError(
-              `Ozon Perf ${path}: ответ не прошёл валидацию (${summary})`,
+              'Ozon Performance вернул ответ неизвестного формата.',
               res.status,
-              path,
-              json,
+              endpoint,
             );
           }
-          console.warn(`[ozon-perf] schema mismatch on ${path}: ${summary}`);
+          console.warn('[ozon-perf] unexpected response format', parsed.error.issues.length);
           return json as T;
         }
         return parsed.data;
       } catch (e) {
-        lastError = e;
+        lastError = e instanceof OzonPerfApiError
+          ? e
+          : new OzonPerfApiError('Нет ответа от Ozon Performance.', 0, endpoint);
         if (
           attempt < maxRetry &&
           !(
@@ -353,25 +373,16 @@ export class OzonPerformanceClient {
           attempt += 1;
           continue;
         }
-        throw e;
+        throw lastError;
       } finally {
         clearTimeout(timeout);
       }
     }
-    throw lastError ?? new Error(`Ozon Perf ${path}: exhausted retries`);
+    throw lastError ?? new Error('Ozon Performance: попытки исчерпаны');
   }
 }
 
 function backoffMs(attempt: number): number {
   const base = [500, 1500, 4000][attempt] ?? 8000;
   return base + Math.floor(Math.random() * 200);
-}
-
-function describeError(payload: unknown): string {
-  if (!payload || typeof payload !== 'object') return 'unknown';
-  const p = payload as Record<string, unknown>;
-  if (typeof p.message === 'string') return p.message;
-  if (typeof p.code === 'string') return p.code;
-  if (typeof p.error === 'string') return p.error;
-  return JSON.stringify(payload).slice(0, 200);
 }

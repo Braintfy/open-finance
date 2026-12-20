@@ -7,7 +7,7 @@
 'use client';
 
 import { useQuery } from '@tanstack/react-query';
-import type { AccountPublic, MarketplaceKind } from '@/lib/marketplaces/types';
+import { isTransferOnly, type AccountPublic, type MarketplaceKind } from '@/lib/marketplaces/types';
 
 async function fetchAccounts(marketplace?: MarketplaceKind): Promise<AccountPublic[]> {
   const url = marketplace
@@ -16,7 +16,9 @@ async function fetchAccounts(marketplace?: MarketplaceKind): Promise<AccountPubl
   const res = await fetch(url);
   const data = await res.json();
   if (!data.ok) throw new Error(data.error ?? 'Failed to load accounts');
-  return data.accounts as AccountPublic[];
+  const accounts = data.accounts as AccountPublic[];
+  // Ozon dashboards pick the first store. Never replace it with a transfer-only source.
+  return marketplace === 'ozon' ? accounts.filter((a) => !isTransferOnly(a.syncSettings)) : accounts;
 }
 
 export function useMarketplaceAccounts(args?: { marketplace?: MarketplaceKind }) {

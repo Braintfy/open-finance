@@ -15,6 +15,8 @@ import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { stockItemLinks, stockItems } from '@/lib/db/schema/stock';
 import { marketplaceAccounts } from '@/lib/db/schema/marketplaces';
+import { stockAccountRef, stockLinkMatches, type StockLinkRefs } from '@/lib/marketplaces/stock-link';
+import { isTransferOnly, type MarketplaceKind } from '@/lib/marketplaces/types';
 import { unitProducts } from '@/lib/db/schema/unit-economics';
 import {
   extractPackQty,
@@ -184,6 +186,7 @@ export async function runOzonImport(
         ),
       );
 
+    await assertLinkRefsBelongToTenant(tx, ctx, products.map(({ accountId }) => ({ accountId })));
     const problems: OzonImportResult['problems'] = [];
     let itemsCreated = 0;
     let linksCreated = 0;
@@ -391,16 +394,12 @@ export async function getMatchingScreen(
   return { rows, items };
 }
 
-export interface SaveLinkInput {
+export interface SaveLinkInput extends StockLinkRefs {
   itemId: string;
-  channel?: 'ozon' | 'wb' | 'yandex' | 'site';
-  scopeKey?: string | null;
   externalId: string;
   externalSku?: string | null;
   /** Подтверждённый человеком множитель «3 банки» → 3. */
   qtyPerUnit?: number;
-  unitProductId?: string | null;
-  accountId?: string | null;
   matchSource?: 'manual' | 'barcode' | 'name' | 'sku';
   matchConfidence?: number;
 }
@@ -419,14 +418,20 @@ type StockTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 async function assertLinkRefsBelongToTenant(
   tx: StockTx,
   ctx: StockCtx,
-  links: ReadonlyArray<Pick<SaveLinkInput, 'unitProductId' | 'accountId'>>,
+  links: ReadonlyArray<StockLinkRefs>,
 ): Promise<void> {
+  const products = new Map<string, { marketplace: MarketplaceKind; accountId: string | null }>();
+  const accounts = new Map<string, MarketplaceKind>();
   const productIds = Array.from(
     new Set(links.map((l) => l.unitProductId).filter((v): v is string => Boolean(v))),
   );
   if (productIds.length > 0) {
     const known = await tx
-      .select({ id: unitProducts.id })
+      .select({
+        id: unitProducts.id,
+        marketplace: unitProducts.marketplace,
+        accountId: unitProducts.marketplaceAccountId,
+      })
       .from(unitProducts)
       .where(
         and(eq(unitProducts.tenantId, ctx.tenantId), inArray(unitProducts.id, productIds)),
@@ -437,14 +442,19 @@ async function assertLinkRefsBelongToTenant(
         'В сшивке указана карточка товара из другого аккаунта',
       );
     }
+    for (const product of known) products.set(product.id, product);
   }
 
   const accountIds = Array.from(
-    new Set(links.map((l) => l.accountId).filter((v): v is string => Boolean(v))),
+    new Set(links.map(stockAccountRef).filter((v): v is string => Boolean(v))),
   );
   if (accountIds.length > 0) {
     const known = await tx
-      .select({ id: marketplaceAccounts.id })
+      .select({
+        id: marketplaceAccounts.id,
+        marketplace: marketplaceAccounts.marketplace,
+        syncSettings: marketplaceAccounts.syncSettings,
+      })
       .from(marketplaceAccounts)
       .where(
         and(
@@ -455,6 +465,15 @@ async function assertLinkRefsBelongToTenant(
     if (known.length !== accountIds.length) {
       throw new StockError('bad_request', 'В сшивке указан магазин из другого аккаунта');
     }
+    for (const store of known) {
+      if (!isTransferOnly(store.syncSettings)) accounts.set(store.id, store.marketplace);
+    }
+  }
+  if (!links.every((link) => stockLinkMatches(link, accounts, products))) {
+    throw new StockError(
+      'bad_request',
+      'Проверьте площадку, магазин и карточку товара. Магазин только для переноса привязать к складу нельзя.',
+    );
   }
 }
 

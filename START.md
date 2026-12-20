@@ -3,11 +3,11 @@
 > Первый файл AI-агента в новой сессии. Триггер: «загрузи контекст Open Finance» / «прогрев of».
 > Остальная документация — **по запросу**, не по умолчанию.
 
-## Bootstrap (3 шага, ~21K токенов)
+## Bootstrap (3 шага, ~22K токенов)
 
-1. **`START.md`** (этот файл, ~5,6K токенов) — карта проекта, правила, маршрутизация.
-2. **`MEMORY.md`** (**~15,6K токенов**, ~360 строк) — текущее состояние, инварианты, активные грабли. Детальные нарративы вынесены в `docs/memory-archive/` — читать только по запросу.
-3. **`git log --oneline -20`** (~0.5K) — последние коммиты.
+1. **`START.md`** (этот файл, ~5,7K токенов) — карта проекта, правила, маршрутизация.
+2. **`MEMORY.md`** (**~15,7K токенов**, ~360 строк) — текущее состояние, инварианты, активные грабли. Детальные нарративы вынесены в `docs/memory-archive/` — читать только по запросу.
+3. **`git log --oneline -20`** (~1K) — последние коммиты.
 
 После этого можно работать любой сложности. Дальше — **только релевантное конкретной задаче** (см. таблицу маршрутизации).
 
@@ -93,6 +93,7 @@ src/
 | **Ozon Seller API / Performance API** | `src/lib/marketplaces/{types,crypto,queries,use-accounts}.ts`, `src/lib/marketplaces/ozon/{client,endpoints,types,upsert,upsert-plan,sync/*}.ts`, `src/app/api/marketplaces/**`, `src/app/app/settings/integrations/*`, `src/components/marketplaces/*`. Rules: `marketplaces.mdc`. При работе с API смотреть `OZON_API_VERSION_MAP` в `endpoints.ts`. **`OzonClient.post()` lenient** (warning + raw на Zod fail) — `{ strict: true }` для критичных. **Sync upsert идемпотентен через `planUnitProductUpsertFromOzon()`** (pure function, unit-тесты в `scripts/test-ozon-upsert.ts`). |
 | **Ozon Analytics (per-product, KPI, ABC, campaigns)** | Блоки `unit.ozon-*` в `src/lib/blocks/catalog/`, `src/components/unit-economics/ozon-analytics-*`, `src/app/api/marketplaces/ozon/{kpi,timeseries,top-ads,abc,campaigns,search-phrases,cluster-stocks-v2}/route.ts`. Все используют MSC `query-period.ts`. Ads totals — `src/lib/marketplaces/ozon/ads-totals.ts`. Rules: `marketplaces.mdc`. |
 | **Куда движется проект / что делать дальше** | **`docs/HUB_PLAN.md`** — канон с 2026-11-17 (приватный хаб: аналитика → WB → Ozon → сайты и остатки). Прежний роадмап — `docs/ROADMAP_V2.md`: этапы после `LK_V2_PLAN` (корректность расчётов → юнитка → финансовый контур P&L → аналитика → цифровизация бизнеса (сайты+маркетплейсы) → публичный запуск → обвязка). Там же — открытые вопросы к пользователю, без ответов на которые этапы D/F не начинать. |
+| **Перенос товаров Ozon → WB** | [Инструкция и архитектура](docs/PRODUCT_TRANSFER.md) — подключение, предпросмотр, документы и шаблоны, публикация, журнал, остатки FBS и проверка на Mac. |
 | **Roadmap marketplace-интеграций** | `docs/MARKETPLACES_FUTURE_PLAN.md`, `docs/OZON_ADS_GAP.md`, `docs/MARKETPLACES_OZON_PERFORMANCE.md`. |
 | **Unit Economics (калькуляторы, multi-table, my store)** | `src/lib/unit-economics/{types,bindings,store-formula,ozon-to-my-store}.ts`, директории `src/lib/unit-economics/{ozon,yandex}/` (calculate, tariffs-*), `src/components/unit-economics/*`, `src/app/api/unit-economics/**`. Rules: `unit-economics.mdc`. |
 | **Sheet / custom.data / excel.cell** | `src/lib/blocks/catalog/{sheet,custom-data,excel-cell}.tsx`, `docs/CUSTOM_DATA_BLOCK.md`. |

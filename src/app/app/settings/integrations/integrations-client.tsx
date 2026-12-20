@@ -10,6 +10,8 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import Link from 'next/link';
 import {
   Plus,
   RefreshCcw,
@@ -52,6 +54,7 @@ import {
 import {
   DEFAULT_OZON_SYNC_SETTINGS,
   isPremiumPlan,
+  isTransferOnly,
   OZON_FULL_STAGES,
   type OzonStageKind,
   type OzonSyncSettings,
@@ -183,7 +186,9 @@ export function IntegrationsClient({
   initialAccounts: AccountPublic[];
   tenantPlan: string;
 }) {
-  const [accounts, setAccounts] = useState<AccountPublic[]>(initialAccounts);
+  const [allAccounts, setAccounts] = useState<AccountPublic[]>(initialAccounts);
+  const accounts = allAccounts.filter((account) => account.marketplace === 'ozon');
+  const wbAccounts = allAccounts.filter((account) => account.marketplace === 'wb');
   const [showCreate, setShowCreate] = useState(false);
 
   const isPremium = isPremiumPlan(tenantPlan);
@@ -269,11 +274,22 @@ export function IntegrationsClient({
 
       <Alert className="text-xs">
         <AlertDescription>
-          Read-only ключа достаточно — мы только читаем данные. После
-          подключения нажмите «Тест подключения», затем «Синхронизировать сейчас».
+          Для загрузки данных из Ozon достаточно ключа с правами чтения нужных разделов.
+          Магазины, подключённые для переноса на WB, синхронизируются только после подтверждения.
           Полная синхронизация большого магазина может занять несколько минут.
         </AlertDescription>
       </Alert>
+
+      <section className="rounded-lg border bg-card p-4 text-sm">
+        <h2 className="font-medium">Wildberries</h2>
+        <p className="mt-1 text-xs text-muted-foreground">
+          {wbAccounts.length ? wbAccounts.map((a) => a.name).join(' · ') : 'Магазин пока не подключён.'}
+        </p>
+        <Link className="mt-2 inline-flex items-center gap-1 font-medium hover:underline" href="/app/marketplaces/transfer">
+          {wbAccounts.length ? 'Открыть перенос товаров' : 'Подключить WB для переноса товаров'}
+          <ChevronRight className="h-4 w-4" />
+        </Link>
+      </section>
 
       {showCreate && (
         <CreateAccountDialog
@@ -295,6 +311,9 @@ function AccountCard({
   account: AccountPublic;
   onChange: () => void;
 }) {
+  const queryClient = useQueryClient();
+  const transferOnly = isTransferOnly(account.syncSettings);
+  const [showEnableSync, setShowEnableSync] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [settings, setSettings] = useState<OzonSyncSettings>({
     ...DEFAULT_OZON_SYNC_SETTINGS,
@@ -384,19 +403,32 @@ function AccountCard({
     });
   }, [settings, account.syncSettings]);
 
-  async function saveSettings() {
+  async function saveSettings(action: 'stages' | 'enable') {
+    if (savingSettings || (action === 'enable' && (!transferOnly || dirtySettings))) return;
+    const stages = { ...settings };
+    delete stages.transferOnly;
     setSavingSettings(true);
+    setSavedSettingsAt(null);
+    setTestResult(null);
     try {
       const res = await fetch(`/api/marketplaces/accounts/${account.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ syncSettings: settings }),
+        body: JSON.stringify({ syncSettings: action === 'enable' ? { transferOnly: false } : stages }),
       });
       const data = await res.json();
-      if (data.ok) {
-        setSavedSettingsAt(new Date().toLocaleTimeString('ru-RU'));
-        onChange();
+      if (!res.ok || !data.ok) {
+        setTestResult({ ok: false, message: data.error ?? 'Не удалось сохранить настройки.' });
+        return;
       }
+      if (action === 'enable') {
+        setTestResult({ ok: true, message: 'Синхронизация разрешена. Её можно запустить вручную.' });
+        void queryClient.invalidateQueries({ queryKey: ['marketplace-accounts', 'ozon'] });
+      }
+      setSavedSettingsAt(new Date().toLocaleTimeString('ru-RU'));
+      onChange();
+    } catch {
+      setTestResult({ ok: false, message: 'Не удалось проверить сохранение. Обновите страницу.' });
     } finally {
       setSavingSettings(false);
     }
@@ -456,8 +488,17 @@ function AccountCard({
   }
 
   async function removeAccount() {
-    await fetch(`/api/marketplaces/accounts/${account.id}`, { method: 'DELETE' });
-    onChange();
+    try {
+      const response = await fetch(`/api/marketplaces/accounts/${account.id}`, { method: 'DELETE' });
+      const data = await response.json();
+      if (!response.ok || !data.ok) {
+        setTestResult({ok:false,message:data.error || 'Не удалось удалить магазин.'});
+        return;
+      }
+      onChange();
+    } catch {
+      setTestResult({ok:false,message:'Не удалось проверить удаление магазина. Обновите страницу.'});
+    }
   }
 
   return (
@@ -478,7 +519,7 @@ function AccountCard({
             <div className="truncate text-sm font-semibold">{account.name}</div>
             <div className="truncate text-[11px] text-muted-foreground">
               Client-Id {account.clientId} ·{' '}
-              {account.lastSyncAt
+              {transferOnly ? 'Только перенос на WB' : account.lastSyncAt
                 ? `Последняя успешная синхронизация ${new Date(account.lastSyncAt).toLocaleString('ru-RU')}`
                 : 'Ещё не синхронизировано'}
               {account.analyticsCoveredThrough
@@ -503,24 +544,38 @@ function AccountCard({
               в ozon_analytics_daily не закрывается никогда. По умолчанию
               включены только date-aware стейджи (analyticsData/orders/perf*),
               каталог-стейджи opt-in. Альтернатива «Синхронизировать» (full). */}
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => setSyncDialogOpen(true)}
-            disabled={syncing}
-            title={
-              account.lastSyncAt || account.analyticsCoveredThrough
-                ? `${describePreset('auto', account.lastSyncAt, undefined, account.analyticsCoveredThrough)}. Откроется диалог с настройками.`
-                : 'Открыть диалог синхронизации с выбором диапазона и стейджей'
-            }
-          >
-            <CloudDownload />
-            Догрузить
-          </Button>
-          <Button size="sm" onClick={startSync} disabled={syncing}>
-            {syncing ? <Loader2 className="animate-spin" /> : <RefreshCcw />}
-            {syncing ? 'Синхронизация…' : 'Синхронизировать'}
-          </Button>
+          {transferOnly ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={savingSettings || dirtySettings}
+              onClick={() => setShowEnableSync(true)}
+            >
+              {savingSettings ? <Loader2 className="animate-spin" /> : <RefreshCcw />}
+              Включить синхронизацию
+            </Button>
+          ) : (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setSyncDialogOpen(true)}
+                disabled={syncing}
+                title={
+                  account.lastSyncAt || account.analyticsCoveredThrough
+                    ? `${describePreset('auto', account.lastSyncAt, undefined, account.analyticsCoveredThrough)}. Откроется диалог с настройками.`
+                    : 'Открыть диалог синхронизации с выбором диапазона и стейджей'
+                }
+              >
+                <CloudDownload />
+                Догрузить
+              </Button>
+              <Button size="sm" onClick={startSync} disabled={syncing}>
+                {syncing ? <Loader2 className="animate-spin" /> : <RefreshCcw />}
+                {syncing ? 'Синхронизация…' : 'Синхронизировать'}
+              </Button>
+            </>
+          )}
           <Button
             size="sm"
             variant="outline"
@@ -531,6 +586,14 @@ function AccountCard({
           </Button>
         </div>
       </div>
+
+      {transferOnly && (
+        <p className="border-b bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+          {dirtySettings
+            ? 'Сохраните выбранные разделы перед включением синхронизации.'
+            : 'Сейчас каталог используется только для переноса на WB. Синхронизацию с Open Finance может включить владелец или администратор.'}
+        </p>
+      )}
 
       {testResult && (
         <div
@@ -747,7 +810,7 @@ function AccountCard({
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={saveSettings}
+                  onClick={() => saveSettings('stages')}
                   disabled={!dirtySettings || savingSettings}
                 >
                   <Save /> {savingSettings ? 'Сохраняем…' : 'Сохранить'}
@@ -787,8 +850,9 @@ function AccountCard({
               })}
             </div>
             <div className="mt-1.5 text-[10px] text-muted-foreground">
-              Авто-синхронизация по расписанию будет добавлена в следующей
-              итерации (запланировано).
+              {transferOnly
+                ? 'Выбор разделов не включает синхронизацию.'
+                : 'Если на сервере настроено расписание, эти разделы обновляются автоматически.'}
             </div>
           </section>
 
@@ -854,6 +918,32 @@ function AccountCard({
             )}
           </section>
         </div>
+      )}
+
+      {showEnableSync && transferOnly && (
+        <AlertDialog open onOpenChange={setShowEnableSync}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Включить синхронизацию Ozon?</AlertDialogTitle>
+              <AlertDialogDescription>
+                Для магазина «{account.name}» (Client-Id {account.clientId}) станет доступна
+                ручная синхронизация. Если на сервере настроено расписание, Open Finance также
+                начнёт автоматически загружать выбранные данные, включая товары, цены и остатки.
+                Проверьте права ключа Ozon.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <p className="text-sm">
+              Если артикулы разных магазинов Ozon совпадают, данные этого магазина могут заменить
+              сведения о товарах другого магазина в «Юнит-экономике».
+            </p>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Отмена</AlertDialogCancel>
+              <AlertDialogAction onClick={() => saveSettings('enable')}>
+                Включить синхронизацию
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       )}
 
       {showDelete && (

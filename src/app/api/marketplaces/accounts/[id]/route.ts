@@ -5,6 +5,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { requireTenantRoute } from '@/lib/auth/guards';
+import { canTransfer } from '@/lib/product-transfer/queries';
 import {
   deleteAccount,
   getAccount,
@@ -46,6 +47,13 @@ export async function PATCH(req: Request, ctx: RouteCtx) {
     const t = await requireTenantRoute();
     if (!t.ok) return t.response;
 
+    if (!await canTransfer(t.ctx)) {
+      return NextResponse.json({ok:false,error:'Управлять магазинами может владелец или администратор.'},{status:403});
+    }
+    const existing = await getAccount({ tenantId: t.ctx.tenantId, id });
+    if (existing?.marketplace === 'wb') {
+      return NextResponse.json({ ok: false, error: 'Обновите токен в разделе «Перенос товаров» для проверки продавца.' }, { status: 409 });
+    }
     let body: z.infer<typeof UpdateAccountSchema>;
     try {
       body = UpdateAccountSchema.parse(await req.json());
@@ -54,6 +62,12 @@ export async function PATCH(req: Request, ctx: RouteCtx) {
       return NextResponse.json({ ok: false, error: msg }, { status: 400 });
     }
 
+    if (body.clientId !== undefined && body.clientId !== existing?.clientId) {
+      return NextResponse.json({ok:false,error:'Чтобы сменить продавца, подключите новый магазин.'},{status:409});
+    }
+    if (body.syncSettings?.transferOnly === false && existing?.marketplace !== 'ozon') {
+      return NextResponse.json({ ok: false, error: 'Выберите магазин Ozon.' }, { status: 409 });
+    }
     const updated = await updateAccount({
       tenantId: t.ctx.tenantId,
       id,
@@ -67,8 +81,8 @@ export async function PATCH(req: Request, ctx: RouteCtx) {
       accounts: [updated],
     });
     return NextResponse.json({ ok: true, account: publicAccount });
-  } catch (e) {
-    console.error('[marketplaces] PATCH /accounts/[id] failed:', e);
+  } catch {
+    console.error('[marketplaces] PATCH /accounts/[id] failed');
     return NextResponse.json(
       { ok: false, error: 'Internal error' },
       { status: 500 },
@@ -81,10 +95,17 @@ export async function DELETE(_req: Request, ctx: RouteCtx) {
     const { id } = await ctx.params;
     const t = await requireTenantRoute();
     if (!t.ok) return t.response;
+    if (!await canTransfer(t.ctx)) {
+      return NextResponse.json({ok:false,error:'Управлять магазинами может владелец или администратор.'},{status:403});
+    }
     await deleteAccount({ tenantId: t.ctx.tenantId, id });
     return NextResponse.json({ ok: true });
   } catch (e) {
-    console.error('[marketplaces] DELETE /accounts/[id] failed:', e);
+    const err = e as {code?:string;cause?:{code?:string}};
+    if ((err?.cause?.code ?? err?.code) === '23503') {
+      return NextResponse.json({ok:false,error:'Магазин связан с журналом переноса. Удаление заблокировано.'},{status:409});
+    }
+    console.error('[marketplaces] DELETE /accounts/[id] failed');
     return NextResponse.json(
       { ok: false, error: 'Internal error' },
       { status: 500 },

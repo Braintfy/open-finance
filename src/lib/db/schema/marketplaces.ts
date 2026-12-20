@@ -30,6 +30,8 @@ export type AccountStatus = 'active' | 'error' | 'disabled';
  * и оркестратором синхронизации. Все поля опциональные с дефолтом true.
  */
 export type OzonSyncSettings = {
+  /** A catalog source connected for migration requires opt-in before regular sync. */
+  transferOnly?: boolean;
   products?: boolean;
   prices?: boolean;
   stocks?: boolean;

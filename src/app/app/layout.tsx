@@ -23,6 +23,7 @@ import {
   Store,
   BarChart3,
   Warehouse,
+  ArrowRightLeft,
 } from 'lucide-react';
 import { auth } from '@/lib/auth';
 import { LogoutButton } from '@/components/logout-button';
@@ -144,6 +145,7 @@ async function SidebarNav({ session, isAdmin }: { session: Session; isAdmin: boo
     { key: 'unit-economics', href: '/app/unit-economics', label: 'Юнит-экономика', icon: Calculator },
     { key: 'warehouse', href: '/app/warehouse', label: 'Склад', icon: Warehouse },
     { key: 'marketplaces-ozon', href: '/app/marketplaces/ozon', label: 'Аналитика', icon: BarChart3 },
+    { key: 'product-transfer', href: '/app/marketplaces/transfer', label: 'Перенос товаров', icon: ArrowRightLeft },
     { key: 'boards', href: '/app/boards', label: 'Мои доски', icon: LayoutGrid },
     { key: 'marketplace', href: '/app/marketplace', label: 'Маркет блоков', icon: Store },
     { key: 'deadlines', href: '/app/deadlines', label: 'Дедлайны', icon: Calendar },
@@ -227,6 +229,7 @@ function NavLink({
   return (
     <Link
       href={href}
+      prefetch={href === '/app/deadlines' ? false : undefined}
       className="flex items-center gap-2 rounded-md px-2 py-1.5 text-[13px] text-foreground/80 transition-colors hover:bg-accent hover:text-foreground"
     >
       <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />

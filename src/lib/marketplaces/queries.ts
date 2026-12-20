@@ -32,6 +32,7 @@ import {
 import {
   DEFAULT_OZON_SYNC_SETTINGS,
   isPremiumPlan,
+  checkedMarketplaceKey,
   type AccountPublic,
   type MarketplaceKind,
 } from '@/lib/marketplaces/types';
@@ -172,15 +173,19 @@ export async function updateAccount(args: {
       : null;
   }
   if (args.patch.status !== undefined) updates.status = args.patch.status;
-  if (args.patch.syncSettings !== undefined) {
-    updates.syncSettings = args.patch.syncSettings;
-  }
   if (args.patch.companyInfo !== undefined) {
     updates.companyInfo = args.patch.companyInfo;
   }
   const [row] = await db
     .update(marketplaceAccounts)
-    .set(updates)
+    .set({
+      ...updates,
+      // Merge atomically. A stage-only change must preserve the transfer restriction,
+      // and an explicit opt-in must preserve the owner's selected stages.
+      ...(args.patch.syncSettings !== undefined && {
+        syncSettings: sql`${marketplaceAccounts.syncSettings} || ${JSON.stringify(args.patch.syncSettings)}::jsonb`,
+      }),
+    })
     .where(
       and(
         eq(marketplaceAccounts.tenantId, args.tenantId),
@@ -193,10 +198,11 @@ export async function updateAccount(args: {
 
 /** Расшифровать Performance Client Secret. Только серверный код. */
 export function decryptAccountPerfSecret(
-  account: MarketplaceAccount,
+  account: Pick<MarketplaceAccount, 'marketplace' | 'perfClientSecretEnc'>,
 ): string | null {
-  if (!account.perfClientSecretEnc) return null;
-  return decryptSecret(account.perfClientSecretEnc);
+  const encoded = account.perfClientSecretEnc;
+  if (account.marketplace !== 'ozon' || !encoded) return null;
+  return checkedMarketplaceKey(account.marketplace, 'ozon', () => decryptSecret(encoded));
 }
 
 /**
@@ -267,8 +273,12 @@ export async function deleteAccount(args: {
 }
 
 /** Расшифровать api_key. Только внутри серверного кода. */
-export function decryptAccountApiKey(account: MarketplaceAccount): string {
-  return decryptSecret(account.apiKeyEnc);
+export function decryptAccountApiKey(
+  account: Pick<MarketplaceAccount, 'marketplace' | 'apiKeyEnc'>,
+  expected: MarketplaceKind = 'ozon',
+): string {
+  // Legacy diagnostics default to Ozon. Other callers must opt in to their own provider.
+  return checkedMarketplaceKey(account.marketplace, expected, () => decryptSecret(account.apiKeyEnc));
 }
 
 /**

@@ -20,11 +20,11 @@
 //
 // Скрипт read-only: в БД не пишет, только читает креды/транзакции и дёргает API.
 
-import { sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../src/lib/db/client';
 import { marketplaceAccounts, ozonRealization } from '../src/lib/db/schema/marketplaces';
 import { decryptAccountApiKey } from '../src/lib/marketplaces/queries';
-import { OzonClient } from '../src/lib/marketplaces/ozon/client';
+import { OzonApiError, OzonClient } from '../src/lib/marketplaces/ozon/client';
 import { RealizationResponseSchema } from '../src/lib/marketplaces/ozon/types';
 import {
   MISMATCH_TOLERANCE_RUB,
@@ -231,9 +231,20 @@ async function main() {
   const full = process.argv.includes('--full');
   const monthArg = process.argv.find((a) => a.startsWith('--month='))?.slice('--month='.length);
 
-  const rows = await db.select().from(marketplaceAccounts);
-
-  const accounts = filterId ? rows.filter((r) => r.id === filterId) : rows;
+  const accounts = await db
+    .select({
+      id: marketplaceAccounts.id,
+      tenantId: marketplaceAccounts.tenantId,
+      name: marketplaceAccounts.name,
+      marketplace: marketplaceAccounts.marketplace,
+      clientId: marketplaceAccounts.clientId,
+      apiKeyEnc: marketplaceAccounts.apiKeyEnc,
+    })
+    .from(marketplaceAccounts)
+    .where(and(
+      eq(marketplaceAccounts.marketplace, 'ozon'),
+      filterId ? eq(marketplaceAccounts.id, filterId) : undefined,
+    ));
   if (accounts.length === 0) {
     console.log('Аккаунтов Ozon не найдено.');
     return;
@@ -241,7 +252,11 @@ async function main() {
 
   const stored = await db
     .select({ n: sql<number>`count(*)::int` })
-    .from(ozonRealization);
+    .from(ozonRealization)
+    .where(and(
+      inArray(ozonRealization.tenantId, accounts.map((account) => account.tenantId)),
+      inArray(ozonRealization.accountId, accounts.map((account) => account.id)),
+    ));
   console.log(`Строк в ozon_realization сейчас: ${stored[0]?.n ?? 0}\n`);
 
   let year: number;
@@ -277,9 +292,8 @@ async function main() {
     let apiKey: string;
     try {
       apiKey = decryptAccountApiKey(acc);
-    } catch (e) {
-      console.log(`  ключ не расшифровался: ${(e as Error).message}`);
-      console.log('  → ключи, вероятно, зашифрованы другим MARKETPLACE_SECRET_KEY.\n');
+    } catch {
+      console.log('  Пропуск. Проверьте подключение Ozon и ключ шифрования.\n');
       continue;
     }
 
@@ -293,7 +307,7 @@ async function main() {
         // а не прогнать её через возможно неверную схему.
         res = (await client.post('/v2/finance/realization', c.body)) as unknown;
       } catch (e) {
-        console.log(`FAIL — ${(e as Error).message.slice(0, 120)}`);
+        console.log(e instanceof OzonApiError ? `FAIL — Ozon HTTP ${e.status}` : 'FAIL — запрос не выполнен');
         continue;
       }
 

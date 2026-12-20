@@ -86,7 +86,9 @@ pnpm check:tenant-isolation
 `unit_imports`, `unit_economics_tabs`, `inbox_channels`, `inbox_messages`,
 `marketplace_accounts`, `ozon_*` (данные синка), `ai_agents`, `ai_usage`,
 `ai_audit_log`, `memory_chunks`, `user_ai_credentials`, `ozon_ai_insight_reports`,
-`account_deletion_requests`.
+`account_deletion_requests`, `product_transfer_drafts`, `product_transfers`.
+
+В [переносе товаров](PRODUCT_TRANSFER.md) черновик ограничен парой магазинов, пользователем и активным кабинетом. Журнал общий для пары магазинов внутри организации. При резервировании артикула также проверяются другие источники того же назначения WB в пределах `tenant_id`.
 
 ## Будущее усиление: Postgres RLS
 

@@ -15,7 +15,7 @@
 //
 // Скрипт read-only (write в БД не делает).
 
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { db } from '../src/lib/db/client';
 import {
   marketplaceAccounts,
@@ -24,7 +24,7 @@ import {
   ozonOrders,
 } from '../src/lib/db/schema/marketplaces';
 import { decryptAccountApiKey } from '../src/lib/marketplaces/queries';
-import { OzonClient } from '../src/lib/marketplaces/ozon/client';
+import { OzonApiError, OzonClient } from '../src/lib/marketplaces/ozon/client';
 import {
   getClusterListSeller,
   analyticsStockOnWarehouses,
@@ -32,6 +32,10 @@ import {
   getStocksByWarehouseFbs,
   productInfoStocks,
 } from '../src/lib/marketplaces/ozon/endpoints';
+
+function apiFailure(error: unknown) {
+  return error instanceof OzonApiError ? `Ozon HTTP ${error.status}` : 'Запрос не выполнен';
+}
 
 async function main() {
   const filterAccountId = process.argv[2] && !process.argv[2].startsWith('--')
@@ -60,11 +64,10 @@ async function main() {
       apiKeyEnc: marketplaceAccounts.apiKeyEnc,
     })
     .from(marketplaceAccounts)
-    .where(
-      filterAccountId
-        ? eq(marketplaceAccounts.id, filterAccountId)
-        : eq(marketplaceAccounts.marketplace, 'ozon'),
-    );
+    .where(and(
+      eq(marketplaceAccounts.marketplace, 'ozon'),
+      filterAccountId ? eq(marketplaceAccounts.id, filterAccountId) : undefined,
+    ));
 
   if (accounts.length === 0) {
     console.error('No accounts found.');
@@ -197,9 +200,7 @@ async function main() {
     // 4. Live Seller API sanity-call (по --live флагу)
     if (live && acc.clientId && acc.apiKeyEnc) {
       try {
-        const apiKey = decryptAccountApiKey({
-          apiKeyEnc: acc.apiKeyEnc,
-        } as unknown as Parameters<typeof decryptAccountApiKey>[0]);
+        const apiKey = decryptAccountApiKey(acc);
         const client = new OzonClient({ clientId: acc.clientId, apiKey });
 
         console.log('  --- Live Seller API check ---');
@@ -218,7 +219,7 @@ async function main() {
           } catch (e) {
             console.error(
               `  POST /v1/cluster/list ${clusterType.replace('CLUSTER_TYPE_', '').padEnd(4)}: ✗`,
-              e instanceof Error ? e.message : e,
+              apiFailure(e),
             );
           }
         }
@@ -229,7 +230,7 @@ async function main() {
             stocks.rows.slice(0, 2).map((r) => `${r.sku ?? '?'}@${r.warehouse_name ?? '?'}=${r.free_to_sell_amount ?? 0}`).join(', '),
           );
         } catch (e) {
-          console.error('  POST /v2/analytics/stock_on_warehouses: ✗', e instanceof Error ? e.message : e);
+          console.error('  POST /v2/analytics/stock_on_warehouses: ✗', apiFailure(e));
         }
         // Этап 2b: собственные склады продавца. Проверяем ту же пару вызовов,
         // что делает стейдж fbsWarehouseStocks.
@@ -264,11 +265,11 @@ async function main() {
         } catch (e) {
           console.error(
             '  FBS-склады (warehouse/list + stocks-by-warehouse/fbs): ✗',
-            e instanceof Error ? e.message : e,
+            apiFailure(e),
           );
         }
-      } catch (e) {
-        console.error('  Live API check skipped: cannot decrypt api_key:', e instanceof Error ? e.message : e);
+      } catch {
+        console.error('  Live API check skipped. Проверьте подключение Ozon и ключ шифрования.');
       }
     }
 

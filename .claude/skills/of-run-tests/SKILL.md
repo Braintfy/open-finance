@@ -33,11 +33,14 @@ pnpm tsx scripts/test-<name>.ts     # exit 1 при провале, в выво�
 | KPI / cashflow | `kpi-grid-config`, `cashflow-kpi`, `tinkoff-import` |
 | AI | `prompt-resolver`, `vision-router`, `ozon-ai-insights-parse` |
 | Воркспейсы («кабинеты») | `workspace-templates` |
+| [Перенос Ozon → WB](../../../docs/PRODUCT_TRANSFER.md) | `transfer-credentials`, `transfer-ozon`, `transfer-wb`, `transfer-planner`, `transfer-draft`, `transfer-workflow` |
 | VPN / VLESS | `vless-parse` |
 
 Если домен неочевиден — `ls scripts/ | grep '^test-'` и выбрать по именам. **Карту не считать полной**: при добавлении нового `scripts/test-*.ts` дописывать сюда строку (иначе домен молча выпадает из прогонов).
 
 ## Прогон всех
+
+Перед полным прогоном проверьте зависимости скриптов. В частности, `test-ozon-realization.ts` и `test-ozon-warehouse-stocks.ts` используют базу и внешние API. Для автономной проверки переноса выберите шесть скриптов из таблицы.
 
 ```bash
 fails=""; for f in scripts/test-*.ts; do pnpm tsx "$f" >/tmp/of-test.log 2>&1 || fails="$fails $f"; done; echo "FAILED:${fails:- none}"

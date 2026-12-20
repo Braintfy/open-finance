@@ -1,7 +1,10 @@
 ---
-description: Ozon Seller API + Performance API integration, sync stages
+description: Ozon Seller and Performance API, Wildberries product transfer, sync stages
 globs:
   - "src/lib/marketplaces/**"
+  - "src/lib/product-transfer/**"
+  - "src/components/product-transfer/**"
+  - "src/app/api/product-transfer/**"
   - "src/app/api/marketplaces/**"
   - "src/components/unit-economics/ozon-*"
   - "src/components/marketplaces/**"
@@ -9,9 +12,11 @@ globs:
   - "src/app/app/marketplaces/**"
 ---
 
-# Marketplace integrations — Ozon
+# Marketplace integrations — Ozon и Wildberries
 
-## Архитектурный поток
+Для переноса Ozon → WB открыть [инструкцию и схему](../../docs/PRODUCT_TRANSFER.md). Справочники и предварительная загрузка работают на чтение. Создание карточек и начальные остатки требуют раздельного подтверждения. При добавлении вызова API проверить тип площадки до расшифровки ключа.
+
+## Архитектурный поток синхронизации Ozon
 
 ```
 Settings → Integrations → AccountCard

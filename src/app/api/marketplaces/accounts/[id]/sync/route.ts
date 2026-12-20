@@ -9,7 +9,9 @@ import { auth } from '@/lib/auth';
 import { createSyncJob, getAccount } from '@/lib/marketplaces/queries';
 import { resolveStagesToRun, runFullSync } from '@/lib/marketplaces/ozon/sync/full';
 import {
+  isTransferOnly,
   OZON_ALL_STAGES,
+  TRANSFER_ONLY_MESSAGE,
   type OzonStageKind,
 } from '@/lib/marketplaces/types';
 import type { SyncStageState } from '@/lib/db/schema/marketplaces';
@@ -63,8 +65,11 @@ export async function POST(req: Request, ctx: RouteCtx) {
       return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
     }
     const account = await getAccount({ tenantId: session.tenantId, id });
-    if (!account) {
+    if (!account || account.marketplace !== 'ozon') {
       return NextResponse.json({ ok: false, error: 'Not found' }, { status: 404 });
+    }
+    if (isTransferOnly(account.syncSettings)) {
+      return NextResponse.json({ ok: false, error: TRANSFER_ONLY_MESSAGE }, { status: 409 });
     }
 
     let body: z.infer<typeof BodySchema> = undefined;

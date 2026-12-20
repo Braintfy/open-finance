@@ -35,7 +35,7 @@ import {
 import { tenants } from '../src/lib/db/schema/tenants';
 import { memberships, users } from '../src/lib/db/schema/users';
 import type { DB } from '../src/lib/db/client';
-import { OZON_FULL_STAGES, type OzonStageKind } from '../src/lib/marketplaces/types';
+import { isTransferOnly, OZON_FULL_STAGES, type OzonStageKind } from '../src/lib/marketplaces/types';
 
 // ---------------------------------------------------------------------------
 // ENV. Грузим ДО динамического импорта db-клиента: `src/lib/env.ts` валидирует
@@ -233,7 +233,7 @@ async function main(): Promise<number> {
   if (opts.accountId) accountConds.push(eq(marketplaceAccounts.id, opts.accountId));
   if (opts.tenantId) accountConds.push(eq(marketplaceAccounts.tenantId, opts.tenantId));
 
-  const accounts: AccountRow[] = await db
+  const candidates: AccountRow[] = await db
     .select({
       id: marketplaceAccounts.id,
       tenantId: marketplaceAccounts.tenantId,
@@ -250,6 +250,11 @@ async function main(): Promise<number> {
     .where(and(...accountConds))
     .orderBy(asc(marketplaceAccounts.tenantId), asc(marketplaceAccounts.createdAt));
 
+  // Applies even with an explicit --account. No job creation, cleanup or other writes.
+  const accounts = candidates.filter((a) => !isTransferOnly(a.syncSettings));
+  if (accounts.length !== candidates.length) {
+    console.log('Пропущено подключений только для переноса:', candidates.length - accounts.length);
+  }
   const tenantCount = new Set(accounts.map((a) => a.tenantId)).size;
   console.log(`\nАктивных Ozon-аккаунтов: ${accounts.length} (арендаторов: ${tenantCount})`);
 

@@ -6,6 +6,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { auth } from '@/lib/auth';
+import { canTransfer } from '@/lib/product-transfer/queries';
 import {
   canAddAccount,
   createAccount,
@@ -58,6 +59,9 @@ export async function POST(req: Request) {
     }
 
     let body: z.infer<typeof CreateAccountSchema>;
+    if (!await canTransfer({tenantId:session.tenantId,userId:session.userId})) {
+      return NextResponse.json({ok:false,error:'Управлять магазинами может владелец или администратор.'},{status:403});
+    }
     try {
       body = CreateAccountSchema.parse(await req.json());
     } catch (e) {
@@ -65,6 +69,9 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: false, error: msg }, { status: 400 });
     }
 
+    if (body.marketplace === 'wb') {
+      return NextResponse.json({ ok: false, error: 'Подключите WB в разделе «Перенос товаров» для проверки продавца.' }, { status: 400 });
+    }
     const gate = await canAddAccount({
       tenantId: session.tenantId,
       marketplace: body.marketplace,
@@ -89,7 +96,7 @@ export async function POST(req: Request) {
     });
     return NextResponse.json({ ok: true, account: toPublicAccount(account) });
   } catch (e) {
-    console.error('[marketplaces] POST /accounts failed:', e);
+    console.error('[marketplaces] POST /accounts failed');
     const msg = e instanceof Error ? e.message : '';
     const isMissingTable = /relation .*marketplace_accounts.* does not exist/i.test(msg);
     return NextResponse.json(

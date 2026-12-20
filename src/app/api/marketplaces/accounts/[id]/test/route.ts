@@ -3,13 +3,14 @@
 // summary компании или текст ошибки.
 
 import { NextResponse } from 'next/server';
-import { auth } from '@/lib/auth';
+import { requireTenantRoute } from '@/lib/auth/guards';
+import { canTransfer } from '@/lib/product-transfer/queries';
 import {
   decryptAccountApiKey,
   getAccount,
   updateAccount,
 } from '@/lib/marketplaces/queries';
-import { OzonClient } from '@/lib/marketplaces/ozon/client';
+import { OzonApiError, OzonClient } from '@/lib/marketplaces/ozon/client';
 import { sellerInfo } from '@/lib/marketplaces/ozon/endpoints';
 
 export const runtime = 'nodejs';
@@ -19,12 +20,14 @@ type RouteCtx = { params: Promise<{ id: string }> };
 export async function POST(_req: Request, ctx: RouteCtx) {
   try {
     const { id } = await ctx.params;
-    const session = await auth();
-    if (!session?.tenantId) {
-      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+    const t = await requireTenantRoute();
+    if (!t.ok) return t.response;
+    if (!await canTransfer(t.ctx)) {
+      return NextResponse.json({ ok: false, error: 'Подключениями управляет владелец или администратор.' }, { status: 403 });
     }
 
-    const account = await getAccount({ tenantId: session.tenantId, id });
+    const { tenantId } = t.ctx;
+    const account = await getAccount({ tenantId, id });
     if (!account) {
       return NextResponse.json({ ok: false, error: 'Not found' }, { status: 404 });
     }
@@ -43,34 +46,33 @@ export async function POST(_req: Request, ctx: RouteCtx) {
       const info = await sellerInfo(client);
       // Ozon отдаёт seller-info в двух формах: с обёрткой result или плоско.
       // Допускаем обе, берём первую с полезным содержимым.
-      const root = info as Record<string, unknown>;
-      const nested = (root.result ?? null) as Record<string, unknown> | null;
-      const companyInfo: Record<string, unknown> = nested && typeof nested === 'object'
-        ? nested
-        : {
-            company_id: root.company_id,
-            name: root.name,
-            is_enabled: root.is_enabled,
-          };
+      // Keep the same explicit allowlist for both response shapes.
+      const seller = info.result ?? info;
+      const companyInfo = {
+        company_id: typeof seller.company_id === 'number' ? seller.company_id : undefined,
+        name: typeof seller.name === 'string' ? seller.name : undefined,
+        is_enabled: typeof seller.is_enabled === 'boolean' ? seller.is_enabled : undefined,
+      };
       await updateAccount({
-        tenantId: session.tenantId,
+        tenantId,
         id,
         patch: { status: 'active', companyInfo },
       });
       return NextResponse.json({ ok: true, companyInfo });
     } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Connection failed';
+      const msg = e instanceof OzonApiError && [401, 403].includes(e.status)
+        ? 'Проверьте Client ID, ключ Ozon и права доступа.'
+        : 'Не удалось проверить подключение к Ozon. Повторите позже.';
       await updateAccount({
-        tenantId: session.tenantId,
+        tenantId,
         id,
         patch: { status: 'error' },
       });
       return NextResponse.json({ ok: false, error: msg }, { status: 502 });
     }
-  } catch (e) {
-    console.error('[marketplaces] POST /accounts/[id]/test failed:', e);
+  } catch {
     return NextResponse.json(
-      { ok: false, error: 'Internal error' },
+      { ok: false, error: 'Проверьте настройки подключения Ozon.' },
       { status: 500 },
     );
   }

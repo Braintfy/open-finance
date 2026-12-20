@@ -24,7 +24,7 @@
 //
 // Скрипт read-only (write в БД не делает). exit 1 при провале unit-теста.
 
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import {
   attachWarehousesToClusters,
   buildClusterRows,
@@ -840,13 +840,16 @@ async function runLive(filterAccountId: string | null): Promise<void> {
       name: marketplaceAccounts.name,
     })
     .from(marketplaceAccounts)
-    .where(
-      filterAccountId
-        ? eq(marketplaceAccounts.id, filterAccountId)
-        : eq(marketplaceAccounts.marketplace, 'ozon'),
-    );
+    .where(and(
+      eq(marketplaceAccounts.marketplace, 'ozon'),
+      filterAccountId ? eq(marketplaceAccounts.id, filterAccountId) : undefined,
+    ));
 
   if (accounts.length === 0) {
+    if (filterAccountId) {
+      check('Выбранный магазин не найден среди подключений Ozon', false);
+      return;
+    }
     console.log('\n=== Live: Ozon-аккаунтов нет, пропускаем ===');
     return;
   }

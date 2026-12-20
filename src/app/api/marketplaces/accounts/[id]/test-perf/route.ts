@@ -3,13 +3,14 @@
 // возвращаем ok+expiresIn. Не логируем секрет ни при каких условиях.
 
 import { NextResponse } from 'next/server';
-import { auth } from '@/lib/auth';
+import { requireTenantRoute } from '@/lib/auth/guards';
+import { canTransfer } from '@/lib/product-transfer/queries';
 import {
   decryptAccountPerfSecret,
   getAccount,
   updateAccountPerfStatus,
 } from '@/lib/marketplaces/queries';
-import { OzonPerformanceClient } from '@/lib/marketplaces/ozon/performance/client';
+import { OzonPerfApiError, OzonPerformanceClient } from '@/lib/marketplaces/ozon/performance/client';
 
 export const runtime = 'nodejs';
 
@@ -18,13 +19,15 @@ type RouteCtx = { params: Promise<{ id: string }> };
 export async function POST(_req: Request, ctx: RouteCtx) {
   try {
     const { id } = await ctx.params;
-    const session = await auth();
-    if (!session?.tenantId) {
-      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+    const t = await requireTenantRoute();
+    if (!t.ok) return t.response;
+    if (!await canTransfer(t.ctx)) {
+      return NextResponse.json({ ok: false, error: 'Подключениями управляет владелец или администратор.' }, { status: 403 });
     }
 
-    const account = await getAccount({ tenantId: session.tenantId, id });
-    if (!account) {
+    const { tenantId } = t.ctx;
+    const account = await getAccount({ tenantId, id });
+    if (!account || account.marketplace !== 'ozon') {
       return NextResponse.json({ ok: false, error: 'Not found' }, { status: 404 });
     }
     if (!account.perfClientId || !account.perfClientSecretEnc) {
@@ -40,7 +43,7 @@ export async function POST(_req: Request, ctx: RouteCtx) {
     const secret = decryptAccountPerfSecret(account);
     if (!secret) {
       return NextResponse.json(
-        { ok: false, error: 'Не удалось расшифровать perf-secret' },
+        { ok: false, error: 'Проверьте настройки Ozon Performance.' },
         { status: 500 },
       );
     }
@@ -52,31 +55,30 @@ export async function POST(_req: Request, ctx: RouteCtx) {
     });
 
     try {
-      await client.getAccessToken();
+      const expiresIn = await client.testConnection();
       await updateAccountPerfStatus({
-        tenantId: session.tenantId,
+        tenantId,
         id,
         status: 'active',
         error: null,
         lastSyncAt: account.perfLastSyncAt,
       });
-      // expiresIn нам не возвращается напрямую (кэшируется в client), вернём
-      // приблизительно — Performance выписывает 1800 сек.
-      return NextResponse.json({ ok: true, expiresIn: 1800 });
+      return NextResponse.json({ ok: true, expiresIn });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unknown error';
+      const message = err instanceof OzonPerfApiError && [400, 401, 403].includes(err.status)
+        ? 'Проверьте Client ID, секрет и права Ozon Performance.'
+        : 'Не удалось проверить Ozon Performance. Повторите позже.';
       await updateAccountPerfStatus({
-        tenantId: session.tenantId,
+        tenantId,
         id,
         status: 'error',
         error: message,
       });
       return NextResponse.json({ ok: false, error: message }, { status: 400 });
     }
-  } catch (e) {
-    console.error('[marketplaces] POST /accounts/[id]/test-perf failed:', e);
+  } catch {
     return NextResponse.json(
-      { ok: false, error: 'Internal error' },
+      { ok: false, error: 'Проверьте настройки Ozon Performance.' },
       { status: 500 },
     );
   }

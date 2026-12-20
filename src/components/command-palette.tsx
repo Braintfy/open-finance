@@ -7,6 +7,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Calculator,
+  ArrowRightLeft,
   Calendar,
   Inbox,
   LayoutDashboard,
@@ -86,6 +87,14 @@ export function CommandPalette() {
       group: 'Навигация',
       keywords: 'юнит unit ozon озон яндекс маркет калькулятор маржа roi',
       onSelect: () => go('/app/unit-economics'),
+    },
+    {
+      id: 'nav-product-transfer',
+      label: 'Перенос товаров из Ozon в Wildberries',
+      icon: ArrowRightLeft,
+      group: 'Навигация',
+      keywords: 'перенос миграция карточки wb вб озон шаблоны остатки',
+      onSelect: () => go('/app/marketplaces/transfer'),
     },
     {
       id: 'nav-inbox',
