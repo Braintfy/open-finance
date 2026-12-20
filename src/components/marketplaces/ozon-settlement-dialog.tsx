@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import {
   Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger,
 } from '@/components/ui/dialog';
+import Link from 'next/link';
 import type { OzonSettlement } from '@/lib/marketplaces/ozon/settlement-query';
 import { addMonths, isIsoDate, lastDayOfMonth, monthOf, mskDayOf } from '@/lib/metrics/period';
 
@@ -356,6 +357,34 @@ function Summary({ data, current }: { data: OzonSettlement; current: boolean }) 
         К сумме за товары после комиссии прибавлены все услуги с учётом знака.
         Разница — это начисления минус сумма по балансу. Суммы показаны до копейки.
       </p>
+      <section className="space-y-2 rounded-lg border bg-muted/15 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="text-sm font-medium">После себестоимости</h4>
+          <Link href="/app/warehouse?tab=costs" className="text-xs font-medium text-blue-700 hover:underline dark:text-blue-300">
+            {data.costs.missing ? 'Заполнить цены · ' + integer.format(data.costs.missing) + ' SKU' : 'Себестоимость и комплекты'}
+          </Link>
+        </div>
+        <Amounts items={[
+          ['Начислено с учётом услуг', days ? data.net : null],
+          ['Себестоимость за вычетом возвратов', data.costs.netKopecks],
+          ['До налогов и внешних расходов', verified ? data.resultAfterGoods : null],
+        ]} />
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          Из начислений продавцу вычитаем стоимость товаров по исходным продажам. Реклама уже учтена в услугах Ozon.
+          {' '}Физическое поступление возвратов показано отдельно на складе.
+        </p>
+        {(!verified || data.resultAfterGoods == null) && (
+          <div className="space-y-1 text-xs leading-relaxed text-amber-800 dark:text-amber-300">
+            {!verified && <p>Для расчёта нужен полный подтверждённый месяц.</p>}
+            {!!data.costs.missing && <p>Не хватает цен или состава на дату операции · {integer.format(data.costs.missing)} SKU.</p>}
+            {(data.costs.mixed || data.costs.basis === 'net') && <p>Для сравнения с начислениями приведите себестоимость к единой сумме с НДС.</p>}
+            {!!data.costs.estimated && <p>Есть оценочные данные склада · {integer.format(data.costs.estimated)} SKU.</p>}
+            {!!data.costs.unresolvedReturns && <Link href="/app/warehouse?tab=ozon" className="underline">
+              Возвраты FBS без подтверждённого прихода · {integer.format(data.costs.unresolvedReturns)} шт.
+            </Link>}
+          </div>
+        )}
+      </section>
       <Checks data={data} />
     </section>
   );

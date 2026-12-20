@@ -16,11 +16,12 @@
 //   5. Идемпотентность — по (source, source_ref) = (import:<канал>, <канал>:sales:<дата>).
 //      Повторный или перекрывающийся файл не создаёт ни одного лишнего движения.
 
-import { and, eq, inArray, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, or } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { stockItemLinks, stockItems } from '@/lib/db/schema/stock';
 import { stockDocs } from '@/lib/db/schema/stock-ledger';
 import { filterNewDocs, importKey } from './costing';
+import { StockError } from './errors';
 import {
   aggregateSales,
   buildSalesDocPlans,
@@ -30,7 +31,7 @@ import {
   type SalesDocPlan,
 } from './import-sales';
 import { OWN_PLACE_CODE } from './places';
-import { createDraftDoc, postDoc, type DocLinePayload } from './posting';
+import { createAndPostDoc, type DocLinePayload } from './posting';
 import type { StockCtx } from './queries';
 
 /** Сшивка позиции канала с нашим товаром. */
@@ -162,23 +163,28 @@ async function resolveChannelLinks(
 async function loadExistingKeys(
   ctx: StockCtx,
   channel: SalesChannel,
+  plans: readonly SalesDocPlan[],
 ): Promise<string[]> {
+  if (!plans.length) return [];
   const source = salesDocSource(channel);
   const rows = await db
-    .select({ source: stockDocs.source, sourceRef: stockDocs.sourceRef })
+    .select({ source: stockDocs.source, sourceRef: stockDocs.sourceRef, status: stockDocs.status, day: stockDocs.docDate })
     .from(stockDocs)
     .where(
       and(
         eq(stockDocs.tenantId, ctx.tenantId),
         eq(stockDocs.source, source),
-        sql`${stockDocs.sourceRef} is not null`,
-        // Сторнированный документ дня ключ не занимает: voidDoc обнуляет ему
-        // source_ref именно для того, чтобы исправленный файл можно было
-        // загрузить заново. Условие оставлено явным — оно защищает от старых
-        // данных, где source_ref у сторно ещё мог остаться.
-        sql`${stockDocs.status} <> 'void'`,
+        inArray(stockDocs.sourceRef, plans.map((p) => p.sourceRef)),
       ),
     );
+  // Прежний импорт мог сохранить черновик при отказе проводки. Не считать его
+  // импортированным и не изменять незавершённый документ без решения владельца.
+  for (const doc of rows) {
+    if (doc.status === 'posted') continue;
+    const state = doc.status === 'draft' ? 'черновик' : 'сторнированный документ с ключом импорта';
+    throw new StockError('wrong_status',
+      `За ${doc.day.split('-').reverse().join('.')} уже есть ${state}. Проверьте его в разделе «Склад → Документы» и повторите импорт.`);
+  }
   return rows
     .map((r) => importKey({ source: r.source, sourceRef: r.sourceRef }))
     .filter((k): k is string => k !== null);
@@ -216,7 +222,7 @@ export async function applySalesImport(
   const links = await resolveChannelLinks(ctx, opts.channel, Array.from(keys));
 
   // Идемпотентность (§4.8.9): отсекаем дни, уже лежащие в журнале.
-  const existing = await loadExistingKeys(ctx, opts.channel);
+  const existing = await loadExistingKeys(ctx, opts.channel, plans);
   const { fresh, skipped } = filterNewDocs(existing, plans);
   const freshRefs = new Set(fresh.map((p) => p.sourceRef));
 
@@ -272,7 +278,7 @@ export async function applySalesImport(
           plan.kind === 'return_in'
             ? target.avgCostKopecks
             : qtyBase > 0
-              ? Math.round(line.revenueKopecks / qtyBase)
+              ? Math.round(Math.abs(line.revenueKopecks) / qtyBase)
               : 0,
         isEstimated: plan.kind === 'return_in',
       });
@@ -310,7 +316,7 @@ export async function applySalesImport(
       continue;
     }
 
-    const created = await createDraftDoc(ctx, {
+    const created = await createAndPostDoc(ctx, {
       kind: plan.kind,
       docDate: plan.date,
       // Продажа списывает со СВОЕГО склада: именно этого движения не хватало,
@@ -330,8 +336,16 @@ export async function applySalesImport(
           : `Импорт возвратов ${plan.date}: ${plan.qtyTotal} шт (нетто), ` +
             'стоимость по текущей средней (оценочно, §4.3)',
       lines,
+    }).catch((error: unknown) => {
+      // Между проверкой ключей и записью другой импорт мог успеть провести этот день.
+      const cause = error instanceof Error && error.cause ? error.cause : error;
+      if (cause && typeof cause === 'object' && 'code' in cause && cause.code === '23505' &&
+          'constraint_name' in cause && cause.constraint_name === 'stock_docs_source_idx') {
+        throw new StockError('wrong_status',
+          `За ${plan.date.split('-').reverse().join('.')} уже создали документ. Обновите предпросмотр и повторите импорт.`);
+      }
+      throw error;
     });
-    await postDoc(ctx, created.docId);
 
     docs.push({
       date: plan.date,

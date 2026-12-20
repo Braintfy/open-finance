@@ -5,7 +5,7 @@
 // вернёт HTML-500 и клиент упадёт на `Unexpected end of JSON input` (drizzle.mdc).
 
 import { NextResponse } from 'next/server';
-import { StockError } from './posting';
+import { StockError } from './errors';
 
 export function stockErrorResponse(scope: string, error: unknown): NextResponse {
   if (error instanceof StockError) {
@@ -14,6 +14,9 @@ export function stockErrorResponse(scope: string, error: unknown): NextResponse 
       { status: error.status },
     );
   }
-  console.error(`[api/stock/${scope}]`, error);
-  return NextResponse.json({ ok: false, error: String(error) }, { status: 500 });
+  if (error instanceof SyntaxError) {
+    return NextResponse.json({ ok: false, error: 'Проверьте формат запроса.' }, { status: 400 });
+  }
+  console.error(`[api/stock/${scope}]`, error instanceof Error ? error.name : 'Error');
+  return NextResponse.json({ ok: false, error: 'Не удалось выполнить операцию. Обновите данные и повторите.' }, { status: 500 });
 }

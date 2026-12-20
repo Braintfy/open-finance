@@ -69,6 +69,9 @@ function RenderOzonCampaigns(props: BlockRenderProps) {
         <>
           <span className="line-clamp-2" title={title(r)}>{title(r)}</span>
           {r.title && r.campaignId && <span className="block text-[10px] font-normal text-muted-foreground">№ {r.campaignId}</span>}
+          {!r.attributionComplete && r.attributionExpenseKopecks !== null && (
+            <span className="block text-[11px] font-normal text-amber-800 dark:text-amber-300">Неполный отчёт SKU</span>
+          )}
         </>
       ),
     },
@@ -83,6 +86,9 @@ function RenderOzonCampaigns(props: BlockRenderProps) {
       render: (r) => (
         <>
           <span className="font-semibold text-orange-700 dark:text-orange-300">{money(r.expenseKopecks)}</span>
+          {!r.expenseComplete && r.expenseKopecks !== null && (
+            <span className="block text-[11px] text-amber-800 dark:text-amber-300">Частично</span>
+          )}
           {r.attributionExpenseKopecks !== null && r.expenseKopecks !== r.attributionExpenseKopecks && (
             <span className="block text-[10px] text-muted-foreground">SKU {money(r.attributionExpenseKopecks)}</span>
           )}
@@ -97,7 +103,8 @@ function RenderOzonCampaigns(props: BlockRenderProps) {
     ctr: { width: 82, value: (r) => r.ctrPct, render: (r) => pct(r.ctrPct), hint: 'Доля кликов от показов' },
     cpc: { width: 90, value: (r) => r.cpcKopecks, render: (r) => money(r.cpcKopecks), hint: 'Расход на клик по отчёту SKU' },
     cpo: { width: 90, value: (r) => r.cpoKopecks, render: (r) => money(r.cpoKopecks), hint: 'Расход на проданную единицу по отчёту SKU' },
-    drr: { width: 80, value: (r) => r.drrPct, render: (r) => pct(r.drrPct), hint: 'Расход по SKU / сумма продаж по рекламе SKU' },
+    drr: { width: 80, value: (r) => r.drrPct, render: (r) => pct(r.drrPct),
+      hint: 'Расход в отчёте по SKU делим на продажи из того же отчёта. При пропусках ДРР не рассчитывается.' },
   };
   const columns = ALL_CAMPAIGN_COLS.filter((key) => key === 'campaign' || config.visibleCols.includes(key))
     .map((key) => ({ key, label: LABELS[key], ...cells[key] }));

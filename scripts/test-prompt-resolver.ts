@@ -1,7 +1,15 @@
 // PURPOSE: Smoke-тест для resolvePromptStack — проверяет корректность сборки промпта по слоям.
 // Запуск: pnpm tsx scripts/test-prompt-resolver.ts
 
+import { createRequire } from 'node:module';
+import type { NextRequest } from 'next/server';
 import { resolvePromptStack } from '../src/lib/ai/prompt-resolver';
+import {
+  applyBlockReports,
+  assembleSectionContext,
+  buildExternalSourcesContext,
+  type SectionBlockSnapshot,
+} from '../src/lib/ai/section-insights';
 import type { TenantSettings } from '../src/lib/db/schema/tenants';
 
 let passed = 0;
@@ -163,5 +171,168 @@ test('10. Tenant section group override replaces default', () => {
   assertNotContains(result.systemPrompt, 'Денежный поток');
 });
 
-console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);
-if (failed > 0) process.exit(1);
+test('11. Stock page and stock block agree on FBS, returns and historical kit cost', () => {
+  for (const scope of ['section', 'block'] as const) {
+    const { systemPrompt } = resolvePromptStack({
+      tenantSettings: baseSettings, scope, blockType: 'stock.quick-entry', pageKey: 'warehouse',
+    });
+    for (const rule of ['ReceivedBySeller', 'того же товара', 'сторно отмен доставки', 'первого проведённого',
+      'Ozon FBO', 'Витрина FBS', 'по компонентам', 'Не делай выводов о прибыли']) assertContains(systemPrompt, rule);
+    assertNotContains(systemPrompt, 'продажи Ozon движений не порождают');
+  }
+});
+
+const stock: SectionBlockSnapshot = {
+  blockId: 'ledger', type: 'stock.docs', title: 'Документы',
+  output: { purchasesKopecks: 10305, salesCogsKopecks: null, arbitrary: 817263, supplier: 'PRIVATE' },
+  config: { supplier: 'PRIVATE' }, aiContext: 'PRIVATE',
+};
+const kpi: SectionBlockSnapshot = {
+  blockId: 'sales', type: 'unit.ozon-kpi', title: 'Оплаты',
+  output: { revenue: 52512, refundsRub: 0, orders: 3, totalProfitRub: 99000 },
+  config: { accountId: 'PRIVATE' }, aiContext: 'PRIVATE',
+};
+const cached = { summary: 'STALE', insights: [] };
+
+test('12. Saved text never replaces live stock or sales and no detail leaks into reports mode', () => {
+  const blocks = applyBlockReports([stock, kpi], { ledger: cached, sales: cached }, 'reports');
+  const message = assembleSectionContext({ blocks });
+  for (const word of ['PRIVATE', 'STALE', '817263', '99000', 'Себестоимость проданного']) assertNotContains(message, word);
+  for (const word of ['103.05 ₽', '525.12 ₽', 'Возвраты денег — 0.00 ₽', 'Продано — 3 шт.']) assertContains(message, word);
+  const raw = applyBlockReports([kpi], { sales: cached }, 'raw');
+  assert(raw[0] === kpi, 'Explicit raw mode must use the current snapshot');
+});
+
+test('13. New period with empty data and transitive linked blocks never revive an old report', () => {
+  const linked = { ...kpi, type: 'computed.sum', output: { value: 81237 } };
+  const blocks = applyBlockReports([
+    { ...linked, blockId: 'two', sources: ['one'] },
+    { ...linked, blockId: 'one', sources: ['two', 'sales'] },
+    { ...kpi, output: undefined },
+  ], { sales: cached, one: cached, two: cached }, 'reports');
+  const message = assembleSectionContext({ blocks });
+  assertNotContains(message, 'STALE');
+  assertNotContains(message, 'PRIVATE');
+  assertNotContains(message, '81237');
+  assertContains(message, 'Значения неизвестны');
+});
+
+test('14. Selected historical reports are dated separately from unavailable external live metrics', () => {
+  const message = buildExternalSourcesContext([
+    { mode: 'report', label: 'Архив', report: { ...cached, createdAt: '2026-01-01T22:00:00Z' } },
+    { mode: 'blocks', label: 'Другой раздел', blocks: [kpi] },
+  ]);
+  assertContains(message, 'архивный ИИ-отчёт');
+  assertContains(message, '02.01.2026');
+  assertNotContains(message, 'PRIVATE');
+});
+
+// The route is loaded only after replacing every credential, database and
+// model dependency. The test never sends a request to a real provider.
+async function mockSectionRoute() {
+  const load = createRequire(__filename);
+  const undo: (() => void)[] = [];
+  function stub(path: string, exports: object) {
+    const filename = load.resolve('../src/lib/' + path);
+    const old = load.cache[filename];
+    undo.push(() => { load.cache[filename] = old; });
+    load.cache[filename] = { ...module, id: filename, filename, loaded: true, exports };
+  }
+  let current = 'first';
+  let historyFails = false;
+  let calls = 0;
+  let historyCalls = 0;
+  let message = '';
+  let system = '';
+  const actor = { tenantId: 'tenant', userId: 'actor' };
+  const server = { db: { select: () => ({ from: () => ({ where: () => ({
+    limit: async () => [{ settings: {} }],
+  }) }) }) } };
+  stub('auth', { auth: async () => actor });
+  stub('db/client', server);
+  stub('env', { env: {} });
+  stub('rate-limit', { rateLimit: async () => ({ ok: true }) });
+  stub('ai/providers/ollama', {});
+  stub('ai/user-keys', { getActiveCredentials: async () => ({
+    source: 'user', enabled: true, apiKey: 'mock', baseUrl: 'mock', provider: 'mock',
+  }) });
+  stub('ai/providers/openai-compat', {
+    async *streamOpenAICompat(args: { messages: { content: string }[] }) {
+      calls++;
+      system = args.messages[0].content;
+      message = args.messages[1].content;
+      yield { delta: 'OK', done: true };
+    },
+  });
+  stub('workspaces/active', {
+    getWorkspaceScope: async (tenant: string, user: string) => {
+      assert(tenant === actor.tenantId && user === actor.userId, 'Untrusted actor');
+      return { activeId: current, defaultId: 'default' };
+    },
+  });
+  stub('ai/context-sources-queries', {
+    resolveExternalSources: async (args: { tenantId: string; userId: string; workspace: { activeId: string }; selections: unknown[] }) => {
+      assert(args.tenantId === actor.tenantId && args.userId === actor.userId, 'External actor mismatch');
+      assert(args.workspace.activeId === current, 'External scope mismatch');
+      assertNotContains(JSON.stringify(args.selections), 'FORGED');
+      return [];
+    },
+  });
+  stub('ai/block-reports-queries', {
+    getLatestBlockReportsForPage: async (args: {
+      tenantId: string; userId: string; blockIds: string[]; workspace: { workspaceId: string };
+    }) => {
+      historyCalls++;
+      assert(args.tenantId === actor.tenantId && args.userId === actor.userId, 'History actor mismatch');
+      assert(args.workspace.workspaceId === current, 'Wrong report workspace');
+      assert(args.blockIds.join(',') === 'note', 'Financial report should not be queried');
+      if (historyFails) throw new Error('PRIVATE');
+      return { note: { ...cached, blockType: current === 'first' ? 'note' : 'stock.docs',
+        createdAt: new Date('2026-01-02T00:00:00Z'), summary: current } };
+    },
+  });
+  try {
+    const { POST } = load('../src/app/api/ai/analyze-section/route.ts') as typeof import('../src/app/api/ai/analyze-section/route');
+    const send = async (blocks: SectionBlockSnapshot[]) => {
+      const request = new Request('http://localhost.invalid/', {
+        method: 'POST',
+        body: JSON.stringify({
+          pageKey: 'warehouse', tenantId: 'FORGED', userId: 'FORGED', blocks,
+          externalSources: [{ pageKey: 'board-test', mode: 'blocks', blocks: ['FORGED'] }],
+        }),
+      });
+      const response = await POST(request as NextRequest);
+      const reader = response.body!.getReader();
+      while (!(await reader.read()).done) { /* consume mocked output */ }
+      return response.status;
+    };
+    const note = { blockId: 'note', type: 'note', title: 'Пример', aiContext: 'PRIVATE' };
+    assert(await send([stock, kpi]) === 200 && calls === 1 && historyCalls === 0, 'Unexpected cache access');
+    assertContains(system, 'ReceivedBySeller');
+    assertContains(system, 'не делай выводов о фактической прибыли');
+    assertNotContains(message, 'PRIVATE');
+    assertContains(message, '525.12 ₽');
+    assert(await send([note, stock]) === 200 && historyCalls === 1, 'Scope read failed');
+    assertContains(message, 'first');
+    current = 'second';
+    assert(await send([note, stock]) === 200 && historyCalls === 2, 'Scope switch failed');
+    for (const text of ['first', 'second', 'PRIVATE']) assertNotContains(message, text);
+    historyFails = true;
+    assert(await send([note]) === 500 && calls === 3, 'History failure must not send raw input');
+    assert(await send([note, note]) === 400 && calls === 3, 'Repeated block IDs must be rejected');
+    assert(await send([{ ...note, aiContext: 'x'.repeat(6001) }]) === 400 && calls === 3, 'Oversized input accepted');
+  } finally {
+    for (const restore of undo.reverse()) restore();
+  }
+}
+
+mockSectionRoute().then(() => {
+  passed++;
+  console.log('  ✓ 15. Mock section route verifies actor, workspace, freshness, privacy and request limits');
+}).catch((error) => {
+  failed++;
+  console.error('  ✗ 15. Mock section route', error);
+}).finally(() => {
+  console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);
+  if (failed > 0) process.exitCode = 1;
+});

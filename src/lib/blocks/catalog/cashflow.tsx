@@ -42,17 +42,19 @@ import {
 } from '@/components/ui/alert-dialog';
 import { formatDate } from '@/lib/utils';
 import { useFormatSettings, formatRublesWithSettings } from '@/lib/format-settings';
-import { useCashflowData, type CashflowTx } from './cashflow-data';
+import type { CashflowTx } from './cashflow-data';
+import { transactionCsvCell, transactionListLayout } from '../cashflow-sources';
+import { useCashflowRevision, emitCashflowChanged } from '../use-cashflow-revision';
 import { TransactionDialog } from './transaction-dialog';
 import { resolveIconWithAnimation } from '../icon-resolver';
-import { useBlockDensity } from '@/components/blocks/block-size';
+import { useBlockDensity, useBlockSize } from '@/components/blocks/block-size';
 import { useBlockValuePublisher, formatPeriodKey } from '../values';
 import { useEffectivePeriod } from '../page-period-context';
 import { useBlockPeriod } from '../use-block-period';
 import { useEffectiveSource } from '../page-source-context';
 import { usePersistedPeriodWithGlobal } from '../use-persisted-period';
 import { usePersistedSourceWithGlobal } from '../use-persisted-source';
-import { useDrillDown, type DrillDownFilter } from '../drill-down';
+import { useDrillDown } from '../drill-down';
 import { useBoundTxFilters, type BoundFilters } from '../use-bound-tx-filters';
 import { EmptySourcePlaceholder } from '@/components/blocks/empty-source-placeholder';
 import { DEFAULT_SOURCE_BINDING } from '../source-binding';
@@ -157,16 +159,20 @@ type KpiWithHint = KpiFetchResult & {
 function useCashflowKpi(
   metric: 'income' | 'expense' | 'balance',
   period: { preset: PeriodPreset; customFrom: string | null; customTo: string | null },
-  filters: { counterparty?: string; categoryName?: string; source?: string | null } = {},
+  filters: { counterparty?: string; categoryName?: string; source?: string | null; disabled?: boolean } = {},
 ): { data: KpiWithHint | null; loading: boolean; error: string | null } {
-  const [data, setData] = useState<KpiWithHint | null>(null);
+  const [result, setResult] = useState<{ key: string; data: KpiWithHint } | null>(null);
+  const revision = useCashflowRevision();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const sourceKey = filters.source ?? '';
-  const cacheKey = `${metric}|${period.preset}|${period.customFrom}|${period.customTo}|${filters.counterparty ?? ''}|${filters.categoryName ?? ''}|${sourceKey}`;
+  const cacheKey = JSON.stringify([revision, metric, period, filters]);
+  const data = result?.key === cacheKey ? result.data : null;
 
   useEffect(() => {
+    setResult(null);
+    if (filters.disabled) return;
+    const setData = (value: KpiWithHint) => setResult({ key: cacheKey, data: value });
     let cancelled = false;
     const controller = new AbortController();
     setLoading(true);
@@ -211,11 +217,9 @@ function useCashflowKpi(
           base.previous === 0 &&
           period.preset !== 'custom';
 
-        if (!needsHint) {
-          setData({ ...base, hintAllTime: null, hintAllTimeCount: null });
-          setLoading(false);
-          return;
-        }
+        setData({ ...base, hintAllTime: null, hintAllTimeCount: null });
+        setLoading(false);
+        if (!needsHint) return;
 
         // Получаем agg за «всё время» через большой custom-период (последние 5 лет).
         const now = new Date();
@@ -386,7 +390,8 @@ function StatKpiBlock(props: {
         }
       : {};
 
-  const fetchedKpi = useCashflowKpi(skipFetch ? 'balance' : metric, period, {
+  const fetchedKpi = useCashflowKpi(metric, period, {
+    disabled: skipFetch,
     source: effectiveSource ?? undefined,
     counterparty: extraFilters.counterparty,
     categoryName: extraFilters.categoryName,
@@ -398,10 +403,10 @@ function StatKpiBlock(props: {
   const title = instance.appearance?.title ?? cfg.title ?? defaultTitle;
 
   useBlockValuePublisher(instance.id, {
-    value: valueKop,
-    valuePrev: data?.previous ?? 0,
-    deltaPct: data?.deltaPct ?? 0,
-    count: data?.count ?? 0,
+    value: data?.current ?? null,
+    valuePrev: data?.previous ?? null,
+    deltaPct: data?.deltaPct ?? null,
+    count: data?.count ?? null,
     label: title,
     __money: 'value,valuePrev',
     __labels: `value=Сумма за период,valuePrev=Прошлый период,deltaPct=Изменение %,count=Кол-во операций`,
@@ -461,6 +466,10 @@ function StatKpiBlock(props: {
     );
   }
 
+  if (!loading && !data) {
+    return <EmptySourcePlaceholder title={title} subtitle="Нет данных" description="Не удалось загрузить операции." />;
+  }
+
   // === XS density: только иконка + число ===
   if (density === 'xs') {
     return (
@@ -476,7 +485,7 @@ function StatKpiBlock(props: {
           <span
             className="truncate text-[15px] font-semibold tabular-nums leading-none tracking-tight"
             style={{ color: accent }}
-            title={`${title}: ${formatRublesWithSettings(Math.abs(valueKop), showKopecks)}`}
+            title={`${title}: ${formatRublesWithSettings(valueKop, showKopecks)}`}
           >
             {loading ? '—' : formatCompactRubles(valueKop)}
           </span>
@@ -556,7 +565,7 @@ function StatKpiBlock(props: {
         <div className="mt-1 flex shrink-0 items-center gap-1 rounded-md bg-amber-50/60 px-1.5 py-1 text-[10px] text-amber-800 ring-1 ring-amber-100 dark:bg-amber-950/30 dark:text-amber-300 dark:ring-amber-900">
           <Info className="h-2.5 w-2.5 shrink-0" />
           <span className="truncate">
-            За «{PRESET_LABELS[period.preset as PeriodPreset]}» — пусто. Всего:{' '}
+            За «{PRESET_LABELS[period.preset as PeriodPreset]}» нет операций. За 5 лет:{' '}
             <strong>{formatRublesWithSettings(data.hintAllTime, false)}</strong>
             {data.hintAllTimeCount ? ` · ${data.hintAllTimeCount} опер.` : ''}
           </span>
@@ -567,7 +576,8 @@ function StatKpiBlock(props: {
 }
 
 function formatCompactRubles(v: number): string {
-  const abs = Math.abs(v);
+  if (v < 0) return '−' + formatCompactRubles(-v);
+  const abs = v;
   if (abs >= 1_000_000_00) return `${(abs / 1_000_000_00).toFixed(1)}М₽`;
   if (abs >= 1_000_00) return `${(abs / 1_000_00).toFixed(0)}к₽`;
   const rubles = Math.round(abs / 100);
@@ -753,7 +763,9 @@ function useTopCategoriesPeriod(
   period: { preset: PeriodPreset; customFrom: string | null; customTo: string | null },
   limit: number,
   source: string | null = null,
+  disabled = false,
 ): {
+  ready: boolean;
   rows: Array<{ categoryName: string; total: number; count: number }>;
   totalSum: number;
   loading: boolean;
@@ -762,9 +774,13 @@ function useTopCategoriesPeriod(
   const [totalSum, setTotalSum] = useState(0);
   const [loading, setLoading] = useState(true);
 
-  const cacheKey = `${type}|${limit}|${period.preset}|${period.customFrom}|${period.customTo}|${source ?? ''}`;
+  const revision = useCashflowRevision();
+  const cacheKey = JSON.stringify([type, limit, period, source, disabled, revision]);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
 
   useEffect(() => {
+    setLoadedKey(null);
+    if (disabled) return;
     let cancelled = false;
     const controller = new AbortController();
     setLoading(true);
@@ -785,6 +801,7 @@ function useTopCategoriesPeriod(
       .then((json) => {
         if (cancelled) return;
         if (json.ok) {
+          setLoadedKey(cacheKey);
           setRows(json.rows ?? []);
           setTotalSum(json.totalSum ?? 0);
         } else {
@@ -805,7 +822,8 @@ function useTopCategoriesPeriod(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cacheKey]);
 
-  return { rows, totalSum, loading };
+  const ready = !disabled && loadedKey === cacheKey;
+  return { rows: ready ? rows : [], totalSum: ready ? totalSum : 0, loading, ready };
 }
 
 function RenderTopCategories({ instance }: BlockRenderProps) {
@@ -855,11 +873,13 @@ function RenderTopCategories({ instance }: BlockRenderProps) {
   const period = resolved && resolved !== 'missing' ? resolved.period : pagePeriod;
   const effectiveSource = resolved && resolved !== 'missing' ? resolved.source : pageSource;
 
-  const { rows, totalSum, loading: fetchLoading } = useTopCategoriesPeriod(
+  const unsupportedFilters = !!(resolved && resolved !== 'missing' && (resolved.categoryName || resolved.counterparty));
+  const { rows, totalSum, loading: fetchLoading, ready } = useTopCategoriesPeriod(
     cfg.type,
     period,
     cfg.limit,
-    skipFetch ? null : effectiveSource ?? null,
+    effectiveSource ?? null,
+    skipFetch || unsupportedFilters,
   );
   const loading = skipFetch ? false : fetchLoading;
 
@@ -877,12 +897,12 @@ function RenderTopCategories({ instance }: BlockRenderProps) {
     (cfg.type === 'income' ? 'Топ доходов' : 'Топ расходов');
 
   useBlockValuePublisher(instance.id, {
-    value: sum,
-    count: sliced.length,
-    categories: sliced.map((r) => r.categoryName).join(','),
+    value: ready ? sum : null,
+    count: ready ? sliced.length : null,
+    categories: ready ? sliced.map((r) => r.categoryName).join(',') : null,
     label: title,
     __money: 'value',
-    __labels: 'value=Сумма топ-категорий,count=Количество категорий,categories=Имена категорий',
+    __labels: 'value=Сумма всех категорий,count=Показано категорий,categories=Имена категорий',
   });
 
   function handleCategoryClick(categoryName: string) {
@@ -916,6 +936,17 @@ function RenderTopCategories({ instance }: BlockRenderProps) {
     );
   }
 
+  if (unsupportedFilters || (!ready && !loading)) {
+    return (
+      <EmptySourcePlaceholder
+        title={title}
+        subtitle={unsupportedFilters ? 'Фильтр не поддерживается' : 'Данные недоступны'}
+        description={unsupportedFilters ? 'Выберите источник без фильтра по контрагенту или категории.' : 'Не удалось загрузить категории.'}
+        onOpenSettings={() => openBlockSettings(instance.id)}
+        compact={isCompact}
+      />
+    );
+  }
   return (
     <Card className="flex h-full flex-col overflow-hidden p-3">
       <div className={'mb-2 flex shrink-0 items-center justify-between gap-2'}>
@@ -1304,11 +1335,11 @@ const TxListConfig = z.object({
 
 type TxRow = CashflowTx & { categoryName?: string | null };
 
-function exportToCsv(rows: TxRow[], showKopecks: boolean): void {
+function exportToCsv(rows: TxRow[]): void {
   const header = ['Дата', 'Тип', 'Сумма (руб)', 'Контрагент', 'Категория', 'Описание', 'Источник'];
   const lines = [header.join(',')];
   rows.forEach((r) => {
-    const amountRub = (r.amount / 100).toFixed(showKopecks ? 2 : 0);
+    const amountRub = (r.amount / 100).toFixed(2);
     const fields = [
       formatDate(r.occurredAt),
       r.type === 'income' ? 'Доход' : 'Расход',
@@ -1317,7 +1348,7 @@ function exportToCsv(rows: TxRow[], showKopecks: boolean): void {
       r.categoryName ?? '',
       r.description ?? '',
       r.source ?? '',
-    ].map((v) => `"${String(v).replace(/"/g, '""')}"`);
+    ].map((v, index) => transactionCsvCell(String(v), index === 2));
     lines.push(fields.join(','));
   });
   const blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' });
@@ -1329,16 +1360,13 @@ function exportToCsv(rows: TxRow[], showKopecks: boolean): void {
   URL.revokeObjectURL(url);
 }
 
-const VIRTUAL_THRESHOLD = 100;
-const VIRTUAL_ROW_HEIGHT = 44;
-
 function RenderTransactionsList({ instance }: BlockRenderProps) {
   const cfg = TxListConfig.parse(instance.config ?? {});
   const router = useRouter();
   const { settings } = useFormatSettings();
   const showKopecks = cfg.showKopecks ?? settings.showKopecks;
   const fmt = (v: number) => formatRublesWithSettings(v, showKopecks);
-  const ctx = useCashflowData();
+  const revision = useCashflowRevision();
   const drill = useDrillDown();
 
   // Period: cfg.defaultPeriodOverride > page-level. Используем единый
@@ -1395,7 +1423,11 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
   const effectiveSource = filterSource ?? pageSource;
 
   // Data: fetch с filters + cursor pagination
-  const [rows, setRows] = useState<TxRow[]>([]);
+  const [items, setRows] = useState<TxRow[]>([]);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [canClearAll, setCanClearAll] = useState(false);
+  const request = useRef<AbortController | null>(null);
   const [nextCursor, setNextCursor] = useState<{ occurredAt: string; id: string } | null>(null);
   const [loading, setLoading] = useState(false);
   const [editing, setEditing] = useState<CashflowTx | null>(null);
@@ -1414,9 +1446,15 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
     return { from: resolved.from.toISOString(), to: resolved.to.toISOString() };
   }, [effectivePeriod.preset, effectivePeriod.customFrom, effectivePeriod.customTo]);
 
-  const filterKey = `${filterType}|${filterCounterparty}|${filterCategoryName}|${effectiveSource ?? ''}|${effectivePeriodRange.from}|${effectivePeriodRange.to}`;
+  const filterKey = JSON.stringify([revision, filterType, filterCounterparty, filterCategoryName, effectiveSource, effectivePeriodRange, cfg.pageSize]);
+  const rows = useMemo(() => loadedKey === filterKey ? items : [], [loadedKey, filterKey, items]);
+  const ready = loadedKey === filterKey && !loading && !failure;
 
   async function fetchPage(cursor: { occurredAt: string; id: string } | null) {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setFailure(null);
     setLoading(true);
     try {
       const params = new URLSearchParams({ limit: String(cfg.pageSize) });
@@ -1432,36 +1470,33 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
         params.set('cursorAt', cursor.occurredAt);
         params.set('cursorId', cursor.id);
       }
-      const res = await fetch(`/api/cashflow/transactions?${params.toString()}`);
+      const res = await fetch(`/api/cashflow/transactions?${params.toString()}`, { signal: controller.signal, cache: 'no-store' });
       const data = await res.json();
-      if (data.ok) {
-        const items: TxRow[] = (data.items ?? []).map((t: TxRow & { occurredAt: string }) => ({
-          ...t,
-          occurredAt: typeof t.occurredAt === 'string' ? t.occurredAt : new Date(t.occurredAt).toISOString(),
-        }));
-        setRows((prev) => (cursor ? [...prev, ...items] : items));
-        setNextCursor(data.nextCursor ?? null);
-      }
+      if (controller.signal.aborted) return;
+      if (!res.ok || !data.ok || !Array.isArray(data.items)) throw new Error('load');
+      setLoadedKey(filterKey);
+      setCanClearAll(data.canClearAll === true);
+      const loaded: TxRow[] = data.items;
+      setRows((prev) => (cursor ? [...prev, ...loaded] : loaded));
+      setNextCursor(data.nextCursor ?? null);
+    } catch {
+      if (!controller.signal.aborted) setFailure('Не удалось загрузить операции.');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   }
 
   // (Re)load on filter change
   useEffect(() => {
+    setLoadedKey(null);
     setRows([]);
     setNextCursor(null);
-    fetchPage(null);
+    setCanClearAll(false);
+    setClearAll(false);
+    void fetchPage(null);
+    return () => request.current?.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filterKey]);
-
-  // Initial fallback из context
-  useEffect(() => {
-    if (rows.length === 0 && !loading && ctx.transactions.length > 0) {
-      setRows(ctx.transactions.map((t) => ({ ...t, categoryName: null })));
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ctx.transactions]);
 
   // Publish stats
   const totalIncome = useMemo(
@@ -1485,8 +1520,7 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
         customTo: effectivePeriod.customTo,
       },
       type: cfg.defaultType === 'all' ? null : cfg.defaultType,
-      source:
-        cfg.defaultSourceOverride === undefined ? null : cfg.defaultSourceOverride,
+      source: pageSource,
       counterparty: cfg.defaultCounterparty ?? null,
       categoryName: cfg.defaultCategoryName ?? null,
     });
@@ -1495,19 +1529,19 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
     effectivePeriod.customFrom,
     effectivePeriod.customTo,
     cfg.defaultType,
-    cfg.defaultSourceOverride,
+    pageSource,
     cfg.defaultCounterparty,
     cfg.defaultCategoryName,
   ]);
 
   useBlockValuePublisher(instance.id, {
-    count: rows.length,
-    totalIncome,
-    totalExpense,
+    count: ready ? rows.length : null,
+    totalIncome: ready ? totalIncome : null,
+    totalExpense: ready ? totalExpense : null,
     label: instance.appearance?.title ?? cfg.title ?? 'История операций',
     __money: 'totalIncome,totalExpense',
     __labels:
-      'count=Кол-во строк,totalIncome=Доходы (видимые),totalExpense=Расходы (видимые)',
+      'count=Загружено строк,totalIncome=Поступления (загружено),totalExpense=Списания (загружено)',
     /**
      * Сериализованный «view» блока для bound консьюмеров (KPI / chart / etc).
      * Формат: JSON { period, type, source, counterparty, categoryName }.
@@ -1517,30 +1551,39 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
     __periodKey: formatPeriodKey(effectivePeriod),
   });
 
-  async function deleteOne(id: string) {
-    const res = await fetch(`/api/cashflow/transactions/${id}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (data.ok) router.refresh();
-    else alert(data.error ?? 'Не удалось удалить');
+  async function removeTransactions(id?: string) {
+    try {
+      const url = id ? `/api/cashflow/transactions/${encodeURIComponent(id)}` : '/api/cashflow/transactions?confirm=true';
+      const res = await fetch(url, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        setFailure(data.error ?? 'Не удалось удалить операции.');
+        return;
+      }
+      emitCashflowChanged();
+      router.refresh();
+    } catch {
+      setFailure('Не удалось подтвердить удаление. Обновите список операций.');
+    }
   }
 
-  async function doClearAll() {
-    const res = await fetch('/api/cashflow/transactions?confirm=true', { method: 'DELETE' });
-    const data = await res.json();
-    if (data.ok) router.refresh();
-    else alert(data.error ?? 'Не удалось очистить');
-  }
-
-  // Virtualization (rows > VIRTUAL_THRESHOLD)
   const scrollRef = useRef<HTMLDivElement>(null);
-  const virtualize = rows.length > VIRTUAL_THRESHOLD;
+  const { compact, rowHeight, virtualize } = transactionListLayout(useBlockSize().width, rows.length);
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => VIRTUAL_ROW_HEIGHT,
+    estimateSize: () => rowHeight,
     overscan: 8,
     enabled: virtualize,
   });
+  useEffect(() => {
+    if (virtualize) virtualizer.measure();
+  }, [rowHeight, virtualize, virtualizer]);
+
+  const entry = (tx: TxRow) => (
+    <TransactionRow key={tx.id} rowHeight={rowHeight} compact={compact} tx={tx} fmt={fmt}
+      onEdit={() => setEditing(tx)} onDelete={() => setDeleteId(tx.id)} />
+  );
 
   function clearFilters() {
     setFilterType('all');
@@ -1557,9 +1600,9 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
 
   return (
     <Card className="flex h-full flex-col overflow-hidden">
-      <CardHeader className="flex shrink-0 flex-row items-center justify-between gap-2 pb-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <CardTitle className="truncate text-base">
+      <CardHeader className="flex shrink-0 flex-row flex-wrap items-center justify-between gap-2 pb-2">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+          <CardTitle className="max-w-full break-words text-base">
             {instance.appearance?.title ?? cfg.title ?? 'История операций'}
           </CardTitle>
           {isPeriodOverride && (
@@ -1574,7 +1617,7 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
             </button>
           )}
         </div>
-        <div className="flex shrink-0 gap-1">
+        <div className="flex max-w-full flex-wrap gap-1">
           <Button
             variant={filtersOpen || hasActiveFilters ? 'default' : 'outline'}
             size="sm"
@@ -1593,20 +1636,21 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
             variant="ghost"
             size="sm"
             className="h-7 px-2 text-[11px]"
-            onClick={() => exportToCsv(rows, showKopecks)}
-            disabled={rows.length === 0}
+            title="Выгрузить загруженные строки с копейками"
+            onClick={() => exportToCsv(rows)}
+            disabled={!ready || rows.length === 0}
           >
             <Download className="h-3 w-3" />
-            CSV
+            CSV{nextCursor ? ` · ${rows.length} строк` : ''}
           </Button>
-          {rows.length > 0 && (
+          {canClearAll && ready && rows.length > 0 && (
             <Button
               variant="ghost"
               size="sm"
               className="h-7 px-2 text-[11px] text-red-600 hover:bg-red-50 hover:text-red-700"
               onClick={() => setClearAll(true)}
             >
-              Очистить
+              Очистить всё
             </Button>
           )}
         </div>
@@ -1673,14 +1717,20 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
             </Button>
           )}
           <span className="ml-auto text-[11px] text-muted-foreground tabular-nums">
-            {rows.length} {rows.length === 1 ? 'строка' : 'строк'}
+            Загружено строк: {rows.length}
           </span>
         </div>
       )}
 
+      {failure && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 px-3 py-1 text-xs text-destructive">
+          {failure}
+          <button type="button" className="underline" onClick={() => void fetchPage(null)}>Обновить список</button>
+        </div>
+      )}
       <CardContent className="flex-1 overflow-hidden p-0">
         <div ref={scrollRef} className="h-full overflow-y-auto">
-          {loading && rows.length === 0 ? (
+          {failure && !rows.length ? null : (loading || loadedKey !== filterKey) && rows.length === 0 ? (
             <p className="p-4 text-sm text-muted-foreground">Загрузка…</p>
           ) : rows.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center gap-2 p-12 text-center">
@@ -1713,17 +1763,12 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
                       height: vi.size,
                     }}
                   >
-                    <VirtualRow
-                      tx={t}
-                      fmt={fmt}
-                      onEdit={() => setEditing(t)}
-                      onDelete={() => setDeleteId(t.id)}
-                    />
+                    {entry(t)}
                   </div>
                 );
               })}
             </div>
-          ) : (
+          ) : compact ? rows.map(entry) : (
             <table className="w-full text-sm">
               <thead className="sticky top-0 bg-background">
                 <tr className="border-b">
@@ -1770,26 +1815,7 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
                       {fmt(t.amount)}
                     </td>
                     <td className="px-2">
-                      <div className="flex justify-end gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-7 w-7"
-                          onClick={() => setEditing(t)}
-                          aria-label="Редактировать"
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-7 w-7 text-red-600 hover:bg-red-50 hover:text-red-700"
-                          onClick={() => setDeleteId(t.id)}
-                          aria-label="Удалить"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
-                      </div>
+                      <TransactionActions onEdit={() => setEditing(t)} onDelete={() => setDeleteId(t.id)} />
                     </td>
                   </tr>
                 ))}
@@ -1816,8 +1842,8 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
         onSaved={() => {
           setEditing(null);
           setEditingNew(false);
+          emitCashflowChanged();
           router.refresh();
-          fetchPage(null);
         }}
       />
 
@@ -1832,7 +1858,7 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
             <AlertDialogAction
               className="bg-red-600 text-white hover:bg-red-700"
               onClick={() => {
-                if (deleteId) deleteOne(deleteId);
+                if (deleteId) void removeTransactions(deleteId);
                 setDeleteId(null);
               }}
             >
@@ -1847,8 +1873,8 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
           <AlertDialogHeader>
             <AlertDialogTitle>Очистить всю историю?</AlertDialogTitle>
             <AlertDialogDescription>
-              Будут удалены <strong>все {rows.length}</strong> транзакций. Категории и настройки
-              сохранятся.
+              Будут безвозвратно удалены <strong>все операции организации за всё время</strong>,
+              включая операции за пределами выбранного периода и фильтров. Категории и настройки сохранятся.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -1856,7 +1882,7 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
             <AlertDialogAction
               className="bg-red-600 text-white hover:bg-red-700"
               onClick={() => {
-                doClearAll();
+                void removeTransactions();
                 setClearAll(false);
               }}
             >
@@ -1869,54 +1895,67 @@ function RenderTransactionsList({ instance }: BlockRenderProps) {
   );
 }
 
-function VirtualRow({
-  tx,
-  fmt,
-  onEdit,
-  onDelete,
-}: {
+type TransactionActionsProps = { onEdit: () => void; onDelete: () => void };
+
+function TransactionActions({ onEdit, onDelete }: TransactionActionsProps) {
+  return (
+    <div className="flex shrink-0 justify-end gap-0.5 text-muted-foreground">
+      <Button variant="ghost" size="icon" className="h-8 w-8" onClick={onEdit} aria-label="Редактировать">
+        <Pencil className="h-3.5 w-3.5" />
+      </Button>
+      <Button variant="ghost" size="icon"
+        className="h-8 w-8 hover:bg-red-50 hover:text-red-700 dark:hover:bg-red-950 dark:hover:text-red-300"
+        onClick={onDelete} aria-label="Удалить">
+        <Trash2 className="h-3.5 w-3.5" />
+      </Button>
+    </div>
+  );
+}
+
+function TransactionRow({ tx, fmt, compact, rowHeight, ...actions }: TransactionActionsProps & {
   tx: TxRow;
   fmt: (v: number) => string;
-  onEdit: () => void;
-  onDelete: () => void;
+  compact: boolean;
+  rowHeight: number;
 }) {
-  return (
-    <div className="group flex items-center gap-2 border-b border-border/40 px-3 py-2 text-sm hover:bg-muted/30">
-      <span className="w-20 shrink-0 whitespace-nowrap text-xs text-muted-foreground">
-        {formatDate(tx.occurredAt)}
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className="line-clamp-1">{tx.counterparty ?? '—'}</div>
-        {tx.description && (
-          <div className="line-clamp-1 text-xs text-muted-foreground">{tx.description}</div>
-        )}
+  const amount = (
+    <span className={`shrink-0 whitespace-nowrap text-right font-medium tabular-nums ${
+      tx.type === 'income' ? 'text-green-700 dark:text-green-400' : 'text-red-700 dark:text-red-400'
+    }`}>
+      {tx.type === 'income' ? '+' : '−'}{fmt(tx.amount)}
+    </span>
+  );
+  const date = <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">{formatDate(tx.occurredAt)}</span>;
+  const details = (
+    <div className="min-w-0 flex-1">
+      <div className="line-clamp-1">{tx.counterparty || '—'}</div>
+      {tx.description && <div className="line-clamp-1 text-xs text-muted-foreground">{tx.description}</div>}
+    </div>
+  );
+  if (compact) return (
+    <div style={{ height: rowHeight }} className="flex flex-col justify-center gap-1 border-b border-border/50 px-3 text-sm">
+      <div className="flex items-center justify-between gap-2">
+        {date}
+        {tx.categoryName && <span className="line-clamp-1 min-w-0 text-xs text-muted-foreground">{tx.categoryName}</span>}
+        {amount}
       </div>
+      <div className="flex items-center justify-between gap-1">
+        {details}
+        <TransactionActions {...actions} />
+      </div>
+    </div>
+  );
+  return (
+    <div className="flex h-full items-center gap-3 border-b border-border/40 px-3 text-sm hover:bg-muted/30">
+      {date}
+      {details}
       {tx.categoryName && (
-        <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground ring-1 ring-border/40">
+        <span className="line-clamp-1 max-w-[25%] rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
           {tx.categoryName}
         </span>
       )}
-      <span
-        className={`shrink-0 whitespace-nowrap text-right font-medium tabular-nums ${
-          tx.type === 'income' ? 'text-green-600' : 'text-red-600'
-        }`}
-      >
-        {tx.type === 'income' ? '+' : '−'}
-        {fmt(tx.amount)}
-      </span>
-      <div className="flex shrink-0 gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
-        <Button variant="ghost" size="icon" className="h-7 w-7" onClick={onEdit}>
-          <Pencil className="h-3.5 w-3.5" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-7 w-7 text-red-600 hover:bg-red-50 hover:text-red-700"
-          onClick={onDelete}
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-        </Button>
-      </div>
+      {amount}
+      <TransactionActions {...actions} />
     </div>
   );
 }

@@ -33,18 +33,38 @@ export function resolveBindingValue(
     return typeof binding.fallbackValue === 'number' ? binding.fallbackValue : null;
   }
   const key = bindingScopedKey(binding);
-  if (!key) return typeof binding.fallbackValue === 'number' ? binding.fallbackValue : null;
+  if (!key || !binding.ref) return null;
   const v = liveValues[key];
-  if (typeof v === 'number') {
+  // An unavailable linked value is not a manual number. The saved fallback is for unlinking.
+  if (v == null) return null;
+  const { pageKey, blockId, field } = binding.ref;
+  const id = pageKey && pageKey !== 'current' ? `${pageKey}:${blockId}` : blockId;
+  const formats = liveValues[`${id}.__money`];
+  const money = typeof formats === 'string' ? formats.split(',').includes(field ?? 'value') : binding.money;
+  if (typeof v === 'number' && Number.isFinite(v)) {
     // money flag: при привязке к денежному источнику конвертируем копейки в рубли,
     // потому что калькуляторы работают с рублями.
-    return binding.money ? v / 100 : v;
+    return money ? v / 100 : v;
   }
   if (typeof v === 'string') {
-    const parsed = Number.parseFloat(v.replace(',', '.'));
-    if (Number.isFinite(parsed)) return binding.money ? parsed / 100 : parsed;
+    const parsed = v.trim() ? Number(v.replace(/\s/g, '').replace(',', '.')) : NaN;
+    if (Number.isFinite(parsed)) return money ? parsed / 100 : parsed;
   }
-  return typeof binding.fallbackValue === 'number' ? binding.fallbackValue : null;
+  return null;
+}
+
+export function hasRemoteBindings(bindings: Record<string, unknown>): boolean {
+  return Object.values(bindings).some(raw => {
+    const b = raw as UnitCellBinding | undefined;
+    return isBindingActive(b) && !!b.ref.pageKey && b.ref.pageKey !== 'current';
+  });
+}
+
+export function hasMissingBindings(bindings: Record<string, unknown>, liveValues: Record<string, number | string | null>): boolean {
+  return Object.values(bindings).some(raw => {
+    const b = raw as UnitCellBinding | undefined;
+    return b?.mode === 'block_ref' && resolveBindingValue(b, liveValues) === null;
+  });
 }
 
 /** True если биндинг активен и ссылка resolved к конкретному значению. */

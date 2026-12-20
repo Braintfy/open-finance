@@ -3,18 +3,18 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Sparkles, Lock, Globe, Info } from 'lucide-react';
+import { Sparkles, Lock, Info } from 'lucide-react';
 import { z } from 'zod';
 import type { BlockDef, BlockRenderProps, BlockSettingsFormProps } from '../types';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
-import { Switch } from '@/components/ui/switch';
 import { KopecksRow, SettingsSegmented, SettingsToggleRow } from '@/components/blocks/settings/primitives';
 import { useFormatSettings, formatRublesWithSettings } from '@/lib/format-settings';
 import { useBlockDensity } from '@/components/blocks/block-size';
-import { useBlockValuePublisher } from '../values';
+import { useCashflowRevision } from '../use-cashflow-revision';
+import { formatPeriodKey, useBlockValuePublisher } from '../values';
 import { useEffectivePeriod } from '../page-period-context';
 import { useEffectiveSource } from '../page-source-context';
 import { usePersistedPeriodWithGlobal } from '../use-persisted-period';
@@ -98,108 +98,43 @@ type FetchResult = {
 function useStatCustomKpi(
   metric: Cfg['metric'],
   period: { preset: PeriodPreset; customFrom: string | null; customTo: string | null },
-  filters: { counterparty?: string; source?: string; categoryName?: string },
+  filters: { counterparty?: string; source?: string; categoryName?: string; type?: 'income' | 'expense' | null },
+  enabled: boolean,
 ): { data: FetchResult | null; loading: boolean } {
-  const [data, setData] = useState<FetchResult | null>(null);
-  const [loading, setLoading] = useState(true);
-
-  const key = `${metric}|${period.preset}|${period.customFrom}|${period.customTo}|${filters.counterparty ?? ''}|${filters.source ?? ''}|${filters.categoryName ?? ''}`;
-
+  const [result, setResult] = useState<{ key: string; data: FetchResult | null } | null>(null);
+  const revision = useCashflowRevision();
+  const count = metric === 'count';
+  const params = new URLSearchParams({ metric: count ? (filters.type ?? 'balance') : metric, preset: period.preset });
+  if (period.customFrom) params.set('customFrom', period.customFrom);
+  if (period.customTo) params.set('customTo', period.customTo);
+  if (filters.counterparty) params.set('counterparty', filters.counterparty);
+  if (filters.source) params.set('source', filters.source);
+  if (filters.categoryName) params.set('categoryName', filters.categoryName);
+  const search = params.toString();
+  const key = JSON.stringify([revision, enabled, metric, search]);
   useEffect(() => {
-    let cancelled = false;
+    setResult(null);
+    if (!enabled) return;
     const controller = new AbortController();
-    setLoading(true);
-
-    // count метрика — берём из aggregate (не использует deltaPct sparkline)
-    if (metric === 'count') {
-      const params = new URLSearchParams({
-        metric: 'count',
-        period: 'all_time', // legacy; period передаётся раздельно
-      });
-      if (filters.counterparty) params.set('counterparty', filters.counterparty);
-      if (filters.source) params.set('source', filters.source);
-      // /aggregate не поддерживает new period объект — используем kpi для income+expense count
-      // Здесь мы просто используем balance metric с counterparty filter для count
-      fetch(`/api/cashflow/kpi?${new URLSearchParams({
-        metric: 'balance',
-        preset: period.preset,
-        ...(period.customFrom ? { customFrom: period.customFrom } : {}),
-        ...(period.customTo ? { customTo: period.customTo } : {}),
-        ...(filters.counterparty ? { counterparty: filters.counterparty } : {}),
-        ...(filters.source ? { source: filters.source } : {}),
-        ...(filters.categoryName ? { categoryName: filters.categoryName } : {}),
-      }).toString()}`, { signal: controller.signal })
-        .then((r) => r.json())
-        .then((json) => {
-          if (cancelled) return;
-          if (json.ok) {
-            setData({
-              current: json.count ?? 0,
-              previous: json.prevCount ?? 0,
-              count: json.count ?? 0,
-              deltaPct:
-                json.prevCount > 0
-                  ? ((json.count - json.prevCount) / json.prevCount) * 100
-                  : null,
-              byDay: [],
-            });
-          } else {
-            setData(null);
-          }
-          setLoading(false);
-        })
-        .catch((err) => {
-          if (cancelled || err.name === 'AbortError') return;
-          setData(null);
-          setLoading(false);
-        });
-      return () => {
-        cancelled = true;
-        controller.abort();
-      };
-    }
-
-    const params = new URLSearchParams({
-      metric,
-      preset: period.preset,
-    });
-    if (period.customFrom) params.set('customFrom', period.customFrom);
-    if (period.customTo) params.set('customTo', period.customTo);
-    if (filters.counterparty) params.set('counterparty', filters.counterparty);
-    if (filters.source) params.set('source', filters.source);
-    if (filters.categoryName) params.set('categoryName', filters.categoryName);
-
-    fetch(`/api/cashflow/kpi?${params.toString()}`, { signal: controller.signal })
-      .then((r) => r.json())
+    fetch(`/api/cashflow/kpi?${search}`, { signal: controller.signal, cache: 'no-store' })
+      .then((res) => res.json())
       .then((json) => {
-        if (cancelled) return;
-        if (json.ok) {
-          setData({
-            current: json.current,
-            previous: json.previous,
-            count: json.count,
-            deltaPct: json.deltaPct,
-            byDay: json.byDay ?? [],
-          });
-        } else {
-          setData(null);
-        }
-        setLoading(false);
+        if (controller.signal.aborted) return;
+        const current = count ? json.count : json.current;
+        const previous = count ? json.prevCount : json.previous;
+        const valid = json.ok && [current, previous, json.count].every(Number.isSafeInteger);
+        setResult({ key, data: valid ? {
+          current, previous, count: json.count,
+          deltaPct: count ? previous ? (current - previous) / previous * 100 : null : json.deltaPct,
+          byDay: count ? [] : json.byDay ?? [],
+        } : null });
       })
-      .catch((err) => {
-        if (cancelled || err.name === 'AbortError') return;
-        setData(null);
-        setLoading(false);
+      .catch(() => {
+        if (!controller.signal.aborted) setResult({ key, data: null });
       });
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
-
-  return { data, loading };
+    return () => controller.abort();
+  }, [key, search, count, enabled]);
+  return { data: result?.key === key ? result.data : null, loading: enabled && result?.key !== key };
 }
 
 function resolveBoundStatCustomContext(
@@ -296,7 +231,9 @@ function RenderStatCustom({ instance }: BlockRenderProps) {
       counterparty: effectiveCounterparty,
       source: skipFetch ? undefined : effectiveSource ?? undefined,
       categoryName: effectiveCategoryName,
+      type: boundFilters?.kind === 'filters' ? boundFilters.filters.type : undefined,
     },
+    !skipFetch,
   );
   const data = skipFetch ? null : fetched.data;
   const loading = skipFetch ? false : fetched.loading;
@@ -309,11 +246,12 @@ function RenderStatCustom({ instance }: BlockRenderProps) {
   const value = cfg.metric === 'count' ? (data?.current ?? 0) : (data?.current ?? 0) / 100;
 
   useBlockValuePublisher(instance.id, {
-    value: data?.current ?? 0,
-    valuePrev: data?.previous ?? 0,
-    deltaPct: data?.deltaPct ?? 0,
-    count: data?.count ?? 0,
+    value: data?.current ?? null,
+    valuePrev: data?.previous ?? null,
+    deltaPct: data?.deltaPct ?? null,
+    count: data?.count ?? null,
     label: title,
+    __periodKey: formatPeriodKey(period),
     __money: cfg.metric === 'count' ? '' : 'value,valuePrev',
     __labels: 'value=Значение,valuePrev=Прошлый период,deltaPct=Изменение %,count=Кол-во',
   });
@@ -348,8 +286,8 @@ function RenderStatCustom({ instance }: BlockRenderProps) {
             : cfg.metric === 'expense'
               ? 'expense'
               : undefined,
-        counterparty: cfg.counterparty,
-        categoryName: cfg.categoryName,
+        counterparty: effectiveCounterparty,
+        categoryName: effectiveCategoryName,
         source: effectiveSource ?? undefined,
       },
     });
@@ -378,11 +316,15 @@ function RenderStatCustom({ instance }: BlockRenderProps) {
     );
   }
 
+  if (!loading && !data) {
+    return <EmptySourcePlaceholder title={title} subtitle="Нет данных" description="Не удалось загрузить операции." />;
+  }
+
   if (density === 'xs') {
     const fmt =
       cfg.metric === 'count'
         ? new Intl.NumberFormat('ru-RU').format(value)
-        : formatRublesWithSettings(Math.abs(value * 100), showKopecks);
+        : formatRublesWithSettings(data?.current ?? 0, showKopecks);
     return (
       <Card
         className="flex h-full cursor-pointer items-center justify-center p-2 transition hover:ring-1 hover:ring-primary/30"

@@ -3,6 +3,7 @@
 // с долями (%) — соответствует референсу синий-рассвет.рф.
 'use client';
 
+import Link from 'next/link';
 import { useCallback, useMemo, useState } from 'react';
 import { Calculator, Search } from 'lucide-react';
 import { z } from 'zod';
@@ -10,13 +11,15 @@ import type { BlockDef, BlockRenderProps } from '../types';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { missingPlanPrices, planFieldEmpty } from '@/lib/unit-economics/plan-validation';
 import { LinkableNumberCell } from '@/components/unit-economics/linkable-number-cell';
 import { DropdownSelect } from '@/components/unit-economics/dropdown-select';
 import { ClusterSelector } from '@/components/unit-economics/cluster-selector';
 import { OzonSyncButton } from '@/components/unit-economics/ozon-sync-button';
+import { pickedOzonInputs } from '@/components/unit-economics/ozon-sync-diff';
 import { OzonProductPickerDialog } from '@/components/unit-economics/ozon-product-picker-dialog';
 import { useAllBlockValuesFlat } from '@/lib/unit-economics/use-live-block-values';
-import { resolveBindingValue } from '@/lib/unit-economics/bindings';
+import { resolveBindingValue, hasMissingBindings, hasRemoteBindings } from '@/lib/unit-economics/bindings';
 import type {
   OzonInputs,
   UnitCellBinding,
@@ -173,7 +176,8 @@ function summarizeClusters(clusters: OzonFbsClusterShare[] | undefined): string 
 
 function RenderOzonCalculator({ instance, onConfigChange }: BlockRenderProps) {
   const config = parseConfig(instance.config);
-  const liveValues = useAllBlockValuesFlat();
+  const liveValues = useAllBlockValuesFlat(hasRemoteBindings(config.bindings));
+  const noPrice = missingPlanPrices(config.inputs, config.bindings);
   const { settings } = useFormatSettings();
   const fmt = useCallback(
     (rubles: number) => formatRublesWithSettings(rublesToKopecks(rubles), settings.showKopecks),
@@ -209,19 +213,24 @@ function RenderOzonCalculator({ instance, onConfigChange }: BlockRenderProps) {
   const setBinding = useCallback(
     (key: keyof OzonInputs, binding: UnitCellBinding | undefined) => {
       const next = { ...config.bindings };
-      if (binding) next[key] = binding;
+      if (binding?.mode === 'block_ref') next[key] = binding;
       else delete next[key as string];
-      persist({ bindings: next });
+      const manual = binding?.mode === 'manual' ? binding.fallbackValue : null;
+      persist({
+        bindings: next,
+        ...(typeof manual === 'number' ? { inputs: { ...config.inputs, [key]: manual } } : {}),
+      });
     },
-    [config.bindings, persist],
+    [config.bindings, config.inputs, persist],
   );
 
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerAccount, setPickerAccount] = useState<string | null>(null);
 
   const inputs = useMemo<OzonInputs>(() => {
     const merged = { ...OZON_DEFAULT_INPUTS } as OzonInputs;
     for (const [key, value] of Object.entries(config.inputs)) {
-      (merged as Record<string, unknown>)[key] = value as unknown;
+      if (value != null) (merged as Record<string, unknown>)[key] = value;
     }
     for (const [key, raw] of Object.entries(config.bindings)) {
       const binding = raw as UnitCellBinding | undefined;
@@ -233,18 +242,19 @@ function RenderOzonCalculator({ instance, onConfigChange }: BlockRenderProps) {
     return merged;
   }, [config.bindings, config.inputs, liveValues]);
 
+  const missing = noPrice || hasMissingBindings(config.bindings, liveValues) || !(inputs.price > 0 && inputs.cost >= 0);
   const results = useMemo(() => calculateOzon(inputs), [inputs]);
 
   useBlockValuePublisher(instance.id, {
-    profitPerUnit: rublesToKopecks(results.profitPerUnit),
-    profitPerMonth: rublesToKopecks(results.profitPerMonth),
-    priceWithSpp: rublesToKopecks(results.priceWithSpp),
-    margin: results.marginPct,
-    roi: results.roiPct,
+    profitPerUnit: missing ? null : rublesToKopecks(results.profitPerUnit),
+    profitPerMonth: missing ? null : rublesToKopecks(results.profitPerMonth),
+    priceWithSpp: missing ? null : rublesToKopecks(results.priceWithSpp),
+    margin: missing ? null : results.marginPct,
+    roi: missing ? null : results.roiPct,
     label: instance.appearance?.title ?? config.title,
     __money: 'profitPerUnit,profitPerMonth,priceWithSpp',
     __labels:
-      'profitPerUnit=Прибыль / ед,profitPerMonth=Прибыль / мес,priceWithSpp=Цена с СПП,' +
+      'profitPerUnit=Плановая прибыль за единицу,profitPerMonth=Плановая прибыль за месяц,priceWithSpp=Модель цены с СПП,' +
       'margin=Маржа,roi=ROI',
   });
 
@@ -257,14 +267,14 @@ function RenderOzonCalculator({ instance, onConfigChange }: BlockRenderProps) {
   const shipmentSpeed = normalizeFbsSpeed(inputs.fbsShipmentSpeed, dropoffPoint);
 
   return (
-    <Card className="flex h-full flex-col overflow-hidden">
+    <Card className="flex h-full flex-col overflow-auto">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3 py-2">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <Calculator className="h-4 w-4 text-muted-foreground" />
           <Input
             value={config.title}
             onChange={(e) => persist({ title: e.target.value })}
-            className="h-7 w-72 border-0 bg-transparent px-0 text-sm font-semibold tracking-tight shadow-none focus-visible:ring-0"
+            className="h-7 w-52 max-w-full border-0 bg-transparent px-0 text-sm font-semibold tracking-tight shadow-none focus-visible:ring-0"
           />
           <span
             className={
@@ -304,15 +314,19 @@ function RenderOzonCalculator({ instance, onConfigChange }: BlockRenderProps) {
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+          <Button asChild size="sm" variant="outline">
+            <Link href="/app/warehouse?tab=costs">Себестоимость на складе</Link>
+          </Button>
           <OzonSyncButton
-            onCompleted={() => {
+            onCompleted={({ accountId }) => {
+              setPickerAccount(accountId);
               setPickerOpen(true);
             }}
           />
           <Button
             size="sm"
             variant="outline"
-            onClick={() => setPickerOpen(true)}
+            onClick={() => { setPickerAccount(null); setPickerOpen(true); }}
             title="Выбрать товар из ранее синхронизированных"
           >
             <Search /> Подобрать товар
@@ -440,11 +454,11 @@ function RenderOzonCalculator({ instance, onConfigChange }: BlockRenderProps) {
           </div>
         )}
         <div className="ml-auto flex items-center gap-2 text-[10px] uppercase tracking-wider text-muted-foreground">
-          <span>Выкуп: {results.effectiveBuyoutPct}% (derived)</span>
+          <span>Расчётный выкуп {results.effectiveBuyoutPct}%</span>
         </div>
       </div>
 
-      <div className="grid flex-1 overflow-auto" style={{ gridTemplateColumns: '1fr 1fr' }}>
+      <div className="grid min-h-44 flex-1 grid-cols-1 overflow-auto lg:grid-cols-2">
         {/* Inputs */}
         <div className="space-y-3 border-r border-border/60 p-3">
           {SECTIONS.map((section) => (
@@ -452,7 +466,7 @@ function RenderOzonCalculator({ instance, onConfigChange }: BlockRenderProps) {
               <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                 {section.title}
               </div>
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,245px),1fr))] gap-1.5">
                 {section.fields.map((f) => {
                   const value = Number(
                     config.inputs[f.key] ?? OZON_DEFAULT_INPUTS[f.key as keyof OzonInputs] ?? 0,
@@ -460,7 +474,7 @@ function RenderOzonCalculator({ instance, onConfigChange }: BlockRenderProps) {
                   const binding = config.bindings[f.key] as UnitCellBinding | undefined;
                   return (
                     <div key={String(f.key)} className="flex items-center justify-between gap-1.5 text-[11px]">
-                      <label className="truncate text-muted-foreground" title={f.label}>
+                      <label className="min-w-0 break-words leading-tight text-muted-foreground" title={f.label}>
                         {f.label}
                         {f.unit && <span className="ml-1 text-muted-foreground/60">({f.unit})</span>}
                       </label>
@@ -469,8 +483,11 @@ function RenderOzonCalculator({ instance, onConfigChange }: BlockRenderProps) {
                           selfBlockId={instance.id}
                           fieldLabel={f.label}
                           value={Number.isFinite(value) ? value : 0}
+                          empty={planFieldEmpty(config.inputs, f.key)}
+                          onClear={f.key === 'price' || f.key === 'cost' ? () => setInputs({ [f.key]: null }) : undefined}
                           onValueChange={(v) => setInput(f.key, v)}
                           binding={binding}
+                          linkedValue={resolveBindingValue(binding, liveValues)}
                           onBindingChange={(b) => setBinding(f.key, b)}
                           unit={f.unit}
                           money={f.money}
@@ -488,10 +505,16 @@ function RenderOzonCalculator({ instance, onConfigChange }: BlockRenderProps) {
         </div>
 
         {/* Results */}
+        {missing ? (
+          <p className="p-3 text-sm text-amber-700 dark:text-amber-400" role="status">
+            {noPrice ? 'Заполните цену продажи и себестоимость. Для бесплатного товара укажите себестоимость 0.'
+              : 'Для расчёта не хватает данных. Проверьте значения привязанных полей.'}
+          </p>
+        ) : (
         <div className="flex flex-col gap-3 p-3">
           <div className="grid grid-cols-2 gap-2">
             <Metric
-              label="Прибыль с единицы"
+              label="Плановая прибыль за единицу"
               value={fmt(results.profitPerUnit)}
               tone={positive ? 'positive' : 'negative'}
               big
@@ -522,7 +545,7 @@ function RenderOzonCalculator({ instance, onConfigChange }: BlockRenderProps) {
 
           <div>
             <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-              P&amp;L на одну продажу
+              План на одну продажу
             </div>
             <div className="overflow-hidden rounded border border-border/50 text-[11px]">
               {PNL_LINES.map((line) => {
@@ -571,7 +594,7 @@ function RenderOzonCalculator({ instance, onConfigChange }: BlockRenderProps) {
             </div>
             {results.coInvestSavings > 0 && (
               <div className="mt-1 rounded border border-dashed border-border/60 px-2 py-1 text-[10px] leading-snug text-muted-foreground">
-                Справочно: цена с СПП <span className="tabular-nums text-foreground/80">{fmt(results.priceWithSpp)}</span>
+                Расчётная цена с СПП <span className="tabular-nums text-foreground/80">{fmt(results.priceWithSpp)}</span>
                 {' · '}экономия покупателя за счёт Ozon{' '}
                 <span className="tabular-nums text-foreground/80">{fmt(results.coInvestSavings)}</span>. В прибыль
                 продавца не входит — уменьшает только цену для покупателя и налоговую базу.
@@ -579,28 +602,16 @@ function RenderOzonCalculator({ instance, onConfigChange }: BlockRenderProps) {
             )}
           </div>
         </div>
+        )}
       </div>
 
       <OzonProductPickerDialog
         open={pickerOpen}
+        accountId={pickerAccount}
         onClose={() => setPickerOpen(false)}
         onPick={(p) => {
-          const patch: Record<string, unknown> = {
-            price: p.priceRub,
-            volumeL: p.volumeL > 0 ? p.volumeL : inputs.volumeL,
-          };
-          if (p.costRub > 0) patch.cost = p.costRub;
-          // Заполняем комиссию из Ozon в зависимости от текущего режима.
-          if (inputs.mode === 'fbo' && p.commissionFboPct !== null) {
-            patch.commissionPct = p.commissionFboPct;
-          } else if (inputs.mode === 'fbs' && p.commissionFbsPct !== null) {
-            patch.commissionPct = p.commissionFbsPct;
-          }
-          setInputs(patch);
-          // Обновляем заголовок блока подтянутым именем товара.
-          if (p.name) {
-            persist({ title: p.name });
-          }
+          const patch = pickedOzonInputs(p, inputs.mode, config.bindings);
+          persist({ inputs: { ...config.inputs, ...patch }, title: p.name || config.title });
           setPickerOpen(false);
         }}
       />
@@ -650,7 +661,7 @@ export const UnitOzonCalculatorBlock: BlockDef = {
   icon: Calculator,
   defaultSize: { w: 12, h: 9 },
   minSize: { w: 4, h: 5 },
-  minContentSize: { w: 360, h: 240 },
+  minContentSize: { w: 280, h: 240 },
   pages: ['unit-economics-ozon'],
   configSchema: ConfigSchema,
   defaultConfig: () => ConfigSchema.parse({}),

@@ -5,21 +5,8 @@
 import { Command } from 'cmdk';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import {
-  Calculator,
-  ArrowRightLeft,
-  FileArchive,
-  Calendar,
-  Inbox,
-  LayoutDashboard,
-  LayoutGrid,
-  Moon,
-  Plus,
-  Search,
-  Settings,
-  Sun,
-  Wallet,
-} from 'lucide-react';
+import { FileArchive, Moon, Plus, Search, Sun, Warehouse } from 'lucide-react';
+import { mainNavigation, type NavItem } from '@/components/hub-navigation';
 import { useTheme } from 'next-themes';
 
 type CommandAction = {
@@ -31,17 +18,18 @@ type CommandAction = {
   onSelect: () => void;
 };
 
-export function CommandPalette() {
+export function CommandPalette({ canTransfer }: { canTransfer: boolean }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
   const router = useRouter();
-  const { setTheme, theme } = useTheme();
+  const { setTheme } = useTheme();
   const inputRef = useRef<HTMLInputElement>(null);
 
   // Toggle: Cmd+K / Ctrl+K
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
-      if (e.key === 'k' && (e.metaKey || e.ctrlKey)) {
+      if (e.key === 'Escape') setOpen(false);
+      if ((e.code === 'KeyK' || e.key.toLowerCase() === 'k') && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
         setOpen((o) => !o);
       }
@@ -63,80 +51,23 @@ export function CommandPalette() {
     [router]
   );
 
+  const destinations: NavItem[] = [
+    ...mainNavigation(canTransfer),
+    { key: 'warehouse-costs', href: '/app/warehouse?tab=costs', label: 'Себестоимость товаров', icon: Warehouse, description: 'Склад, закупки, затраты, COGS' },
+  ];
+  if (canTransfer) destinations.push({
+    key: 'ozon-export', href: '/app/marketplaces/transfer/export', label: 'Выгрузка Ozon для сайта',
+    icon: FileArchive, description: 'Выгрузка карточек, отзывы, фото, видео, архив ZIP, CSV, JSON',
+  });
   const actions: CommandAction[] = [
-    // Navigation
-    {
-      id: 'nav-dashboard',
-      label: 'Дашборд',
-      icon: LayoutDashboard,
+    ...destinations.map((item) => ({
+      id: `nav-${item.key}`,
+      label: item.label,
+      icon: item.icon,
       group: 'Навигация',
-      keywords: 'dashboard главная home',
-      onSelect: () => go('/app/dashboard'),
-    },
-    {
-      id: 'nav-cashflow',
-      label: 'Денежный поток',
-      icon: Wallet,
-      group: 'Навигация',
-      keywords: 'cashflow деньги доход расход',
-      onSelect: () => go('/app/cashflow'),
-    },
-    {
-      id: 'nav-unit-economics',
-      label: 'Юнит-экономика',
-      icon: Calculator,
-      group: 'Навигация',
-      keywords: 'юнит unit ozon озон яндекс маркет калькулятор маржа roi',
-      onSelect: () => go('/app/unit-economics'),
-    },
-    {
-      id: 'nav-product-transfer',
-      label: 'Перенос товаров из Ozon в Wildberries',
-      icon: ArrowRightLeft,
-      group: 'Навигация',
-      keywords: 'перенос миграция карточки wb вб озон шаблоны остатки',
-      onSelect: () => go('/app/marketplaces/transfer'),
-    },
-    {
-      id: 'nav-ozon-export',
-      label: 'Выгрузка Ozon для сайта',
-      icon: FileArchive,
-      group: 'Навигация',
-      keywords: 'ozon озон выгрузка экспорт карточки все товары отзывы фото видео архив zip csv json',
-      onSelect: () => go('/app/marketplaces/transfer/export'),
-    },
-    {
-      id: 'nav-inbox',
-      label: 'Входящие',
-      icon: Inbox,
-      group: 'Навигация',
-      keywords: 'inbox входящие почта телеграм чеки документы',
-      onSelect: () => go('/app/inbox'),
-    },
-    {
-      id: 'nav-boards',
-      label: 'Мои доски',
-      icon: LayoutGrid,
-      group: 'Навигация',
-      keywords: 'boards доски проекты workspace',
-      onSelect: () => go('/app/boards'),
-    },
-    {
-      id: 'nav-deadlines',
-      label: 'Дедлайны',
-      icon: Calendar,
-      group: 'Навигация',
-      keywords: 'deadlines дедлайны календарь напоминания',
-      onSelect: () => go('/app/deadlines'),
-    },
-    {
-      id: 'nav-settings',
-      label: 'Настройки',
-      icon: Settings,
-      group: 'Навигация',
-      keywords: 'settings настройки',
-      onSelect: () => go('/app/settings'),
-    },
+      keywords: `${item.key} ${item.description.replace(/Ozon/gi, 'Ozon Озон')}`,
+      onSelect: () => go(item.href),
+    })),
     // Actions
     {
       id: 'action-add-transaction',
@@ -145,17 +76,6 @@ export function CommandPalette() {
       group: 'Действия',
       keywords: 'add transaction создать new транзакция',
       onSelect: () => go('/app/cashflow?action=add'),
-    },
-    {
-      id: 'action-calculator',
-      label: 'Калькулятор',
-      icon: Calculator,
-      group: 'Действия',
-      keywords: 'calculator калькулятор посчитать',
-      onSelect: () => {
-        setOpen(false);
-        // TODO: open calculator modal
-      },
     },
     // Theme
     {
@@ -190,6 +110,7 @@ export function CommandPalette() {
       {/* Trigger button in header */}
       <button
         type="button"
+        aria-label="Поиск по разделам и действиям"
         onClick={() => setOpen(true)}
         className="flex h-7 items-center gap-1.5 rounded-md border border-border/60 bg-muted/50 px-2.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       >
@@ -210,7 +131,7 @@ export function CommandPalette() {
               onClick={(e) => e.stopPropagation()}
             >
               <Command
-                label="Command Palette"
+                label="Поиск по разделам и действиям"
                 shouldFilter={true}
               >
                 <div className="flex items-center border-b border-border/60 px-3">
@@ -233,7 +154,7 @@ export function CommandPalette() {
                     </button>
                   )}
                 </div>
-                <Command.List className="max-h-80 overflow-y-auto p-1">
+                <Command.List className="max-h-[min(20rem,55dvh)] overflow-y-auto p-1">
                   <Command.Empty className="py-6 text-center text-xs text-muted-foreground">
                     Ничего не найдено
                   </Command.Empty>

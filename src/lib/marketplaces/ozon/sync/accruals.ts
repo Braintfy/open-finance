@@ -14,6 +14,7 @@
 // Сбой одного дня не останавливает остальные: его старые строки остаются,
 // причина — в StageResult.error, стейдж ok=false (а не «тихий успех»).
 
+import { syncOzonWarehouse } from '@/lib/stock/ozon-sync';
 import { FinanceReportError } from '../realization-csv';
 import { OzonApiError } from '../client';
 import { mskDayOf } from '@/lib/metrics/period';
@@ -139,6 +140,17 @@ export async function syncAccrualsStage(ctx: StageContext): Promise<StageResult>
       );
     }
 
+    // Reconcile only after a complete financial source refresh, outside the daily replacement transactions.
+    // A receipt can arrive days after a refund, including days with no new accruals.
+    if (!errors.length && daysOk > 0 && daysOk === plan.days.length) {
+      if (ctx.deadlineAt && Date.now() >= ctx.deadlineAt) {
+        errors.push('Начисления сохранены. Время для сверки склада истекло, повторите загрузку.');
+      } else {
+        const stock = await syncOzonWarehouse(ctx);
+        warnings.unshift(...stock.warnings);
+        errors.push(...stock.errors);
+      }
+    }
     return {
       ok: errors.length === 0,
       itemsProcessed: written,

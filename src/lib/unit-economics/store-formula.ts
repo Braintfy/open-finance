@@ -6,6 +6,8 @@
 
 import FormulaParser from 'fast-formula-parser';
 
+export const UNKNOWN_VALUE = '#N/A';
+type FormulaResult = number | '#CYCLE' | '#ERR' | typeof UNKNOWN_VALUE;
 export type StoreScope = Record<string, number | string | null | undefined>;
 export type StoreFormulas = Record<string, string | undefined>;
 
@@ -115,13 +117,13 @@ function extractDependencies(
 export function evalRowFormulas(
   manualValues: StoreScope,
   formulas: StoreFormulas,
-): Record<string, number | '#CYCLE' | '#ERR'> {
-  const results: Record<string, number | '#CYCLE' | '#ERR'> = {};
+): Record<string, FormulaResult> {
+  const results: Record<string, FormulaResult> = {};
   const visiting = new Set<string>();
-  const cache = new Map<string, number | '#CYCLE' | '#ERR'>();
+  const cache = new Map<string, FormulaResult>();
   const manualKeys = new Set(Object.keys(manualValues));
 
-  function getValue(key: string): number | '#CYCLE' | '#ERR' {
+  function getValue(key: string): FormulaResult {
     if (cache.has(key)) return cache.get(key)!;
     if (visiting.has(key)) {
       cache.set(key, '#CYCLE');
@@ -130,6 +132,7 @@ export function evalRowFormulas(
     const formula = formulas[key];
     if (formula === undefined || formula === '') {
       const v = manualValues[key];
+      if (v === UNKNOWN_VALUE) return UNKNOWN_VALUE;
       const num = asNumber(v);
       cache.set(key, num);
       return num;
@@ -138,6 +141,7 @@ export function evalRowFormulas(
     const deps = extractDependencies(formula, formulas, manualKeys);
     const scope: StoreScope = { ...manualValues };
     let cycled = false;
+    let failed: '#ERR' | typeof UNKNOWN_VALUE | undefined;
     for (const dep of deps) {
       if (dep === key) {
         cycled = true;
@@ -147,8 +151,8 @@ export function evalRowFormulas(
       if (val === '#CYCLE') {
         cycled = true;
         scope[dep] = 0;
-      } else if (val === '#ERR') {
-        scope[dep] = 0;
+      } else if (val === '#ERR' || val === UNKNOWN_VALUE) {
+        failed = val;
       } else {
         scope[dep] = val;
       }
@@ -158,7 +162,7 @@ export function evalRowFormulas(
       cache.set(key, '#CYCLE');
       return '#CYCLE';
     }
-    const computed = evalSingleFormula(formula, scope);
+    const computed = failed ?? evalSingleFormula(formula, scope);
     cache.set(key, computed);
     return computed;
   }

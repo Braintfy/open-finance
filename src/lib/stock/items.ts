@@ -10,8 +10,12 @@ import { and, eq, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { stockItems, type StockItem } from '@/lib/db/schema/stock';
 import { stockMoves } from '@/lib/db/schema/stock-ledger';
-import { StockError } from './posting';
-import type { StockCtx } from './queries';
+import { StockError } from './errors';
+import { lockStockLedger } from './ledger-lock';
+import { preserveLegacyPrices } from './cost-catalog';
+import { recordStockPrice } from './cost-editor';
+import { getStockSettings, todayIsoDate, type StockCtx, type StockDb } from './queries';
+import { applyCostWriteback } from './writeback';
 
 export interface StockItemInput {
   sku: string;
@@ -54,60 +58,67 @@ function normalize(input: StockItemInput) {
   };
 }
 
-export async function createStockItem(
-  ctx: StockCtx,
-  input: StockItemInput,
-): Promise<StockItem> {
-  const values = normalize(input);
-  const [existing] = await db
-    .select({ id: stockItems.id })
-    .from(stockItems)
-    .where(and(eq(stockItems.tenantId, ctx.tenantId), eq(stockItems.sku, values.sku)))
-    .limit(1);
-  if (existing) {
-    throw new StockError('bad_request', `Товар с артикулом «${values.sku}» уже есть`);
-  }
-  const [row] = await db
-    .insert(stockItems)
-    .values({ tenantId: ctx.tenantId, userId: ctx.userId, ...values })
-    .returning();
-  return row;
+async function recordOverride(ctx: StockCtx, tx: StockDb, itemId: string, value: number | null) {
+  const settings = await getStockSettings(ctx, tx);
+  const day = todayIsoDate();
+  if (settings.lockedThrough && day <= settings.lockedThrough) throw new StockError('period_locked', 'Этот период закрыт.');
+  await recordStockPrice(ctx, tx, day, { itemId, kopecks: value, basis: settings.costBasis });
+  await applyCostWriteback(ctx, tx, [itemId]);
 }
 
-export async function updateStockItem(
-  ctx: StockCtx,
-  itemId: string,
-  input: StockItemInput,
-): Promise<StockItem> {
+export async function createStockItem(ctx: StockCtx, input: StockItemInput): Promise<StockItem> {
   const values = normalize(input);
-  const [row] = await db
-    .update(stockItems)
-    .set({ ...values, updatedAt: new Date() })
-    .where(and(eq(stockItems.tenantId, ctx.tenantId), eq(stockItems.id, itemId)))
-    .returning();
-  if (!row) throw new StockError('not_found', 'Товар не найден');
-  return row;
+  return db.transaction(async (tx) => {
+    await lockStockLedger(ctx, tx);
+    const [row] = await tx.insert(stockItems)
+      .values({ tenantId: ctx.tenantId, userId: ctx.userId, ...values })
+      .onConflictDoNothing({ target: [stockItems.tenantId, stockItems.sku] }).returning();
+    if (!row) throw new StockError('wrong_status', 'Товар с таким артикулом уже есть на складе.');
+    if (values.costOverrideKopecks != null) await recordOverride(ctx, tx, row.id, values.costOverrideKopecks);
+    return row;
+  });
 }
 
-/**
- * Удаление разрешено только для товара БЕЗ движений. С движениями — 409 с
- * подсказкой про деактивацию: снести историю себестоимости нельзя (§1.4).
- */
+export async function updateStockItem(ctx: StockCtx, itemId: string, input: StockItemInput): Promise<StockItem> {
+  return db.transaction(async (tx) => {
+    await lockStockLedger(ctx, tx);
+    const scope = and(eq(stockItems.tenantId, ctx.tenantId), eq(stockItems.id, itemId));
+    const [existing] = await tx.select().from(stockItems).where(scope).limit(1);
+    if (!existing) throw new StockError('not_found', 'Товар не найден');
+    if (existing.costOverrideKopecks != null) await preserveLegacyPrices(ctx.tenantId, tx, [itemId]);
+    const values = normalize({ ...existing, ...input });
+    if (values.costOverrideKopecks !== existing.costOverrideKopecks) {
+      await recordOverride(ctx, tx, itemId, values.costOverrideKopecks);
+    }
+    const [row] = await tx.update(stockItems).set({ ...values, updatedAt: new Date() }).where(scope).returning();
+    return row;
+  });
+}
+
 export async function deleteStockItem(ctx: StockCtx, itemId: string): Promise<void> {
-  const [used] = await db
-    .select({ n: sql<string>`count(*)` })
-    .from(stockMoves)
-    .where(and(eq(stockMoves.tenantId, ctx.tenantId), eq(stockMoves.itemId, itemId)));
-  if (Number(used?.n ?? 0) > 0) {
-    throw new StockError(
-      'wrong_status',
-      'По товару есть движения — удалить нельзя. Снимите галочку «активен»: ' +
-        'история себестоимости должна пережить чистку справочника.',
-    );
-  }
-  const deleted = await db
-    .delete(stockItems)
-    .where(and(eq(stockItems.tenantId, ctx.tenantId), eq(stockItems.id, itemId)))
-    .returning({ id: stockItems.id });
-  if (deleted.length === 0) throw new StockError('not_found', 'Товар не найден');
+  await db.transaction(async (tx) => {
+    await lockStockLedger(ctx, tx);
+    const [used] = await tx
+      .select({ n: sql<string>`count(*)` })
+      .from(stockMoves)
+      .where(and(eq(stockMoves.tenantId, ctx.tenantId), eq(stockMoves.itemId, itemId)));
+    if (Number(used?.n ?? 0) > 0) {
+      throw new StockError(
+        'wrong_status',
+        'По товару есть движения — удалить нельзя. Снимите галочку «активен»: ' +
+          'история себестоимости должна пережить чистку справочника.',
+      );
+    }
+    const pinned = await tx.execute(sql`SELECT 1 FROM stock_items i WHERE i.tenant_id=${ctx.tenantId} AND i.id=${itemId}
+      AND (i.cost_override_kopecks IS NOT NULL
+        OR EXISTS (SELECT 1 FROM stock_recipe_parts p WHERE p.tenant_id=i.tenant_id AND p.item_id=i.id)
+        OR EXISTS (SELECT 1 FROM stock_cost_versions c WHERE c.tenant_id=i.tenant_id AND c.item_id=i.id)
+        OR EXISTS (SELECT 1 FROM stock_item_links l WHERE l.tenant_id=i.tenant_id AND l.item_id=i.id)) LIMIT 1`);
+    if (pinned.length) throw new StockError('wrong_status', 'У товара есть цены, привязки или комплекты. Переведите его в архив.');
+    const deleted = await tx
+      .delete(stockItems)
+      .where(and(eq(stockItems.tenantId, ctx.tenantId), eq(stockItems.id, itemId)))
+      .returning({ id: stockItems.id });
+    if (deleted.length === 0) throw new StockError('not_found', 'Товар не найден');
+  });
 }

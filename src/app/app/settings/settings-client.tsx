@@ -4,112 +4,26 @@
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
-import {
-  LayoutDashboard,
-  LayoutGrid,
-  Inbox,
-  Wallet,
-  Calendar,
-  Settings as SettingsIcon,
-  Shield,
-  Cpu,
-  Sparkles,
-  Users,
-  Wrench,
-  Eye,
-  EyeOff,
-  Save,
-  Coins,
-  Calculator,
-  Plug,
-  ArrowRightLeft,
-  ChevronRight,
-} from 'lucide-react';
+import { ChevronRight, Coins, Eye, EyeOff, Plug, Save, Sparkles } from 'lucide-react';
+import { ADMIN_NAV, mainNavigation, type NavItem } from '@/components/hub-navigation';
 import { Button } from '@/components/ui/button';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { useFormatSettings } from '@/lib/format-settings';
 import { DangerZone } from './danger-zone';
 
-type NavItem = {
-  key: string;
-  label: string;
-  description: string;
-  icon: React.ComponentType<{ className?: string }>;
-  protected?: boolean; // нельзя скрыть
-  adminOnly?: boolean;
-};
-
-const MAIN_NAV: NavItem[] = [
-  {
-    key: 'dashboard',
-    label: 'Дашборд',
-    description: 'Главная страница с KPI',
-    icon: LayoutDashboard,
-    protected: true,
-  },
-  {
-    key: 'inbox',
-    label: 'Входящие',
-    description: 'Почта, Telegram и документы',
-    icon: Inbox,
-  },
-  {
-    key: 'cashflow',
-    label: 'Денежный поток',
-    description: 'Доходы, расходы, импорт выписок',
-    icon: Wallet,
-  },
-  {
-    key: 'unit-economics',
-    label: 'Юнит-экономика',
-    description: 'Калькуляторы Ozon и Яндекс Маркет',
-    icon: Calculator,
-  },
-  {
-    key: 'product-transfer',
-    label: 'Перенос товаров',
-    description: 'Карточки из Ozon в Wildberries, шаблоны и остатки',
-    icon: ArrowRightLeft,
-  },
-  {
-    key: 'boards',
-    label: 'Мои доски',
-    description: 'Персональные рабочие пространства',
-    icon: LayoutGrid,
-  },
-  {
-    key: 'deadlines',
-    label: 'Дедлайны',
-    description: 'Налоги, отчёты, обязательства',
-    icon: Calendar,
-  },
-  {
-    key: 'settings',
-    label: 'Настройки',
-    description: 'Эта страница (всегда видна)',
-    icon: SettingsIcon,
-    protected: true,
-  },
-];
-
-const ADMIN_NAV: NavItem[] = [
-  { key: 'admin', label: 'Панель админа', description: 'Управление tenant', icon: Shield, adminOnly: true },
-  { key: 'admin-ai-models', label: 'AI модели', description: 'Ollama', icon: Cpu, adminOnly: true },
-  { key: 'admin-ai-prompt', label: 'AI prompt', description: 'System prompt', icon: Sparkles, adminOnly: true },
-  { key: 'admin-users', label: 'Пользователи', description: 'Управление users', icon: Users, adminOnly: true },
-  { key: 'admin-settings', label: 'Настройки платформы', description: 'Tenant settings', icon: Wrench, adminOnly: true },
-];
-
 export function SettingsClient({
   initialHidden,
   isAdmin,
+  canTransfer,
 }: {
   initialHidden: string[];
   isAdmin: boolean;
+  canTransfer: boolean;
 }) {
   const router = useRouter();
   const [hidden, setHidden] = useState<Set<string>>(() => new Set(initialHidden));
   const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
   const [savedAt, setSavedAt] = useState<string | null>(null);
 
   function toggle(key: string, isProtected?: boolean) {
@@ -125,6 +39,8 @@ export function SettingsClient({
 
   async function save() {
     setSaving(true);
+    setFailed(false);
+    setSavedAt(null);
     try {
       const res = await fetch('/api/blocks/layout/nav', {
         method: 'PUT',
@@ -135,10 +51,11 @@ export function SettingsClient({
         }),
       });
       const data = await res.json();
-      if (data.ok) {
-        setSavedAt(new Date().toLocaleTimeString('ru-RU'));
-        router.refresh();
-      }
+      if (!res.ok || !data.ok) throw new Error('save failed');
+      setSavedAt(new Date().toLocaleTimeString('ru-RU'));
+      router.refresh();
+    } catch {
+      setFailed(true);
     } finally {
       setSaving(false);
     }
@@ -161,6 +78,11 @@ export function SettingsClient({
         </div>
       </div>
 
+      {failed && (
+        <Alert variant="destructive">
+          <AlertDescription>Не удалось сохранить настройки навигации. Попробуйте ещё раз.</AlertDescription>
+        </Alert>
+      )}
       {savedAt && (
         <Alert>
           <AlertDescription className="text-xs">
@@ -174,7 +96,7 @@ export function SettingsClient({
           Основные разделы
         </div>
         <div className="divide-y divide-border/60 overflow-hidden rounded-lg border bg-card">
-          {MAIN_NAV.map((item) => (
+          {mainNavigation(canTransfer).map((item) => (
             <NavRow
               key={item.key}
               item={item}

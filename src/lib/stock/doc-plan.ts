@@ -22,6 +22,7 @@
 // после пересчёта ленты.
 
 import { StockError } from './errors';
+import { isIsoDate } from '../metrics/period';
 import type { CostingDocKind, CostingReason, MoveDirection } from './costing';
 
 /** Место в терминах планировщика (id + кто авторитет по остатку). */
@@ -109,6 +110,93 @@ export function defaultDirectionFor(kind: CostingDocKind): MoveDirection {
   return OUTBOUND_KINDS.includes(kind) ? 'out' : 'in';
 }
 
+export function assertDocumentDate(day: string, today: string, start?: string | null) {
+  if (!isIsoDate(day) || day > today) {
+    throw new StockError('bad_request', 'Укажите сегодняшнюю или более раннюю дату по Москве.');
+  }
+  if (start && day < start) {
+    throw new StockError('period_locked', 'Дата документа раньше начала складского учёта.');
+  }
+}
+
+type ManualLine = Omit<PlanLine, 'lineNo' | 'direction'> & {
+  direction?: MoveDirection; unitPriceKopecks?: number; vatRateBp?: number; expiresAt?: string | null;
+};
+
+function assertMovement(kind: CostingDocKind, line: ManualLine, n: number) {
+  const fail = (message: string) => { throw new StockError('bad_request', `Строка ${n}. ${message}`); };
+  if (!line.itemId?.trim()) fail('Выберите товар.');
+  if (!Number.isSafeInteger(line.qty) || line.qty < 1 || line.qty > 1_000_000) {
+    fail('Количество должно быть целым от 1 до 1 000 000.');
+  }
+  if (kind === 'regrade' || kind === 'adjust') {
+    if (line.direction !== 'in' && line.direction !== 'out') fail('Укажите направление движения.');
+  } else if (line.direction !== undefined && line.direction !== defaultDirectionFor(kind)) {
+    fail('Направление движения не соответствует виду документа.');
+  }
+  if (line.countedQty != null && (kind !== 'adjust' && kind !== 'accept' ||
+    !Number.isSafeInteger(line.countedQty) || line.countedQty < 0 || line.countedQty > 2_147_483_647 ||
+    (kind === 'accept' && line.countedQty > line.qty))) fail('Проверьте фактическое количество.');
+  if (kind === 'adjust' && line.countedQty == null) fail('Укажите фактический остаток.');
+  if (line.pairLineNo != null && (kind !== 'regrade' || line.direction !== 'in' ||
+    !Number.isSafeInteger(line.pairLineNo) || line.pairLineNo < 1)) fail('Проверьте номер парной строки.');
+}
+
+/** Validate original values before any coercion or defaults, including imports outside HTTP. */
+export function assertManualLine(kind: CostingDocKind, line: ManualLine, n: number) {
+  assertMovement(kind, line, n);
+  const fail = (message: string) => { throw new StockError('bad_request', `Строка ${n}. ${message}`); };
+  if (['opening', 'purchase', 'return_in'].includes(kind) && line.unitPriceKopecks == null) {
+    fail('Укажите цену за единицу. Для бесплатной партии введите 0.');
+  }
+  if (line.unitPriceKopecks !== undefined && (!Number.isSafeInteger(line.unitPriceKopecks) ||
+      line.unitPriceKopecks < 0 || line.unitPriceKopecks > 2_000_000_000)) fail('Проверьте цену за единицу.');
+  if (line.vatRateBp !== undefined && (!Number.isSafeInteger(line.vatRateBp) || line.vatRateBp < 0 ||
+      line.vatRateBp > 10_000 || (kind === 'adjust' && line.vatRateBp !== 0))) fail('Проверьте НДС.');
+  if (line.expiresAt != null && !isIsoDate(line.expiresAt)) fail('Проверьте срок годности.');
+}
+
+/** Начальный остаток вводится один раз на товар. Несколько физических
+ * партий с разным номером или сроком допускаются в ОДНОМ документе. */
+export function assertOwnOpening(
+  day: string,
+  lines: readonly {
+    itemId: string;
+    direction: MoveDirection;
+    batchNumber: string | null;
+    expiresAt: string | null;
+  }[],
+  history: readonly { itemId: string; kind: CostingDocKind; day: string }[],
+): void {
+  const opened = new Set<string>();
+  const purchased = new Set<string>();
+  for (const row of history) {
+    if (row.kind === 'opening') opened.add(row.itemId);
+    if (row.kind === 'purchase' && row.day <= day) purchased.add(row.itemId);
+  }
+  const lots = new Set<string>();
+  for (const [i, line] of lines.entries()) {
+    const itemId = line.itemId.toLowerCase();
+    if (line.direction !== 'in') {
+      throw new StockError('bad_request', `В строке ${i + 1} начальный остаток должен быть приходом.`);
+    }
+    if (opened.has(itemId)) {
+      throw new StockError('wrong_status',
+        `Для товара в строке ${i + 1} уже проведён начальный остаток. Проверьте документы склада.`);
+    }
+    if (purchased.has(itemId)) {
+      throw new StockError('wrong_status',
+        `Для товара в строке ${i + 1} уже есть поступление. Начальный остаток можно ввести только до первой поставки.`);
+    }
+    const lot = JSON.stringify([itemId, line.batchNumber?.trim() || null, line.expiresAt || null]);
+    if (lots.has(lot)) {
+      throw new StockError('bad_request',
+        `В строке ${i + 1} повторяется партия того же товара. Объедините строки или уточните номер партии и срок годности.`);
+    }
+    lots.add(lot);
+  }
+}
+
 function assertLedger(place: PlanPlace, what: string): PlanPlace {
   if (place.authority !== 'ledger') {
     throw new StockError(
@@ -130,13 +218,21 @@ export function planDocLegs(doc: PlanDoc, lines: readonly PlanLine[]): PlannedLe
   if (lines.length === 0) {
     throw new StockError('bad_request', 'В документе нет строк — проводить нечего');
   }
+  const seen = new Set<string>();
   for (const line of lines) {
-    if (!Number.isInteger(line.qty) || line.qty <= 0) {
-      throw new StockError(
-        'bad_request',
-        `Строка ${line.lineNo}: количество должно быть целым больше нуля`,
-      );
+    assertMovement(doc.kind, line, line.lineNo);
+    if (doc.kind === 'adjust' || doc.kind === 'transfer' || doc.kind === 'accept') {
+      const id = line.itemId.toLowerCase();
+      if (seen.has(id)) throw new StockError('bad_request', 'Объедините повторяющиеся строки одного товара.');
+      seen.add(id);
     }
+  }
+  if (doc.kind === 'adjust' && (doc.fromPlace ?? doc.ownPlace).id !== (doc.toPlace ?? doc.ownPlace).id) {
+    throw new StockError('bad_request', 'Для инвентаризации выберите одно место хранения.');
+  }
+  if (doc.fromPlace?.code === 'loss' || doc.toPlace?.code === 'loss' ||
+      doc.fromPlace?.code === 'ozon_fbs' || doc.toPlace?.code === 'ozon_fbs') {
+    throw new StockError('bad_request', 'Выберите место хранения. Потери и зеркало остатков FBS для этого не подходят.');
   }
 
   switch (doc.kind) {
@@ -310,7 +406,7 @@ function planAccept(doc: PlanDoc, lines: readonly PlanLine[]): PlannedLeg[] {
         `Строка ${line.lineNo}: в приёмке все строки расходные (списываются с «в пути»)`,
       );
     }
-    const accepted = line.countedQty == null ? line.qty : Math.trunc(line.countedQty);
+    const accepted = line.countedQty ?? line.qty;
     if (accepted < 0) {
       throw new StockError(
         'bad_request',
@@ -429,6 +525,7 @@ function planRegrade(doc: PlanDoc, lines: readonly PlanLine[]): PlannedLeg[] {
 
   const outByLineNo = new Map(outs.map((l) => [l.lineNo, l]));
   const usedOut = new Set<number>();
+  const usedPairs = new Set<string>();
   const pairs: Array<{ out: PlanLine; in: PlanLine }> = [];
 
   const explicit = ins.some((l) => l.pairLineNo != null);
@@ -474,6 +571,9 @@ function planRegrade(doc: PlanDoc, lines: readonly PlanLine[]): PlannedLeg[] {
           'товар — пересортица бы ничего не изменила',
       );
     }
+    const key = outLine.itemId.toLowerCase() + ':' + inLine.itemId.toLowerCase();
+    if (usedPairs.has(key)) throw new StockError('bad_request', 'Объедините повторяющиеся строки пересортицы.');
+    usedPairs.add(key);
     usedOut.add(outLine.lineNo);
     pairs.push({ out: outLine, in: inLine });
   });

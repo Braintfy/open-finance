@@ -56,3 +56,16 @@ export async function stockFetch<T>(
   }
 }
 
+
+export type StockSaved = {
+  docId: string; number?: string | null; status: 'posted' | 'draft';
+  warehouse?: { sales: number; returns: number; delayed: boolean };
+};
+
+export function savedNotice(doc?: StockSaved) {
+  if (!doc) return '';
+  if (doc.status === 'draft') return 'Черновик сохранён. Остатки не изменились.';
+  if (doc.warehouse?.delayed) return 'Документ проведён. Сверка отложена, проверьте раздел «Списания Ozon».';
+  const { sales = 0, returns = 0 } = doc.warehouse ?? {};
+  return 'Документ проведён.' + (sales || returns ? ` Списаний Ozon — ${sales}, возвратов — ${returns}.` : '');
+}

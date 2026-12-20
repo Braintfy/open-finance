@@ -1,267 +1,252 @@
-// PURPOSE: Диалог «Перевести себестоимость на склад» — шаг 5 переноса с бумаги
-// и обязательная часть Релиза 1 (docs/STOCK_MODULE_DESIGN.md §6.1).
-// Таблица «товар / было ₽ / станет ₽ / Δ%» с чекбоксами.
-//
-// ЗАЧЕМ ОН ВООБЩЕ НУЖЕН: колонка unit_products.cost_source по умолчанию 'manual',
-// поэтому writeback склада сам по себе не меняет НИ ОДНОЙ цифры. Без этого экрана
-// вся работа по журналу останется невидимой — аналитика продолжит показывать
-// старые ручные цены. Это та самая точка, после которой маржа становится реальной.
-//
-// Обратный переход ('inventory' → 'manual') оставлен намеренно: если склад
-// сказал ерунду, пользователь обязан иметь возможность вернуться, а не искать
-// разработчика.
-
+// PURPOSE: Explicitly review warehouse cost changes before switching selected unit cards.
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Loader2, Scale } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { Alert, AlertDescription } from '@/components/ui/alert';
+import type { CostSource, WritebackPreviewRow as Row } from '@/lib/stock/writeback';
 import { formatMoney, stockFetch } from './stock-api';
 
-type PreviewRow = {
-  unitProductId: string;
-  article: string | null;
-  productName: string;
-  itemSku: string;
-  qtyPerUnit: number;
-  costSource: 'manual' | 'inventory';
-  currentCostKopecks: number;
-  nextCostKopecks: number;
-  deltaPct: number | null;
-  noCost: boolean;
-  costBasisMixed: boolean;
-};
+const endpoint = '/api/stock/writeback';
+const maxSelected = 5000;
+const step = 100;
+const normalize = (text: string) => text.trim().toLowerCase().replaceAll('ё', 'е');
+const amount = (kopecks: number) => Number.isSafeInteger(kopecks) && kopecks > 0 ? formatMoney(kopecks, true) + ' ₽' : '—';
 
-export function CostSourceDialog({
-  open,
-  onClose,
-  onDone,
-}: {
-  open: boolean;
-  onClose: () => void;
-  onDone: () => void;
-}) {
-  const [rows, setRows] = useState<PreviewRow[]>([]);
+function canSwitch(row: Row, target: CostSource) {
+  if (target === 'manual') return row.costSource === 'inventory';
+  return row.costSource === 'manual' && row.noCost === false && row.costBasisMixed === false &&
+    Number.isSafeInteger(row.nextCostKopecks) && row.nextCostKopecks > 0 && row.nextCostKopecks <= 2_147_483_647;
+}
+
+function samePreview(row: Row, fresh: Row | undefined, target: CostSource) {
+  return !!fresh && canSwitch(fresh, target) && row.unitProductId === fresh.unitProductId &&
+    !!row.revision && row.revision === fresh.revision;
+}
+
+async function preview(signal?: AbortSignal) {
+  const res = await stockFetch<{ rows: Row[] }>(endpoint, { signal, cache: 'no-store' });
+  if (!res.ok) return res;
+  const rows = res.data?.rows;
+  if (!Array.isArray(rows) || new Set(rows.map((r) => r?.unitProductId)).size !== rows.length ||
+      rows.some((r) => !r?.unitProductId || (r.costSource !== 'manual' && r.costSource !== 'inventory'))) {
+    return { ok: false as const, error: 'Не удалось проверить список карточек.' };
+  }
+  return { ok: true as const, rows };
+}
+
+type Props = { open: boolean; onClose: () => void; onDone: () => void };
+
+export function CostSourceDialog({ open, ...props }: Props) {
+  // Mount a fresh selection on each open, including when the parent keeps the dialog mounted.
+  return open ? <CostSourceForm {...props} /> : null;
+}
+
+function CostSourceForm({ onClose, onDone }: Omit<Props, 'open'>) {
+  const [rows, setRows] = useState<Row[] | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [target, setTarget] = useState<CostSource>('inventory');
   const [search, setSearch] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [limit, setLimit] = useState(step);
+  const [review, setReview] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    const res = await stockFetch<{ rows: PreviewRow[] }>('/api/stock/writeback');
-    setLoading(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setRows(res.data.rows);
-    // Позиции без себестоимости не предлагаем: писать 0 в карточку нельзя —
-    // это выглядит как настоящая цена и даёт 100 % маржи в аналитике.
-    setSelected(
-      new Set(
-        res.data.rows
-          .filter((r) => !r.noCost && r.costSource !== 'inventory')
-          .map((r) => r.unitProductId),
-      ),
-    );
-  }, []);
+  const [error, setError] = useState('');
+  const [revision, setRevision] = useState(0);
+  const busy = useRef(false);
+  const mounted = useRef(false);
+  const list = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (open) {
-      setNotice(null);
-      load();
-    }
-  }, [open, load]);
-
-  const visible = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter(
-      (r) =>
-        r.productName.toLowerCase().includes(q) ||
-        (r.article ?? '').toLowerCase().includes(q),
-    );
-  }, [rows, search]);
-
-  async function apply(source: 'manual' | 'inventory') {
-    if (selected.size === 0) return;
-    setSaving(true);
-    setError(null);
-    const res = await stockFetch<{
-      switched: number;
-      writeback: { updated: number; skippedNoCost: number };
-    }>('/api/stock/writeback', {
-      method: 'POST',
-      body: JSON.stringify({ unitProductIds: Array.from(selected), source }),
+    mounted.current = true;
+    const controller = new AbortController();
+    void preview(controller.signal).then((res) => {
+      if (controller.signal.aborted) return;
+      if (!res.ok) return setError(res.error);
+      setRows(res.rows);
+      if (res.rows.length && res.rows.every((r) => r.costSource === 'inventory')) setTarget('manual');
     });
-    setSaving(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
+    return () => { mounted.current = false; controller.abort(); };
+  }, [revision]);
+
+  const inventory = target === 'inventory';
+  const candidates = (rows ?? []).filter((r) => r.costSource !== target);
+  const chosen = candidates.filter((r) => selected.has(r.unitProductId));
+  const term = normalize(search);
+  const filtered = review ? chosen : candidates.filter((r) => !term ||
+    normalize([r.productName, r.article, r.itemSku, r.itemName, r.marketplace].join(' ')).includes(term));
+  const visible = filtered.slice(0, limit);
+  const outsideSearch = selected.size - filtered.filter((r) => selected.has(r.unitProductId)).length;
+  const outsidePage = selected.size - outsideSearch - visible.filter((r) => selected.has(r.unitProductId)).length;
+  const ready = chosen.length > 0 && chosen.length === selected.size && chosen.length <= maxSelected &&
+    chosen.every((r) => canSwitch(r, target));
+  const resetList = (next: boolean) => {
+    setReview(next);
+    setLimit(step);
+    if (list.current) list.current.scrollTop = 0;
+  };
+
+  async function apply() {
+    if (busy.current || !review || !ready) return;
+    busy.current = true;
+    setSaving(true);
+    setError('');
+    try {
+      // Re-read selected cards before saving. Never silently submit a revised price or missing link.
+      const fresh = await preview();
+      if (!mounted.current) return;
+      if (!fresh.ok) return setError(fresh.error);
+      const byId = new Map(fresh.rows.map((r) => [r.unitProductId, r]));
+      const valid = chosen.filter((r) => samePreview(r, byId.get(r.unitProductId), target));
+      if (valid.length !== chosen.length) {
+        setRows(fresh.rows);
+        setSelected(new Set(valid.map((r) => r.unitProductId)));
+        resetList(false);
+        setError('Данные изменились. Изменённые карточки сняты с выбора. Проверьте список ещё раз.');
+        return;
+      }
+      const res = await stockFetch<{ switched: number }>(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({
+          unitProductIds: chosen.map((r) => r.unitProductId), source: target,
+          expected: chosen.map(({ unitProductId, revision }) => ({ unitProductId, revision })),
+        }),
+      });
+      if (!mounted.current) return;
+      if (!res.ok) return setError(res.error);
+      if (res.data?.switched !== chosen.length) {
+        setError('Обновлены не все карточки. Закройте окно и проверьте текущие цены.');
+        return;
+      }
+      onDone();
+      onClose();
+    } finally {
+      busy.current = false;
+      if (mounted.current) setSaving(false);
     }
-    setNotice(
-      source === 'inventory'
-        ? `Переведено на склад: ${res.data.switched}, себестоимость обновлена у ${res.data.writeback.updated}` +
-            (res.data.writeback.skippedNoCost > 0
-              ? `. Без себестоимости пропущено: ${res.data.writeback.skippedNoCost}`
-              : '')
-        : `Возвращено на ручную цену: ${res.data.switched}`,
-    );
-    onDone();
-    load();
   }
 
-  return (
-    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-4xl">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <Scale className="h-4 w-4" /> Себестоимость из склада
-          </DialogTitle>
-          <DialogDescription>
-            После переключения аналитика Ozon, ABC и калькуляторы начнут считать маржу
-            по реальной себестоимости журнала вместо ручной цифры. Количества товара
-            остаются за синком — их модуль не трогает.
-          </DialogDescription>
-        </DialogHeader>
-
-        <div className="min-w-0 space-y-3">
-          {error && (
-            <Alert variant="destructive">
-              <AlertDescription>{error}</AlertDescription>
-            </Alert>
-          )}
-          {notice && (
-            <Alert>
-              <AlertDescription>{notice}</AlertDescription>
-            </Alert>
-          )}
-
-          <Input
-            placeholder="Поиск по названию или артикулу"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-
-          <div className="max-h-[45vh] min-w-0 overflow-auto rounded border border-border/60">
-            {loading ? (
-              <div className="flex items-center justify-center gap-2 p-6 text-[12px] text-muted-foreground">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Считаем дельту…
-              </div>
-            ) : visible.length === 0 ? (
-              <div className="p-6 text-center text-[12px] text-muted-foreground">
-                Нет сшитых карточек. Сначала импортируйте номенклатуру и сопоставьте канал.
-              </div>
-            ) : (
-              <table className="w-full text-[12px]">
-                {/* Sticky-заголовок непрозрачен (bg-muted, не /60) и isolate —
-                    иначе строки просвечивают сквозь него при скролле. */}
-                <thead className="sticky top-0 z-10 isolate bg-muted text-[10px] uppercase tracking-wider text-muted-foreground">
-                  <tr>
-                    <th className="w-8 px-2 py-1.5" />
-                    <th className="px-2 py-1.5 text-left font-medium">Карточка</th>
-                    <th className="w-24 px-2 py-1.5 text-right font-medium">Было</th>
-                    <th className="w-24 px-2 py-1.5 text-right font-medium">Станет</th>
-                    <th className="w-20 px-2 py-1.5 text-right font-medium">Δ%</th>
-                    <th className="w-24 px-2 py-1.5 text-left font-medium">Источник</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/40">
-                  {visible.map((r) => (
-                    <tr key={r.unitProductId} className={r.noCost ? 'opacity-60' : ''}>
-                      <td className="px-2 py-1.5">
-                        <input
-                          type="checkbox"
-                          className="h-3.5 w-3.5 accent-primary"
-                          checked={selected.has(r.unitProductId)}
-                          onChange={() =>
-                            setSelected((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(r.unitProductId)) next.delete(r.unitProductId);
-                              else next.add(r.unitProductId);
-                              return next;
-                            })
-                          }
-                        />
-                      </td>
-                      <td className="min-w-0 px-2 py-1.5">
-                        <div className="line-clamp-1">{r.productName || r.article}</div>
-                        <div className="text-[10px] text-muted-foreground">
-                          {r.itemSku}
-                          {r.qtyPerUnit > 1 && ` · ${r.qtyPerUnit} ед. в карточке`}
-                          {r.costBasisMixed && ' · смешанный базис НДС'}
-                        </div>
-                      </td>
-                      {/* Себестоимость единицы печатается С КОПЕЙКАМИ всегда:
-                          округление до рубля скрывает и саму дельту («было
-                          119,90 → станет 120,40» выглядело бы как «120 → 120»),
-                          и цену ошибки при умножении на тысячи штук. */}
-                      <td className="px-2 py-1.5 text-right tabular-nums">
-                        {formatMoney(r.currentCostKopecks, true)}
-                      </td>
-                      <td className="px-2 py-1.5 text-right tabular-nums">
-                        {r.noCost ? '—' : formatMoney(r.nextCostKopecks, true)}
-                      </td>
-                      <td
-                        className={
-                          'px-2 py-1.5 text-right tabular-nums ' +
-                          (r.deltaPct == null
-                            ? 'text-muted-foreground'
-                            : r.deltaPct > 0
-                              ? 'text-rose-600 dark:text-rose-400'
-                              : r.deltaPct < 0
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : '')
-                        }
-                      >
-                        {r.deltaPct == null ? '—' : `${r.deltaPct > 0 ? '+' : ''}${r.deltaPct}%`}
-                      </td>
-                      <td className="px-2 py-1.5 text-[11px] text-muted-foreground">
-                        {r.noCost
-                          ? 'нет себестоимости'
-                          : r.costSource === 'inventory'
-                            ? 'склад'
-                            : 'вручную'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
+  return <Dialog open onOpenChange={(v) => { if (!v && !busy.current) onClose(); }}>
+    <DialogContent
+      className="grid h-[min(92dvh,760px)] w-[calc(100%-1rem)] max-w-3xl grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden rounded-xl p-0 aria-busy:[&>button]:hidden"
+      aria-busy={saving}
+    >
+      <DialogHeader className="min-w-0 border-b p-4 pr-10 text-left">
+        <DialogTitle className="flex items-center gap-2">
+          <Scale className="size-4 shrink-0" />{review ? 'Проверьте изменения' : 'Цены для юнит-экономики'}
+        </DialogTitle>
+        <DialogDescription>
+          {inventory
+            ? 'Склад заменит ручные цены в выбранных карточках и будет обновлять их автоматически. Прежние цены не сохранятся.'
+            : 'Обновления со склада прекратятся. В карточках останется последняя складская цена. Прежняя ручная цена не восстановится.'}
+        </DialogDescription>
+      </DialogHeader>
+      <div ref={list} className="min-w-0 overflow-y-auto">
+        {!review && <div className="space-y-2 border-b p-3">
+          <div className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1" role="group" aria-label="Новый источник себестоимости">
+            {(['inventory', 'manual'] as const).map((source) => (
+              <Button key={source} type="button" size="sm" className="h-auto min-h-8 whitespace-normal px-1"
+                variant={source === target ? 'outline' : 'ghost'} aria-pressed={source === target}
+                disabled={!rows || (!!selected.size && source !== target)}
+                onClick={() => {
+                  if (target === source) return;
+                  setTarget(source); setSearch(''); setLimit(step); setError('');
+                }}>
+                {source === 'inventory' ? 'На складскую цену' : 'На ручной ввод'}
+              </Button>
+            ))}
           </div>
+          <Input type="search" aria-label="Поиск карточек" placeholder="Артикул, название или SKU" value={search} disabled={!rows}
+            onChange={(e) => { setSearch(e.target.value); setLimit(step); }} />
+          {rows && <p className="text-xs text-muted-foreground">
+            {inventory ? 'С ручной ценой' : 'Со складской ценой'} · {filtered.length} из {candidates.length}
+            {!!selected.size && ' · Для смены источника сбросьте выбор.'}
+          </p>}
+        </div>}
+        {!rows ? <div className="p-6 text-center text-sm text-muted-foreground">
+          {error ? <Button variant="outline" onClick={() => { setError(''); setRevision((v) => v + 1); }}>Повторить загрузку</Button>
+            : <span role="status"><Loader2 className="mr-2 inline size-4 animate-spin" />Проверяем цены…</span>}
+        </div> : !filtered.length ? <div className="space-y-2 p-6 text-center text-sm text-muted-foreground">
+          {term ? <>
+            <p>Карточек по запросу нет.</p>
+            <Button variant="outline" size="sm" onClick={() => setSearch('')}>Сбросить поиск</Button>
+          </> : !rows.length ? 'Для расчёта свяжите карточки юнит-экономики с товарами склада.'
+            : inventory ? 'Все привязанные карточки уже получают цены со склада.' : 'Складские цены пока не подключены.'}
+        </div> : <div className="divide-y">
+          {visible.map((r) => {
+            const id = r.unitProductId;
+            const checked = selected.has(id);
+            const supported = canSwitch(r, target);
+            const label = r.productName || r.article || r.itemSku;
+            const reason = r.costBasisMixed ? 'Проверьте базу НДС компонентов.'
+              : 'Для переключения нужны однозначная привязка и положительная цена склада.';
+            return <label key={id} className={'flex min-w-0 items-start gap-3 px-4 py-3 text-sm ' +
+              (review ? '' : supported ? 'cursor-pointer hover:bg-muted/40' : 'bg-muted/20')}>
+              {!review && <input type="checkbox" aria-label={label} checked={checked}
+                disabled={!supported || (!checked && selected.size >= maxSelected)}
+                className="mt-1 size-4 shrink-0 accent-primary"
+                onChange={() => {
+                  setError('');
+                  setSelected((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(id)) next.delete(id);
+                    else if (supported && next.size < maxSelected) next.add(id);
+                    return next;
+                  });
+                }} />}
+              <span className="grid min-w-0 flex-1 gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
+                <span className="min-w-0 [overflow-wrap:anywhere]">
+                  <span className="block font-medium">{label}</span>
+                  <span className="block text-xs text-muted-foreground">
+                    {[r.marketplace, r.article, r.itemSku && 'Склад · ' + r.itemSku + (r.qtyPerUnit > 1 ? ' × ' + r.qtyPerUnit : '')].filter(Boolean).join(' · ')}
+                  </span>
+                  {!supported && <span className="mt-1 block text-xs text-amber-800 dark:text-amber-300">{reason}</span>}
+                  {!inventory && !r.currentCostKopecks && <span className="mt-1 block text-xs text-amber-800 dark:text-amber-300">
+                    Цены нет. После переключения укажите её вручную.
+                  </span>}
+                </span>
+                <span className="flex min-w-0 flex-wrap gap-x-4 gap-y-1 tabular-nums sm:justify-end sm:text-right">
+                  <span><span className="block text-xs text-muted-foreground">Сейчас</span>{amount(r.currentCostKopecks)}</span>
+                  <span><span className="block text-xs text-muted-foreground">{inventory ? 'Со склада' : 'Вручную'}</span>
+                    <span className="font-medium">{!supported ? '—' : amount(inventory ? r.nextCostKopecks : r.currentCostKopecks)}</span>
+                    {inventory && supported && r.deltaPct != null && <span className="block text-xs text-muted-foreground">
+                      {r.deltaPct > 0 ? '+' : ''}{r.deltaPct.toLocaleString('ru-RU')}%
+                    </span>}
+                  </span>
+                </span>
+              </span>
+            </label>;
+          })}
+          {visible.length < filtered.length && <div className="p-2 text-center">
+            <Button size="sm" variant="outline" onClick={() => setLimit(limit + step)}>Показать ещё · осталось {filtered.length - limit}</Button>
+          </div>}
+        </div>}
+      </div>
+      <DialogFooter className="min-w-0 flex-col items-stretch gap-2 border-t p-3 sm:flex-col">
+        {error && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
+        <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-muted-foreground">
+          <span role="status">Выбрано · {selected.size}
+            {outsideSearch > 0 && <span className="text-amber-800 dark:text-amber-300"> · скрыто поиском {outsideSearch}</span>}
+            {outsidePage > 0 && <span className="text-amber-800 dark:text-amber-300"> · за пределами списка {outsidePage}</span>}
+            {selected.size >= maxSelected && ' · достигнут лимит за раз'}
+          </span>
+          {!review && !!selected.size && <Button size="sm" variant="link" onClick={() => { setSelected(new Set()); setError(''); }}>
+            Сбросить выбор
+          </Button>}
         </div>
-
-        <DialogFooter>
-          <Button variant="ghost" onClick={onClose}>
-            Закрыть
-          </Button>
-          <Button
-            variant="outline"
-            onClick={() => apply('manual')}
-            disabled={saving || selected.size === 0}
-          >
-            Вернуть ручную
-          </Button>
-          <Button onClick={() => apply('inventory')} disabled={saving || selected.size === 0}>
-            {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            Перевести на склад ({selected.size})
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
+        <div className="flex flex-wrap justify-end gap-2">
+          {review ? <>
+            <Button variant="outline" disabled={saving} onClick={() => { resetList(false); setError(''); }}>Назад</Button>
+            <Button disabled={!ready || saving} onClick={apply}>
+              {saving ? 'Сохраняем…' : inventory ? 'Применить цены склада' : 'Включить ручной ввод'}
+            </Button>
+          </> : <>
+            <Button variant="outline" onClick={onClose}>Отмена</Button>
+            <Button disabled={!ready} onClick={() => { resetList(true); setError(''); }}>Проверить выбор</Button>
+          </>}
+        </div>
+      </DialogFooter>
+    </DialogContent>
+  </Dialog>;
 }

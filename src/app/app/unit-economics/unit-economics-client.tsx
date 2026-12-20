@@ -4,12 +4,15 @@
 // Мой магазин) seed'ятся при первом визите. Custom — любой набор блоков.
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
+import Link from 'next/link';
+import { DropdownSelect } from '@/components/unit-economics/dropdown-select';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calculator,
   Table as TableIcon,
   Layers,
   Store,
+  Warehouse,
   Plus,
   Pencil,
   Copy,
@@ -60,6 +63,7 @@ export type ClientTab = {
   kind: 'default' | 'custom';
   defaultKey: string | null;
   blocks: BlockInstance[];
+  hidden?: boolean;
 };
 
 const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
@@ -107,53 +111,35 @@ export function UnitEconomicsClient({
   tenantId,
   workspaceId,
   initialTabs,
+  initialTab,
 }: {
   tenantId: string;
   /** Активный кабинет — часть ключа ремоунта грида (вкладки per-workspace). */
   workspaceId?: string;
   initialTabs: ClientTab[];
+  initialTab?: string;
 }) {
-  const [tabs, setTabs] = useState<ClientTab[]>(initialTabs);
-  // SSR-safe initial: тот же дефолт что и на сервере. URL читаем
-  // в useEffect ниже, чтобы избежать hydration mismatch (v0.24.5).
-  // initialTabs стабилен между SSR/CSR (приходит пропом).
-  const ssrDefaultId =
-    initialTabs.find((t) => t.defaultKey === 'ozon-multi')?.id ??
-    initialTabs[0]?.id ??
-    '';
-  const [active, setActive] = useState<string>(ssrDefaultId);
-
-  // Восстанавливаем выбранную вкладку из `?tab=` на клиенте после mount.
-  // НЕ в useState-инициализаторе — иначе SSR (без window) и CSR (c window)
-  // разойдутся и React пожалуется на hydration mismatch (см. MEMORY.md).
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const fromUrl = resolveTab(
-      initialTabs,
-      new URLSearchParams(window.location.search).get('tab'),
-    );
-    if (fromUrl && fromUrl !== ssrDefaultId) {
-      setActive(fromUrl);
-    }
-    // initialTabs приходит из RSC и стабилен в рамках одной страницы;
-    // ssrDefaultId детерминирован от initialTabs — зависимостей хватает.
-  }, [initialTabs, ssrDefaultId]);
-
-  /**
-   * Wrapper над `setActive` который дополнительно синкает выбор в URL,
-   * чтобы reload страницы оставался на выбранной вкладке.
-   */
-  // useTransition: переключение вкладки ремоунтит BlockGrid (key=pageKey).
-  // Старый грид остаётся виден (приглушённым) пока новый коммитится — без блика.
-  // Маскирует render/commit, НЕ fetch блоков (их закрывают per-block скелетоны).
-  const [isTabPending, startTabTransition] = useTransition();
-  const selectTab = useCallback(
-    (id: string) => {
-      startTabTransition(() => setActive(id));
-      syncTabToUrl(tabs.find((t) => t.id === id));
-    },
-    [tabs],
+  const [allTabs, setTabs] = useState<ClientTab[]>(initialTabs);
+  const tabs = useMemo(() => allTabs.filter(t => !t.hidden), [allTabs]);
+  const visibleInitial = useMemo(() => initialTabs.filter(t => !t.hidden), [initialTabs]);
+  // Honor deep links on the server too, so an unrelated tab cannot auto-import before hydration.
+  const [active, setActive] = useState<string>(() =>
+    resolveTab(visibleInitial, initialTab ?? null) ??
+    visibleInitial.find(t => t.defaultKey === 'ozon-multi')?.id ?? visibleInitial[0]?.id ?? '',
   );
+
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const pending = useRef(false);
+  const mounted = useRef(false);
+  const flush = useRef<(() => Promise<BlockInstance[] | null>) | null>(null);
+  const onLayoutFlushReady = useCallback((save: typeof flush.current) => { flush.current = save; }, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  const renameFromMenu = useRef<ClientTab | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingValue, setEditingValue] = useState('');
   const [showCreate, setShowCreate] = useState(false);
@@ -162,76 +148,84 @@ export function UnitEconomicsClient({
 
   const activeTab = useMemo(() => tabs.find((t) => t.id === active), [tabs, active]);
 
-  const renameTab = useCallback(async (id: string, label: string) => {
-    const trimmed = label.trim();
-    if (!trimmed) {
-      setEditingId(null);
-      return;
-    }
-    const prev = tabs;
-    setTabs((cur) => cur.map((t) => (t.id === id ? { ...t, label: trimmed } : t)));
-    setEditingId(null);
+  async function runAction(action: () => Promise<void>, saveFirst = true) {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true);
+    setError('');
     try {
-      const res = await fetch(`/api/unit-economics/tabs/${id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ label: trimmed }),
-      });
-      const data = await res.json();
-      if (!data.ok) throw new Error(data.error ?? 'rename failed');
-    } catch {
-      setTabs(prev);
-    }
-  }, [tabs]);
-
-  const createTab = useCallback(
-    async (label: string, cloneFromPageKey?: string) => {
-      const res = await fetch('/api/unit-economics/tabs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ label, cloneFromPageKey }),
-      });
-      const data = await res.json();
-      if (!data.ok) return;
-      // Загрузим (пустой или склонированный) layout — клиент сам подтянет
-      // через BlockGrid (тот всё равно вызовет load), нам достаточно положить
-      // запись с пустыми blocks. Если клон — blocks подгрузятся при mount.
-      const newTab: ClientTab = {
-        id: data.tab.id,
-        pageKey: data.tab.pageKey,
-        label: data.tab.label,
-        icon: data.tab.icon,
-        order: data.tab.order,
-        kind: data.tab.kind,
-        defaultKey: data.tab.defaultKey,
-        blocks: [],
-      };
-      setTabs((cur) => [...cur, newTab].sort((a, b) => a.order - b.order));
-      setActive(newTab.id);
-      syncTabToUrl(newTab);
-      setShowCreate(false);
-    },
-    [],
-  );
-
-  const deleteTab = useCallback(async (id: string) => {
-    const target = tabs.find((t) => t.id === id);
-    if (!target) return;
-    const res = await fetch(`/api/unit-economics/tabs/${id}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (!data.ok) return;
-    setTabs((cur) => cur.filter((t) => t.id !== id));
-    if (active === id) {
-      const fallback = tabs.find((t) => t.id !== id);
-      if (fallback) {
-        setActive(fallback.id);
-        syncTabToUrl(fallback);
-      } else {
-        syncTabToUrl(undefined);
+      if (saveFirst && activeTab) {
+        const blocks = await flush.current?.();
+        if (!mounted.current) return;
+        if (!blocks) {
+          setError('Не удалось сохранить последние изменения. Повторите попытку.');
+          return;
+        }
+        setTabs(current => current.map(t => t.id === activeTab.id ? { ...t, blocks } : t));
       }
+      await action();
+    } catch {
+      if (mounted.current) setError('Не удалось изменить вкладку. Проверьте подключение и активный кабинет.');
+    } finally {
+      pending.current = false;
+      if (mounted.current) setBusy(false);
     }
-    setDeleteConfirmFor(null);
-  }, [tabs, active]);
+  }
+
+  async function request(method: 'POST' | 'PATCH' | 'DELETE', id?: string, body?: object) {
+    const base = '/api/unit-economics/tabs' + (id ? '/' + id : '');
+    const url = workspaceId ? base + '?workspaceId=' + encodeURIComponent(workspaceId) : base;
+    const res = await fetch(url, {
+      method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok || !mounted.current) throw new Error('Tab change failed');
+    return data;
+  }
+
+  function activate(tab?: ClientTab) {
+    setActive(tab?.id ?? '');
+    syncTabToUrl(tab);
+  }
+
+  function renameTab(id: string, label: string) {
+    const trimmed = label.trim();
+    setEditingId(null);
+    if (!trimmed || tabs.find(t => t.id === id)?.label === trimmed) return;
+    void runAction(async () => {
+      await request('PATCH', id, { label: trimmed });
+      setTabs(current => current.map(t => t.id === id ? { ...t, label: trimmed } : t));
+    }, false);
+  }
+
+  function createTab(label: string, cloneFromPageKey?: string) {
+    void runAction(async () => {
+      const { tab } = await request('POST', undefined, { label, cloneFromPageKey });
+      setTabs(current => [...current, tab].sort((a, b) => a.order - b.order));
+      activate(tab);
+      setShowCreate(false);
+    });
+  }
+
+  function restoreTab(tab: ClientTab) {
+    void runAction(async () => {
+      await request('PATCH', tab.id, { restore: true });
+      setTabs(current => current.map(t => t.id === tab.id ? { ...t, hidden: false } : t));
+      activate(tab);
+      setShowCreate(false);
+    });
+  }
+
+  function deleteTab(id: string) {
+    void runAction(async () => {
+      const { kind } = await request('DELETE', id);
+      setTabs(current => kind === 'default'
+        ? current.map(t => t.id === id ? { ...t, hidden: true } : t)
+        : current.filter(t => t.id !== id));
+      if (active === id) activate(tabs.find(t => t.id !== id));
+      setDeleteConfirmFor(null);
+    });
+  }
 
   function startRename(tab: ClientTab) {
     setEditingId(tab.id);
@@ -244,22 +238,27 @@ export function UnitEconomicsClient({
 
   return (
     <div className="mx-auto max-w-[1600px] space-y-3">
-      <div className="flex items-center justify-between gap-4 border-b border-border/60 pb-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-3">
         <div className="min-w-0">
           <h1 className="truncate text-lg font-semibold tracking-tight">Юнит-экономика</h1>
           <p className="text-xs text-muted-foreground">
-            Маржа, P&amp;L и окупаемость товаров на маркетплейсах
+            Модели цен, затрат и прибыли. Расчёты зависят от выбранных тарифов и ваших допущений.
           </p>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button asChild size="sm" variant="outline">
+            <Link href="/app/warehouse?tab=costs"><Warehouse /> Себестоимость на складе</Link>
+          </Button>
           {activeTab && (
             <SectionAiButton pageKey={activeTab.pageKey} pageLabel="Юнит-экономика" />
           )}
-          <Button size="sm" variant="outline" onClick={() => setShowCreate(true)}>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => { setError(''); setShowCreate(true); }}>
             <Plus /> Новая вкладка
           </Button>
         </div>
       </div>
+
+      {error && !showCreate && <p role="alert" className="text-sm text-destructive">{error}</p>}
 
       <div className="flex flex-wrap items-center gap-1 border-b border-border/40 pb-0">
         {tabs.map((tab) => {
@@ -270,54 +269,64 @@ export function UnitEconomicsClient({
             <div
               key={tab.id}
               className={cn(
-                'group flex items-center gap-1 rounded-t-md border-b-2 px-2 py-1.5 transition-colors',
+                'group flex max-w-full items-center gap-1 rounded-t-md border-b-2 px-2 py-1.5 transition-colors',
                 isActive
                   ? 'border-primary text-foreground'
                   : 'border-transparent text-muted-foreground hover:text-foreground',
               )}
             >
-              <button
-                type="button"
-                onClick={() => !isEditing && selectTab(tab.id)}
-                onDoubleClick={() => startRename(tab)}
-                className="flex items-center gap-2 text-[13px]"
-                title="Двойной клик — переименовать"
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {isEditing ? (
-                  <input
-                    ref={editInputRef}
-                    value={editingValue}
-                    onChange={(e) => setEditingValue(e.target.value)}
-                    onBlur={() => renameTab(tab.id, editingValue)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') renameTab(tab.id, editingValue);
-                      if (e.key === 'Escape') setEditingId(null);
-                    }}
-                    className="h-6 w-32 rounded border border-border/60 bg-background px-1.5 text-[13px] outline-none focus:ring-1 focus:ring-primary"
-                  />
-                ) : (
-                  <span className={isActive ? 'font-semibold' : 'font-medium'}>{tab.label}</span>
-                )}
-              </button>
+              {isEditing ? (
+                <input
+                  ref={editInputRef}
+                  value={editingValue}
+                  maxLength={80}
+                  aria-label="Название вкладки"
+                  onChange={e => setEditingValue(e.target.value)}
+                  onBlur={() => renameTab(tab.id, editingValue)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') e.currentTarget.blur();
+                    if (e.key === 'Escape') setEditingId(null);
+                  }}
+                  className="h-7 w-32 rounded border border-border/60 bg-background px-1.5 text-sm outline-none focus:ring-1 focus:ring-primary"
+                />
+              ) : (
+                <button
+                  type="button" disabled={busy}
+                  aria-pressed={isActive}
+                  onClick={() => !isActive && void runAction(async () => activate(tab))}
+                  onDoubleClick={() => startRename(tab)}
+                  className="flex min-w-0 items-center gap-2 text-[13px]"
+                  title={tab.label}
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span className={cn('truncate', isActive && 'font-semibold')}>{tab.label}</span>
+                </button>
+              )}
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <button
                     type="button"
-                    className="rounded p-0.5 text-muted-foreground opacity-0 transition group-hover:opacity-100 hover:bg-accent hover:text-foreground"
+                    disabled={busy}
+                    className="rounded p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground"
                     aria-label="Меню вкладки"
                     onClick={(e) => e.stopPropagation()}
                   >
                     <MoreHorizontal className="h-3 w-3" />
                   </button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-44">
-                  <DropdownMenuItem onClick={() => startRename(tab)}>
+                <DropdownMenuContent align="end" className="w-44" onCloseAutoFocus={(event) => {
+                  // Start after Radix restores focus. Otherwise its trigger immediately commits the old label.
+                  if (renameFromMenu.current?.id !== tab.id) return;
+                  event.preventDefault();
+                  renameFromMenu.current = null;
+                  startRename(tab);
+                }}>
+                  <DropdownMenuItem onSelect={() => { renameFromMenu.current = tab; }}>
                     <Pencil className="mr-2 h-3.5 w-3.5" /> Переименовать
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     onClick={() =>
-                      createTab(`${tab.label} (копия)`, tab.pageKey)
+                      createTab(`${tab.label.slice(0, 72)} (копия)`, tab.pageKey)
                     }
                   >
                     <Copy className="mr-2 h-3.5 w-3.5" /> Дублировать
@@ -327,7 +336,7 @@ export function UnitEconomicsClient({
                     onClick={() => setDeleteConfirmFor(tab)}
                     className="text-red-600 focus:text-red-700"
                   >
-                    <Trash2 className="mr-2 h-3.5 w-3.5" /> Удалить
+                    <Trash2 className="mr-2 h-3.5 w-3.5" /> {tab.kind === 'default' ? 'Скрыть' : 'Удалить'}
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
@@ -342,23 +351,28 @@ export function UnitEconomicsClient({
       </div>
 
       {activeTab && (
-        <div className={isTabPending ? 'pointer-events-none opacity-60 transition-opacity' : 'transition-opacity'}>
+        <fieldset disabled={busy} aria-busy={busy} className="min-w-0">
           <BlockGrid
             key={`${workspaceId ?? 'default'}:${activeTab.pageKey}`}
             pageKey={activeTab.pageKey}
             tenantId={tenantId}
             workspaceId={workspaceId}
             initialBlocks={activeTab.blocks}
+            onLayoutFlushReady={onLayoutFlushReady}
           />
-        </div>
+        </fieldset>
       )}
 
-      <CreateTabDialog
+      {showCreate && <CreateTabDialog
+        busy={busy}
+        error={error}
+        hiddenTabs={allTabs.filter(t => t.hidden)}
+        onRestore={restoreTab}
         open={showCreate}
         onClose={() => setShowCreate(false)}
         existingTabs={tabs}
         onCreate={createTab}
-      />
+      />}
 
       <AlertDialog
         open={deleteConfirmFor !== null}
@@ -367,12 +381,12 @@ export function UnitEconomicsClient({
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              Удалить вкладку «{deleteConfirmFor?.label}»?
+              {deleteConfirmFor?.kind === 'default' ? 'Скрыть' : 'Удалить'} вкладку «{deleteConfirmFor?.label}»?
             </AlertDialogTitle>
             <AlertDialogDescription>
               {deleteConfirmFor?.kind === 'default'
-                ? 'Дефолтная вкладка будет скрыта (можно восстановить через «Сбросить»). Layout сохранится.'
-                : 'Кастомная вкладка и все её блоки будут удалены безвозвратно.'}
+                ? 'Блоки и настройки сохранятся. Вернуть вкладку можно через «Новая вкладка».'
+                : 'Вкладка и все её блоки будут удалены безвозвратно.'}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -391,11 +405,16 @@ export function UnitEconomicsClient({
 }
 
 function CreateTabDialog({
+  busy, error, hiddenTabs, onRestore,
   open,
   onClose,
   existingTabs,
   onCreate,
 }: {
+  busy: boolean;
+  error: string;
+  hiddenTabs: ClientTab[];
+  onRestore: (tab: ClientTab) => void;
   open: boolean;
   onClose: () => void;
   existingTabs: ClientTab[];
@@ -412,7 +431,6 @@ function CreateTabDialog({
   function submit() {
     if (!label.trim()) return;
     onCreate(label.trim(), cloneFrom || undefined);
-    reset();
   }
 
   return (
@@ -436,7 +454,7 @@ function CreateTabDialog({
           <div className="space-y-1.5">
             <Label htmlFor="tab-label">Название</Label>
             <Input
-              id="tab-label"
+              id="tab-label" maxLength={80}
               value={label}
               onChange={(e) => setLabel(e.target.value)}
               placeholder="Например: Wildberries или Мой ассортимент"
@@ -447,27 +465,33 @@ function CreateTabDialog({
             />
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="tab-clone">Скопировать из (опционально)</Label>
-            <select
-              id="tab-clone"
+            <span className="text-sm">Скопировать из</span>
+            <DropdownSelect
               value={cloneFrom}
-              onChange={(e) => setCloneFrom(e.target.value)}
-              className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
-            >
-              <option value="">— Пустая вкладка —</option>
-              {existingTabs.map((t) => (
-                <option key={t.id} value={t.pageKey}>
-                  {t.label}
-                </option>
-              ))}
-            </select>
+              onChange={setCloneFrom}
+              triggerClassName="h-9 w-full max-w-none text-sm"
+              options={[{ value: '', label: 'Пустая вкладка' }, ...existingTabs.map(t => ({ value: t.pageKey, label: t.label }))]}
+            />
           </div>
+          {hiddenTabs.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-sm">Вернуть скрытые вкладки</p>
+              <div className="flex flex-wrap gap-1">
+                {hiddenTabs.map(t => (
+                  <Button key={t.id} variant="outline" size="sm" disabled={busy} onClick={() => onRestore(t)}>
+                    <span className="truncate">{t.label}</span>
+                  </Button>
+                ))}
+              </div>
+            </div>
+          )}
+          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={() => { reset(); onClose(); }}>
             <X /> Отмена
           </Button>
-          <Button onClick={submit} disabled={!label.trim()}>
+          <Button onClick={submit} disabled={busy || !label.trim()}>
             <Check /> Создать
           </Button>
         </DialogFooter>

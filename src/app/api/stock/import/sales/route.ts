@@ -22,7 +22,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 import * as XLSX from 'xlsx';
-import { requireTenantRoute } from '@/lib/auth/guards';
+import { requireStockWrite } from '@/lib/stock/access';
 import { ensureStockSetup } from '@/lib/stock/queries';
 import {
   MAX_SALES_ROWS,
@@ -94,7 +94,7 @@ function readWorkbook(buffer: Buffer, fileName: string): XLSX.WorkBook {
 
 export async function POST(req: NextRequest) {
   try {
-    const t = await requireTenantRoute();
+    const t = await requireStockWrite();
     if (!t.ok) return t.response;
     const ctx = { tenantId: t.ctx.tenantId, userId: t.ctx.userId };
 

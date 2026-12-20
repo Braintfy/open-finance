@@ -29,7 +29,7 @@ ozon-perf-campaigns ozon-perf-client ozon-perf-expense ozon-perf-period ozon-rea
 ozon-sales ozon-sync-diff ozon-sync-incremental ozon-sync-presets ozon-upsert page-period-context
 period-panel-visibility period-picker prompt-resolver sheet-fill sheet-import-export source-binding
 source-context stock-cost-series stock-costing stock-doc-plan stock-matching stock-money stock-replay
-stock-sales-import transfer-credentials transfer-draft transfer-ozon transfer-planner transfer-wb
+stock-ozon stock-sales-import transfer-credentials transfer-draft transfer-ozon transfer-planner transfer-wb
 transfer-workflow unit-economics unit-tabs-crud virtual-sources vision-router vless-parse
 workspace-templates yandex-calc
 """.split())

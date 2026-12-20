@@ -106,13 +106,13 @@ export function OverviewNote({ coverage: c }: { coverage: OzonRangeTotals['cover
   if (c.comparable) return c.currentDay
     ? <span>Сегодняшние данные ещё обновляются.</span> : null;
   const items = [
-    !c.salesComplete && `Начисления за ${c.days} из ${c.requested} дн.`,
+    !c.salesComplete && `Дней с начислениями ${c.days}/${c.requested}`,
     !!c.rejected && `Пропущено строк · ${c.rejected}`,
-    !c.adsComplete && `Рекламный отчёт за ${c.adsDays} из ${c.requested} дн.`,
+    !c.adsComplete && `Дней с отчётом по рекламе ${c.adsDays}/${c.requested}`,
   ];
   return (
     <span className="font-medium text-amber-800 dark:text-amber-300">
-      {items.filter(Boolean).join(' · ')}. {c.currentDay ? 'За сегодня данные ещё поступают.' : 'Проверьте синхронизацию.'}
+      {items.filter(Boolean).join(' · ') || 'Данные несопоставимы'}. {c.currentDay ? 'За сегодня данные ещё поступают.' : 'Проверьте синхронизацию.'}
     </span>
   );
 }

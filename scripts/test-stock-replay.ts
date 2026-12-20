@@ -13,9 +13,19 @@
 // пересортицы проверяет соседний scripts/test-stock-doc-plan.ts.
 // Запуск: pnpm tsx scripts/test-stock-replay.ts
 
+import { createRequire } from 'node:module';
+import { drizzle } from 'drizzle-orm/pg-proxy';
+import { StockError } from '../src/lib/stock/errors';
+import type { StockDb } from '../src/lib/stock/queries';
+import type { OzonPosting } from '../src/lib/stock/ozon-posting';
+import { assertDocumentDate, assertManualLine, assertOwnOpening } from '../src/lib/stock/doc-plan';
+import { inventoryAt, priceCount } from '../src/lib/stock/inventory';
 import {
   replayLedger,
   replayLedgerMulti,
+  replayStockLots,
+  reserveKitReturn,
+  stockAvailability,
   sortLedgerRows,
   type LedgerMoveRow,
 } from '../src/lib/stock/replay-plan';
@@ -52,6 +62,12 @@ function row(patch: Partial<LedgerMoveRow> & { qtyDelta: number }): LedgerMoveRo
     kind: patch.kind ?? (patch.qtyDelta > 0 ? 'purchase' : 'writeoff'),
     reason: patch.reason ?? null,
     reversesMoveId: patch.reversesMoveId ?? null,
+    returnOfMoveId: patch.returnOfMoveId,
+    isOwn: patch.isOwn,
+    automatic: patch.automatic,
+    lineId: patch.lineId,
+    voided: patch.voided,
+    lotAlloc: patch.lotAlloc,
     pairMoveId: patch.pairMoveId ?? null,
     itemId: patch.itemId ?? null,
     lineValueKopecks: patch.lineValueKopecks ?? null,
@@ -62,6 +78,15 @@ function row(patch: Partial<LedgerMoveRow> & { qtyDelta: number }): LedgerMoveRo
 
 function sumDelta(moves: Array<{ valueDeltaKopecks: number }>): number {
   return moves.reduce((s, m) => s + m.valueDeltaKopecks, 0);
+}
+
+function rejects(label: string, run: () => unknown) {
+  try {
+    run();
+    ok(label, false);
+  } catch (error) {
+    ok(label, error instanceof Error && error.name === 'StockError');
+  }
 }
 
 // ===========================================================================
@@ -397,5 +422,318 @@ console.log('\n=== Базис НДС документа доходит до пу
   );
 }
 
-console.log(`\n${failed === 0 ? '✅' : '❌'} passed: ${passed}, failed: ${failed}\n`);
-process.exit(failed === 0 ? 0 : 1);
+console.log('\n=== Начальный остаток на своём складе ===');
+{
+  const day = '2026-01-02';
+  const first = { itemId: 'item', direction: 'in' as const, batchNumber: 'LOT', expiresAt: null };
+  const opening = { itemId: 'item', kind: 'opening' as const, day };
+  const purchase = { ...opening, kind: 'purchase' as const };
+  rejects('повторная партия в документе', () => assertOwnOpening(day, [first, first], []));
+  rejects('повторный ввод в тот же день', () => assertOwnOpening(day, [first], [opening]));
+  rejects('повторный ввод задним числом', () => assertOwnOpening('2026-01-01', [first], [opening]));
+  rejects('повторный ввод на следующий день', () => assertOwnOpening('2026-01-03', [first], [opening]));
+  rejects('день первой закупки уже занят', () => assertOwnOpening(day, [first], [purchase]));
+  rejects('остаток после первой закупки', () => assertOwnOpening('2026-01-03', [first], [purchase]));
+  assertOwnOpening('2026-01-01', [
+    first, { ...first, batchNumber: 'LOT 2' }, { ...first, expiresAt: '2027-05-20' },
+  ], [purchase, { ...opening, itemId: 'other' }]);
+  ok('разные партии в одном документе до первой закупки', true);
+}
+
+console.log('\n=== Ozon FBS, возвраты, партии и документы задним числом ===');
+{
+  const own = { itemId: 'A', isOwn: true };
+  const inbound = [
+    row({ ...own, id: 'p1', kind: 'opening', qtyDelta: 2, lineId: 'l1', lineValueKopecks: 201 }),
+    row({ ...own, id: 'p2', qtyDelta: 1, lineId: 'l2', lineValueKopecks: 100 }),
+  ];
+  const sale = row({ ...own, id: 's', qtyDelta: -3, automatic: true, kind: 'sale' });
+  const refill = row({ ...own, id: 'p3', qtyDelta: 1, lineId: 'l3', lineValueKopecks: 900,
+    docDate: '2026-01-02', docCostBasis: 'net' });
+  const returns = [3, 4, 5].map((day) => row({
+    ...own, id: 'r' + day, qtyDelta: 1, returnOfMoveId: 's', automatic: true,
+    kind: 'return_in', lineValueKopecks: 9999, docDate: '2026-01-0' + day,
+  }));
+  const rows = [...inbound, sale, refill, ...returns];
+  const depletion = replayLedger([...inbound, sale]);
+  eq('исчерпание в ноль', depletion.pool.valueKopecks, 0);
+  eq('липкая средняя', depletion.pool.avgCostKopecks, 100);
+  const res = replayLedger([...rows].reverse());
+  eq('сумма продажи комплекта', res.moves[2].valueDeltaKopecks, -301);
+  eq('накопительные доли, а не текущие 900 коп.', res.moves.slice(-3).map((m) => m.valueDeltaKopecks).join(','), '100,101,100');
+  eq('все возвраты закрыли стоимость до копейки', res.pool.valueKopecks, 1201);
+  eq('последняя закупка не подменена возвратом', res.pool.lastCostKopecks, 900);
+  eq('возврат сохраняет базис продажи', res.pool.basis, 'mixed');
+  eq('базис на дату продажи не зависит от последующих закупок', res.moves[2].basisAtMove, 'gross');
+  const estimated = replayLedger([{ ...inbound[0], lineIsEstimated: true }, ...rows.slice(1)]);
+  ok('оценка переходит в продажу', estimated.moves[2].estimatedAtMove);
+  ok('новая закупка после исчерпания не наследует оценку', !estimated.moves[3].estimatedAtMove);
+  ok('возврат возвращает исходную оценочность', estimated.moves[4].estimatedAtMove);
+  const sameDay = replayLedger([...inbound, sale, { ...returns[0], docDate: sale.docDate }]);
+  eq('возврат в день продажи', sameDay.pool.valueKopecks, 100);
+  const extra = row({ ...own, qtyDelta: 1, lineValueKopecks: 501, docDate: '2025-12-31' });
+  const changed = replayLedger([...rows, extra]);
+  eq('пересчёт стоимости продажи задним числом', changed.moves.find((m) => m.id === 's')?.valueDeltaKopecks, -602);
+  eq('все возвраты также переоценены', sumDelta(changed.moves.slice(-3)), 602);
+  const repeated = replayLedger(rows.map((r, i) => ({ ...r, ...res.moves[i] })));
+  ok('повтор расчёта не меняет данные', repeated.moves.every((m) => !m.changed));
+  rejects('превышение количества запрещено', () => replayLedger([...rows, { ...returns[0], id: 'extra' }]));
+  rejects('чужой товар не может получить возврат', () => replayLedgerMulti([...inbound, sale, { ...returns[0], itemId: 'B' }]));
+  rejects('неподтверждённая продажа', () => replayLedger([...inbound, { ...sale, automatic: false }, returns[0]]));
+  rejects('товар в пути не на своём складе', () => replayLedger([{ ...inbound[0], isOwn: false }, inbound[1], sale]));
+  rejects('склад нельзя списать в минус задним числом', () => replayLedger([...inbound, sale, { ...extra, qtyDelta: -1, kind: 'writeoff' }]));
+  const cancelled = { ...inbound[1], voided: true };
+  const reversal = row({ ...own, id: 'void', qtyDelta: -1, reversesMoveId: 'p2' });
+  rejects('сторно поставки делает продажу невозможной', () => replayLedger([inbound[0], cancelled, sale, reversal]));
+  rejects('инвентаризация не заменяет сторнированный начальный приход', () => replayLedger([
+    { ...inbound[0], kind: 'adjust', qtyDelta: 5 }, cancelled, sale, reversal,
+  ]));
+  const voidOnly = replayLedger([cancelled, reversal]);
+  eq('сумма сторно и прихода', sumDelta(voidOnly.moves), 0);
+  eq('сторнированная поставка не оставляет липкую цену', voidOnly.pool.lastCostKopecks, 0);
+
+  const batches = [...inbound, refill].map((r, i) => ({
+    id: 'b' + (i + 1), lineId: r.lineId!, itemId: 'A', receivedAt: r.docDate,
+    expiresAt: ['2026-06-01', '2026-03-01', '2026-02-01'][i], qtyIn: r.qtyDelta, qtyLeft: 0,
+  }));
+  const lots = replayStockLots(rows, batches, 'fefo');
+  eq('FEFO по доступным на дату партиям', JSON.stringify(lots.allocations.get('s')),
+    JSON.stringify([{ batchId: 'b2', qty: 1 }, { batchId: 'b1', qty: 2 }]));
+  eq('первый возврат восстановил исходную партию', lots.allocations.get('r3')?.[0].batchId, 'b2');
+  eq('второй возврат восстановил другую партию', lots.allocations.get('r4')?.[0].batchId, 'b1');
+  eq('нет новых партий при возврате', lots.batches.size, 3);
+  eq('штуки в партиях совпали с пулом', [...lots.batches.values()].reduce((s, b) => s + b.qtyLeft, 0), res.pool.qty);
+  const saved = rows.map((r) => ({ ...r, lotAlloc: lots.allocations.get(r.id) }));
+  const fifo = replayStockLots(saved, batches, 'fifo');
+  eq('изменение политики не меняет фактический подбор', fifo.allocations.get('s')?.[0].batchId, 'b2');
+  const shortage = row({ ...own, qtyDelta: -1, docDate: '2025-12-10' });
+  const paid = replayStockLots([shortage, inbound[1]], [batches[1]], 'fefo');
+  eq('приход в покрытие долга не создаёт свободные штуки', paid.batches.get('b2')?.qtyLeft, 0);
+  rejects('нет партии на дату продажи', () => replayStockLots([inbound[0], sale, refill], batches, 'fefo'));
+  const transfer = [
+    row({ ...own, qtyDelta: -1, kind: 'transfer', id: 't1' }),
+    row({ ...own, qtyDelta: 1, kind: 'transfer', isOwn: false, pairMoveId: 't1' }),
+  ];
+  const moved = replayStockLots([...inbound, ...transfer], batches.slice(0, 2), 'fefo');
+  eq('перемещение внутри журнала не расходует партии', moved.batches.get('b2')?.qtyLeft, 1);
+}
+
+{
+  const day = '2026-01-01';
+  const sales = new Map([
+    ['a', { docId: 's', day, itemId: 'A', qty: 4, returned: 0, components: 2 }],
+    ['b', { docId: 's', day, itemId: 'B', qty: 2, returned: 0, components: 2 }],
+    ['x', { docId: 'x', day, itemId: 'B', qty: 2, returned: 0, components: 2 }],
+  ]);
+  const a = { itemId: 'A', qty: 2, returnOfMoveId: 'a' };
+  const b = { itemId: 'B', qty: 1, returnOfMoveId: 'b' };
+  ok('без одной позиции', !reserveKitReturn(sales, day, [a]));
+  ok('неверная пропорция', !reserveKitReturn(sales, day, [{ ...a, qty: 1 }, b]));
+  ok('из разных документов', !reserveKitReturn(sales, day, [a, { ...b, returnOfMoveId: 'x' }]));
+  ok('возврат до продажи', !reserveKitReturn(sales, '2025-12-30', [a, b]));
+  eq('отказы не резервируют компоненты', sales.get('a')?.returned, 0);
+  ok('возврат первого набора', reserveKitReturn(sales, day, [a, b]));
+  ok('возврат второго набора', reserveKitReturn(sales, day, [b, a]));
+  ok('повторное превышение отклонено', !reserveKitReturn(sales, day, [a, b]));
+
+  const capacity = stockAvailability([
+    { itemId: 'A', docDate: day, qtyDelta: 5, isOwn: true },
+    { itemId: 'A', docDate: day, qtyDelta: 8, isOwn: false },
+    { itemId: 'A', docDate: '2026-01-04', qtyDelta: -4, isOwn: true },
+    { itemId: 'A', docDate: '2026-01-04', qtyDelta: 9, isOwn: true },
+    { itemId: 'B', docDate: '2026-01-04', qtyDelta: 4, isOwn: false },
+  ]);
+  eq('нет аванса за будущие поступления', capacity('A', '2025-12-31'), 0);
+  eq('зарезервирован минимум внутри следующего дня', capacity('A', day), 1);
+  eq('открытие и поступление до продажи в тот же день', capacity('A', '2026-01-04'), 10);
+  eq('чужой остаток не доступен', capacity('B', '2026-01-04'), 0);
+}
+
+{
+  const day = '2026-03-01';
+  const line = { itemId: 'a', qty: 2, direction: 'in' as const };
+  rejects('дата не существует', () => assertDocumentDate('2026-02-29', day));
+  rejects('будущая дата', () => assertDocumentDate('2026-03-02', day));
+  rejects('дата до начала учёта', () => assertDocumentDate('2026-02-28', day, day));
+  assertDocumentDate(day, day, day);
+  for (const kind of ['purchase', 'opening', 'return_in'] as const) {
+    rejects('пропущена цена ' + kind, () => assertManualLine(kind, line, 1));
+    rejects('приход не меняется на расход ' + kind, () =>
+      assertManualLine(kind, { ...line, direction: 'out', unitPriceKopecks: 100 }, 1));
+    assertManualLine(kind, { ...line, unitPriceKopecks: 0 }, 1);
+  }
+  rejects('нельзя списать в плюс', () => assertManualLine('writeoff', line, 1));
+  rejects('дробное количество', () => assertManualLine('transfer', { itemId: 'a', qty: 1.4 }, 1));
+  for (const count of [-1, 2.5, NaN, Infinity, 3]) {
+    rejects('некорректная приёмка ' + count, () =>
+      assertManualLine('accept', { itemId: 'a', qty: 2, countedQty: count }, 1));
+  }
+  rejects('факт обязателен', () => assertManualLine('adjust', line, 1));
+  const dated = inventoryAt([
+    { ...row({ itemId: 'a', qtyDelta: 2, lineValueKopecks: 200, docCostBasis: 'net' }), placeId: 'own' },
+    { ...row({ itemId: 'a', qtyDelta: 1, lineValueKopecks: 101, docCostBasis: 'net',
+      lineIsEstimated: true }), placeId: 'transit' },
+  ], ['a', 'b'], 'own');
+  const counted = { ...line, countedQty: 4 };
+  const valued = priceCount([counted], dated);
+  eq('по месту физически две штуки', dated.get('a')?.qty, 2);
+  eq('излишек оценён по всему пулу с точностью до копейки', valued.prices[0].valueKopecks, 201);
+  eq('базис восстановлен на дату', valued.basis, 'net');
+  eq('сохранена оценка', valued.prices[0].isEstimated, true);
+  rejects('расчётный остаток изменился', () => priceCount([{ ...counted, countedQty: 5 }], dated));
+  rejects('средняя изменилась', () => priceCount([{ ...counted, unitPriceKopecks: 101 }], dated));
+  rejects('базис не совпадает', () => priceCount([counted], dated, 'gross'));
+  rejects('повтор одного товара', () => priceCount([counted, { ...counted, itemId: 'A' }], dated));
+  const unknown = { ...line, itemId: 'b', countedQty: 2 };
+  rejects('нет средней и явной цены', () => priceCount([unknown], dated));
+  eq('осознанно бесплатная партия', priceCount([{ ...unknown, unitPriceKopecks: 0 }], dated).prices[0].valueKopecks, 0);
+}
+
+/** Настоящие запросы Drizzle через локальный pg-proxy с синтетическими ответами.
+ * Ключи, конфигурация приложения и сетевой клиент не загружаются. */
+async function batchTest() {
+  const load = createRequire(__filename);
+  const undo: (() => void)[] = [];
+  function stub(path: string, exports: object) {
+    const filename = load.resolve('../src/lib/' + path + '.ts');
+    const old = load.cache[filename];
+    undo.push(() => { load.cache[filename] = old; });
+    load.cache[filename] = { ...module, filename, id: filename, loaded: true, exports };
+  }
+
+  const uuid = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
+  const ctx = { tenantId: uuid(1), userId: uuid(2) };
+  const [a, b, own, oldDoc, original] = [3, 4, 5, 6, 7].map(uuid);
+  let recalcs = 0;
+  let writebacks = 0;
+  const inserts: string[] = [];
+  let queries = 0;
+  let payloadsScoped = true;
+  const tx = drizzle(async (sql, params) => {
+    queries++;
+    if (/pg_advisory_xact_lock/.test(sql)) {
+      eq('блокировка журнала до чтения', queries, 1);
+      eq('ключ ограничен продавцом', params[0], 'stock-ledger:' + ctx.tenantId);
+      return { rows: [] };
+    }
+    if (!params.includes(ctx.tenantId)) payloadsScoped = false;
+    if (/insert into/.test(sql)) {
+      inserts.push(sql.split('"')[1]);
+      return { rows: [] };
+    }
+    if (/from "stock_docs"/.test(sql)) return { rows: [['repeat', oldDoc, 'posted', original, a, -2]] };
+    if (/from "stock_places"/.test(sql)) return { rows: [[own]] };
+    if (/from "stock_items"/.test(sql)) return { rows: [[a], [b]] };
+    if (/count\(\*\) over/.test(sql)) {
+      return { rows: [[original, oldDoc, '2026-01-03', a, -2, own, 'sale', null, '1']] };
+    }
+    if (/sum\(/.test(sql)) return { rows: [[original, '1']] };
+    if (/from "stock_moves"/.test(sql)) return { rows: [['2026-01-03', a, 488, true, 'opening']] };
+    throw new Error('Неожиданный запрос в тесте журнала');
+  }) as unknown as StockDb;
+
+  stub('db/client', { db: {} });
+  stub('stock/queries', { todayIsoDate: () => '2026-01-04', getStockSettings: async () => ({
+    costBasis: 'gross', ledgerStartDate: '2026-01-03', lockedThrough: '2026-01-01', allowNegative: true,
+  }) });
+  stub('stock/posting', { recalcItemsInTx: async () => { recalcs++; return { itemIds: [a] }; } });
+  stub('stock/writeback', { applyCostWriteback: async () => { writebacks++; } });
+  try {
+    const { postOzonBatch } = load('../src/lib/stock/ozon-posting.ts') as typeof import('../src/lib/stock/ozon-posting');
+    const sale: OzonPosting = { ref: 'one', kind: 'sale', day: '2026-01-03', lines: [{ itemId: a, qty: 1 }] };
+    const returned: OzonPosting = {
+      ref: 'back', kind: 'return_in', day: '2026-01-04', lines: [{ ...sale.lines[0], returnOfMoveId: original }],
+    };
+    const batch: OzonPosting[] = [
+      { ...sale, ref: 'repeat', lines: [{ itemId: b, qty: 100 }] },
+      { ...sale, ref: 'lock', day: '2026-01-01' },
+      { ...sale, ref: 'kit', lines: [...sale.lines, { itemId: b, qty: 1 }] },
+      sale, sale,
+      ...Array.from({ length: 487 }, (_, i) => ({ ...sale, ref: String(i) })),
+      { ...sale, ref: 'empty' },
+      returned, { ...returned, ref: 'over' },
+      { ...returned, ref: 'no-origin', lines: sale.lines },
+      { ...returned, ref: 'future', day: '2026-01-05' },
+      { ...sale, ref: 'future-sale', day: '2026-01-05' },
+      { ...sale, ref: 'history', day: '2026-01-02' },
+      { ...returned, ref: 'foreign', lines: [{ itemId: a, qty: 1, returnOfMoveId: uuid(9) }] },
+    ];
+    const out = await postOzonBatch(ctx, tx, batch);
+    eq('результат на каждое событие', out.length, 500);
+    eq('сохранённый документ не меняет состав при повторе', out[0].moves[0]?.qty, 2);
+    eq('закрытый день, нехватка и дубль', out.slice(0, 5).map((r) => r.status).join(','),
+      'duplicate,locked,shortage,posted,duplicate');
+    eq('дубль внутри пакета возвращает прежний документ', out[4].docId, out[3].docId);
+    eq('комплект не резервирует доступный компонент при отказе',
+      out.filter((r) => r.status === 'posted').length, 489);
+    eq('лимит возвратов, будущие события, начало журнала и чужие ссылки',
+      out.slice(-8).map((r) => r.status).join(','),
+      'shortage,posted,invalid-return,invalid-return,locked,locked,locked,invalid-return');
+    ok('при отказе документа нет', out.filter((r) => !r.docId).every((r) => !r.moves.length));
+    eq('одна вставка на таблицу', inserts.join(','), 'stock_docs,stock_doc_lines,stock_moves');
+    eq('пакет из 500 событий, без запросов по одному заказу', queries, 10);
+    ok('все запросы ограничены продавцом', payloadsScoped);
+    eq('один пересчёт', recalcs, 1);
+    eq('один перенос себестоимости', writebacks, 1);
+
+    // У старого товара может быть только ручная цена (в том числе 0), без строк истории.
+    const preview = { lockedThrough: null, ledgerStartDate: null };
+    const badRefs = await postOzonBatch(ctx, tx, [
+      { ...sale, kind: 'return_in', ref: 'orphan', returnOfRef: 'repeat' },
+      { ...sale, kind: 'return_in', ref: 'circular', returnOfRef: 'circular' },
+      { ...sale, kind: 'return_in', ref: 'second', returnOfRef: 'first' },
+      { ...sale, kind: 'return_in', ref: 'first', returnOfRef: 'new-sale' },
+      { ...sale, ref: 'new-sale' },
+      { ...sale, ref: 'repeat' },
+    ], preview);
+    eq('плохие ссылки не теряются из расчёта в день продажи', badRefs.map(r => r.status).join(','),
+      'invalid-return,invalid-return,invalid-return,posted,posted,duplicate');
+    eq('предпросмотр не пишет документы', inserts.length, 3);
+    const { ledgerIds } = load('../src/lib/stock/ledger-ids.ts') as typeof import('../src/lib/stock/ledger-ids');
+    const { stockItems } = load('../src/lib/db/schema/stock.ts') as typeof import('../src/lib/db/schema/stock');
+    const largeQuery = tx.select({ id: stockItems.id }).from(stockItems)
+      .where(ledgerIds(stockItems.id, Array.from({ length: 70_000 }, (_, i) => uuid(i)))).toSQL();
+    eq('массовый пересчёт использует один параметр с UUID', largeQuery.params.length, 1);
+    const itemTx = drizzle(async (sql, params) => {
+      if (sql.includes('pg_advisory_xact_lock')) return { rows: [] };
+      if (!params.includes(ctx.tenantId) || !params.includes(a)) throw new Error('Нарушена область товара');
+      if (sql.includes('from "stock_moves"')) return { rows: [['0']] };
+      if (sql.includes('FROM stock_items i')) {
+        return { rows: /i\.cost_override_kopecks IS NOT NULL/i.test(sql) ? [[1]] : [] };
+      }
+      throw new Error('Товар с ручной ценой нельзя удалить');
+    }) as unknown as StockDb;
+    stub('db/client', { db: { transaction: (run: (client: StockDb) => unknown) => run(itemTx) } });
+    stub('stock/cost-catalog', {});
+    stub('stock/cost-editor', {});
+    const { deleteStockItem } = load('../src/lib/stock/items.ts') as typeof import('../src/lib/stock/items');
+    const blocked = await deleteStockItem(ctx, a).catch((e: unknown) => e);
+    ok('ручная цена без версии защищена', blocked instanceof StockError && blocked.code === 'wrong_status');
+
+    let changes = 0;
+    stub('auth/guards', {});
+    stub('stock/access', { requireStockWrite: async () => ({ ok: true, ctx }) });
+    stub('stock/queries', { updateStockSettings: async () => { changes++; return {}; } });
+    const { PATCH } = load('../src/app/api/stock/settings/route.ts') as typeof import('../src/app/api/stock/settings/route');
+    const patch = (body: object) => PATCH({ json: async () => body } as Parameters<typeof PATCH>[0]);
+    const fifoCost = await patch({ costingMode: 'fifo' });
+    const forbid = await patch({ allowNegative: false, costBasis: 'net' });
+    ok('FIFO не применяется к оценке', fifoCost.status === 400 && (await fifoCost.json()).error.includes('FIFO'));
+    ok('отрицательные остатки нельзя запретить', forbid.status === 400 && (await forbid.json()).error.includes('остатков'));
+    eq('недоступный режим не меняет остальные настройки', changes, 0);
+    eq('подбор партий FIFO работает со средней оценкой',
+      (await patch({ costingMode: 'avg', lotPolicy: 'fifo', allowNegative: true })).status, 200);
+    eq('частичное обновление настроек', (await patch({ lotPolicy: 'fefo' })).status, 200);
+    eq('сохранены только поддерживаемые настройки', changes, 2);
+  } finally {
+    for (const restore of undo.reverse()) restore();
+  }
+}
+
+batchTest().then(() => {
+  console.log(`\n${failed === 0 ? '✅' : '❌'} passed: ${passed}, failed: ${failed}\n`);
+  process.exitCode = failed === 0 ? 0 : 1;
+}).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

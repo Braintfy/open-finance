@@ -70,7 +70,8 @@ export function OzonImportFromAnalyticsDialog({
     (initialSettings?.columns as TableColumnKey[] | undefined) ?? DEFAULT_IMPORT_COLUMNS,
   );
   const [matchBy, setMatchBy] = useState<MatchBy>(initialSettings?.matchBy ?? 'article');
-  const [mode, setMode] = useState<ImportMode>(initialSettings?.mode ?? 'merge');
+  const [mode, setMode] = useState<ImportMode>('merge');
+  const [confirmed, setConfirmed] = useState(false);
   const [syncOnMount, setSyncOnMount] = useState<boolean>(
     initialSettings?.syncOnMount ?? false,
   );
@@ -79,11 +80,23 @@ export function OzonImportFromAnalyticsDialog({
   const [error, setError] = useState<string | null>(null);
 
   const dashboardSearch = useDashboardSearch();
+  const initialColumns = initialSettings?.columns;
+  const initialMatch = initialSettings?.matchBy;
+  const initialSync = initialSettings?.syncOnMount;
   // Load available sources при открытии.
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
     setLoadingSources(true);
+    setStep(1);
+    setSelectedSource(null);
+    setSources([]);
+    setSearch('');
+    setColumns((initialColumns as TableColumnKey[] | undefined) ?? DEFAULT_IMPORT_COLUMNS);
+    setMatchBy(initialMatch ?? 'article');
+    setSyncOnMount(initialSync ?? false);
+    setConfirmed(false);
+    setMode('merge');
     setError(null);
     fetch('/api/blocks/sources' + dashboardSearch)
       .then((r) => r.json())
@@ -121,7 +134,7 @@ export function OzonImportFromAnalyticsDialog({
         setSources(list);
         // Если в initialSettings указан blockId — выбираем его автоматически.
         if (initialSettings?.blockId) {
-          const match = list.find((s) => s.blockId === initialSettings.blockId);
+          const match = list.find(s => s.blockId === initialSettings.blockId && s.pageKey === initialSettings.pageKey);
           if (match) {
             setSelectedSource(match);
             setStep(2);
@@ -137,7 +150,7 @@ export function OzonImportFromAnalyticsDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, initialSettings?.blockId, dashboardSearch]);
+  }, [open, initialSettings?.blockId, initialSettings?.pageKey, dashboardSearch, initialColumns, initialMatch, initialSync]);
 
   const filteredSources = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -166,7 +179,7 @@ export function OzonImportFromAnalyticsDialog({
   }
 
   async function runImport() {
-    if (!selectedSource || columns.length === 0) return;
+    if (!selectedSource || columns.length === 0 || (mode === 'replace' && !confirmed)) return;
     setImporting(true);
     setError(null);
     try {
@@ -194,20 +207,19 @@ export function OzonImportFromAnalyticsDialog({
     <Dialog
       open={open}
       onOpenChange={(o) => {
-        if (!o) {
+        if (!o && !importing) {
           reset();
           onClose();
         }
       }}
     >
-      <DialogContent className="max-w-2xl">
+      <DialogContent className="max-h-[94dvh] w-[min(95vw,672px)] max-w-none grid-cols-1 overflow-y-auto p-4 sm:p-6">
         <DialogHeader>
-          <DialogTitle>Импорт из Ozon Аналитика</DialogTitle>
+          <DialogTitle>Импорт из аналитики Ozon</DialogTitle>
           <DialogDescription>
-            Подтянуть данные товаров из блока «Ozon · Аналитика» в таблицу «Мой магазин».
-            {step === 1 && ' Шаг 1 из 3: выбор блока-источника.'}
-            {step === 2 && ' Шаг 2 из 3: какие колонки импортировать.'}
-            {step === 3 && ' Шаг 3 из 3: параметры объединения.'}
+            {step === 1 && 'Выберите блок с товарами Ozon. Период и магазин берутся из его настроек.'}
+            {step === 2 && 'Отметьте показатели для таблицы «Мой магазин». Они сохранятся отдельно от плана.'}
+            {step === 3 && 'Выберите, как объединить товары с уже заполненными строками.'}
           </DialogDescription>
         </DialogHeader>
 
@@ -227,14 +239,13 @@ export function OzonImportFromAnalyticsDialog({
                 </div>
               ) : filteredSources.length === 0 ? (
                 <div className="py-12 text-center text-sm text-muted-foreground">
-                  Не найдено блоков unit.ozon-analytics. Добавьте блок «Ozon · Аналитика»
-                  в любой раздел Юнит-экономики, чтобы импорт стал доступен.
+                  Не найден блок аналитики товаров Ozon. Проверьте поиск или добавьте блок аналитики.
                 </div>
               ) : (
                 <div className="divide-y divide-border/40">
                   {filteredSources.map((s) => (
                     <button
-                      key={s.blockId}
+                      key={s.pageKey + ':' + s.blockId}
                       type="button"
                       onClick={() => {
                         setSelectedSource(s);
@@ -242,12 +253,12 @@ export function OzonImportFromAnalyticsDialog({
                       }}
                       className={cn(
                         'flex w-full items-center gap-2 px-3 py-2 text-left transition hover:bg-accent/40',
-                        selectedSource?.blockId === s.blockId && 'bg-accent/60',
+                        selectedSource?.pageKey === s.pageKey && selectedSource.blockId === s.blockId && 'bg-accent/60',
                       )}
                     >
                       <Database className="h-4 w-4 shrink-0 text-muted-foreground" />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-medium">{s.label}</div>
+                        <div className="break-words text-sm font-medium">{s.label}</div>
                         <div className="text-[10px] text-muted-foreground">
                           {s.pageLabel}
                         </div>
@@ -267,16 +278,16 @@ export function OzonImportFromAnalyticsDialog({
             <div className="rounded-md border border-border/40 bg-muted/30 px-3 py-2 text-xs">
               <span className="text-muted-foreground">Источник:</span>{' '}
               <span className="font-medium">{selectedSource.label}</span>{' '}
-              <span className="text-muted-foreground">({selectedSource.pageLabel})</span>
+
             </div>
             <div className="space-y-1.5">
               <Label>Колонки для импорта</Label>
               <p className="text-[11px] text-muted-foreground">
-                Выбрано: {columns.length} из {COLUMN_DEFS.length}.
-                Article и Name используются как ключи, добавляются автоматически.
+                Артикул и название добавляются автоматически.
+                Выбрано ещё {columns.filter(key => key !== 'article' && key !== 'name').length} из {COLUMN_DEFS.filter(c => c.key !== 'article' && c.key !== 'name').length}.
               </p>
               <div className="max-h-[280px] overflow-y-auto rounded-md border border-border/60 p-2">
-                <div className="grid grid-cols-2 gap-1">
+                <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
                   {COLUMN_DEFS.map((c) => {
                     const isAlwaysImported = c.key === 'article' || c.key === 'name';
                     const checked = isAlwaysImported || columns.includes(c.key);
@@ -295,7 +306,7 @@ export function OzonImportFromAnalyticsDialog({
                           onChange={() => !isAlwaysImported && toggleColumn(c.key)}
                           className="h-3 w-3 rounded border-border accent-primary"
                         />
-                        <span className="truncate">{c.label}</span>
+                        <span className="min-w-0 break-words">{c.label}</span>
                       </label>
                     );
                   })}
@@ -349,7 +360,7 @@ export function OzonImportFromAnalyticsDialog({
                     <input
                       type="radio"
                       checked={mode === opt.id}
-                      onChange={() => setMode(opt.id)}
+                      onChange={() => { setMode(opt.id); setConfirmed(false); }}
                       className="h-3 w-3 accent-primary"
                     />
                     {opt.label}
@@ -357,6 +368,12 @@ export function OzonImportFromAnalyticsDialog({
                 ))}
               </div>
             </div>
+            {mode === 'replace' && (
+              <label className="flex items-start gap-2 text-sm text-destructive">
+                <input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
+                Удалить все текущие строки с ручными значениями и заменить их товарами из Ozon
+              </label>
+            )}
             <label className="flex cursor-pointer items-start gap-2 rounded-md border border-border/60 bg-muted/20 px-3 py-2 text-xs">
               <input
                 type="checkbox"
@@ -367,8 +384,7 @@ export function OzonImportFromAnalyticsDialog({
               <div className="min-w-0">
                 <div className="font-medium">Синхронизировать автоматически</div>
                 <div className="text-[11px] text-muted-foreground">
-                  Live-binding: блок будет переподтягивать данные с Ozon при открытии
-                  страницы (не чаще раза в 30 сек).
+                  При открытии таблицы обновятся колонки Ozon за период исходного блока. Ручные строки и формулы сохранятся.
                 </div>
               </div>
             </label>
@@ -383,7 +399,7 @@ export function OzonImportFromAnalyticsDialog({
 
         <DialogFooter className="flex items-center justify-between gap-2 sm:justify-between">
           <div className="text-[10px] text-muted-foreground">Шаг {step} из 3</div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap justify-end gap-2">
             <Button variant="ghost" onClick={() => { reset(); onClose(); }} disabled={importing}>
               <X /> Отмена
             </Button>
@@ -396,16 +412,16 @@ export function OzonImportFromAnalyticsDialog({
                 Назад
               </Button>
             )}
-            {step < 3 && (
+            {step === 2 && (
               <Button
                 onClick={() => setStep((step + 1) as 2 | 3)}
-                disabled={(step === 1 && !selectedSource) || (step === 2 && columns.length === 0)}
+                disabled={!selectedSource || columns.length === 0}
               >
                 Далее <ChevronRight />
               </Button>
             )}
             {step === 3 && (
-              <Button onClick={runImport} disabled={importing}>
+              <Button onClick={runImport} disabled={importing || (mode === 'replace' && !confirmed)}>
                 {importing ? <Loader2 className="animate-spin" /> : <Check />}
                 Импортировать
               </Button>

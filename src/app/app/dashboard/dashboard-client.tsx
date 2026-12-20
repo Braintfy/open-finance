@@ -1,16 +1,9 @@
-// PURPOSE: Dashboard client — обёртка над BlockGrid с CashflowDataProvider (чтобы stat.* работали)
+// PURPOSE: Workspace dashboard with quick links to payments, costs and cashflow.
 'use client';
 
 import Link from 'next/link';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { BlockGrid } from '@/components/blocks/block-grid';
 import { SectionAiButton } from '@/components/blocks/section-ai-button';
-import {
-  CashflowDataProvider,
-  type CashflowSummary,
-  type CashflowCategory,
-  type CashflowTx,
-} from '@/lib/blocks/catalog/cashflow-data';
 import type { BlockInstance } from '@/lib/blocks/types';
 
 export function DashboardClient({
@@ -19,10 +12,6 @@ export function DashboardClient({
   greeting,
   hasData,
   initialBlocks,
-  summary,
-  topIncome,
-  topExpense,
-  initialTransactions,
 }: {
   tenantId: string;
   /** Активный кабинет — ключ ремоунта грида (защита от pending-save в чужой кабинет). */
@@ -30,10 +19,6 @@ export function DashboardClient({
   greeting: string;
   hasData: boolean;
   initialBlocks: BlockInstance[];
-  summary: CashflowSummary;
-  topIncome: CashflowCategory[];
-  topExpense: CashflowCategory[];
-  initialTransactions: CashflowTx[];
 }) {
   return (
     <div className="mx-auto max-w-[1400px] space-y-4">
@@ -44,13 +29,20 @@ export function DashboardClient({
           </h1>
           <p className="text-xs text-muted-foreground">
             {hasData
-              ? 'Сводка за текущий месяц'
-              : 'Начните с импорта выписки или добавления первой операции'}
+              ? 'В денежном потоке есть операции за этот месяц.'
+              : 'В денежном потоке пока нет операций за этот месяц.'}
           </p>
         </div>
         <div className="shrink-0">
           <SectionAiButton pageKey="dashboard" pageLabel="Главная" />
         </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+        <span className="text-muted-foreground">Для расчёта прибыли учитывайте возвраты, себестоимость и расходы.</span>
+        <Link href="/app/marketplaces/ozon" className="text-primary hover:underline">Оплаты и возвраты Ozon</Link>
+        <Link href="/app/warehouse?tab=costs" className="text-primary hover:underline">Себестоимость</Link>
+        <Link href="/app/cashflow" className="text-primary hover:underline">Движение денег</Link>
       </div>
 
       <BlockGrid
@@ -59,31 +51,7 @@ export function DashboardClient({
         tenantId={tenantId}
         workspaceId={workspaceId}
         initialBlocks={initialBlocks}
-      >
-        {(grid) => (
-          <CashflowDataProvider
-            value={{
-              summary,
-              topIncome,
-              topExpense,
-              transactions: initialTransactions,
-            }}
-          >
-            {grid}
-          </CashflowDataProvider>
-        )}
-      </BlockGrid>
-
-      <Alert variant="warning" className="text-xs">
-        <AlertDescription>
-          <strong>Foundation phase.</strong> Сейчас работают auth, лендинг, cashflow с импортом
-          CSV/XLSX и конструктор блоков. Inbox, Deadlines, AI-секретарь — в разработке. План:{' '}
-          <Link href="/PLAN.md" className="underline">
-            PLAN.md
-          </Link>
-          .
-        </AlertDescription>
-      </Alert>
+      />
     </div>
   );
 }

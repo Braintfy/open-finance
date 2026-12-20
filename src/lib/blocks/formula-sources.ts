@@ -140,11 +140,13 @@ function scoped(source: Source, reference: string) {
   return reference.includes(':') ? reference : source.pageKey + ':' + reference;
 }
 
-function calculate(node: Calculation, published: Map<string, SourceField>): SourceField[] {
+function calculate(node: Calculation, published: Map<string, SourceField>, virtualByPage: boolean): SourceField[] {
   const { source, config, cells, refs } = node;
+  const lookup = (ref: string) => published.get(virtualByPage && ref.startsWith('__virtual:')
+    ? source.pageKey + ':' + ref : scoped(source, ref));
   if (source.type === 'computed.sum') {
     const result = dependencyValues(node.dependencies, (ref) => {
-      const field = published.get(scoped(source, dependencyName(ref)));
+      const field = lookup(dependencyName(ref));
       return field && { value: field.value, money: field.format ? field.format === 'money' : undefined };
     });
     const money = !config.format || config.format === 'auto' ? result.money : config.format === 'rub';
@@ -160,7 +162,7 @@ function calculate(node: Calculation, published: Map<string, SourceField>): Sour
   const override = (config.cashflowOverride as { enabled?: boolean } | undefined)?.enabled;
   for (const ref of refs) {
     // Local cashflow overrides are calculated in the browser. The MTD virtual field is not equivalent.
-    const field = override && ref.startsWith('__virtual:') ? undefined : published.get(scoped(source, ref));
+    const field = override && ref.startsWith('__virtual:') ? undefined : lookup(ref);
     values[ref] = field?.value ?? null;
     const money = formats?.[ref];
     if (field?.format) moneyRefs[ref] = field.format === 'money';
@@ -192,10 +194,19 @@ function calculate(node: Calculation, published: Map<string, SourceField>): Sour
 }
 
 /** Topological order avoids recursion and repeated work, even with long chains or shared dependencies. */
-export function formulaSourceFields(sources: Source[], configs: ReadonlyMap<Source, Config>) {
+export function formulaSourceFields(sources: Source[], configs: ReadonlyMap<Source, Config>, virtuals?: ReadonlyMap<string, Source[]>) {
   const results = new Map<Source, SourceField[]>();
   if (!configs.size) return results;
   const published = new Map<string, SourceField>();
+  for (const [page, blocks] of virtuals ?? []) {
+    for (const block of blocks) {
+      const key = page + ':' + block.blockId;
+      for (const field of block.fields) {
+        published.set(key + '.' + field.name, field);
+        if (field.name === 'value') published.set(key, field);
+      }
+    }
+  }
   const owners = new Map<string, Source | null>();
   const nodes = new Map<Source, Calculation>();
   const fullIds: Record<string, boolean> = Object.create(null);
@@ -271,7 +282,7 @@ export function formulaSourceFields(sources: Source[], configs: ReadonlyMap<Sour
     for (const dependency of dependencies) dependency.consumers.push(node);
   }
   for (const node of ready) {
-    const fields = calculate(node, published);
+    const fields = calculate(node, published, !!virtuals);
     results.set(node.source, fields);
     publish(node.source, fields);
     for (const consumer of node.consumers) {
@@ -281,7 +292,7 @@ export function formulaSourceFields(sources: Source[], configs: ReadonlyMap<Sour
   // Cyclic and dependent references remain missing, never seeded by a saved amount.
   // Independent cells in those same sheets can still be shown.
   for (const node of nodes.values()) {
-    if (node.remaining) results.set(node.source, calculate(node, published));
+    if (node.remaining) results.set(node.source, calculate(node, published, !!virtuals));
   }
   return results;
 }

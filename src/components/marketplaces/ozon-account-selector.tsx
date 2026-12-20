@@ -5,6 +5,8 @@
 
 'use client';
 
+import { selectOzonShop } from '@/lib/marketplaces/ozon/shop-selection';
+
 import Link from 'next/link';
 import { useId } from 'react';
 import { Label } from '@/components/ui/label';
@@ -18,6 +20,7 @@ export type OzonAccountSelectorProps = {
   label?: string;
   /** Show подсказку о статусе Performance API. */
   showPerfStatus?: boolean;
+  aggregate?: boolean;
 };
 
 export function OzonAccountSelector({
@@ -25,6 +28,7 @@ export function OzonAccountSelector({
   onChange,
   label = 'Магазин Ozon',
   showPerfStatus = false,
+  aggregate = false,
 }: OzonAccountSelectorProps) {
   const id = useId();
   const { accounts, loading, error, reload } = useMarketplaceAccounts({ marketplace: 'ozon' });
@@ -66,7 +70,9 @@ export function OzonAccountSelector({
     );
   }
 
-  const active = accounts.find((a) => a.id === value) ?? null;
+  const active = selectOzonShop(accounts, value);
+  const auto = selectOzonShop(accounts, null);
+  const defaultLabel = aggregate ? 'Все активные магазины' : auto ? 'Авто · ' + auto.name : 'Выберите магазин';
 
   return (
     <div className="space-y-1">
@@ -77,7 +83,8 @@ export function OzonAccountSelector({
         onChange={(e) => onChange(e.target.value || null)}
         className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
       >
-        <option value="">— Выберите магазин —</option>
+        <option value="">{defaultLabel}</option>
+        {value && !active && <option value={value} disabled>Магазин недоступен</option>}
         {accounts.map((a) => (
           <option key={a.id} value={a.id}>
             {a.name || a.clientId}

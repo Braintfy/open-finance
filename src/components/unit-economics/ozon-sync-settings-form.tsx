@@ -37,20 +37,20 @@ const FIELD_DESCRIPTORS: FieldDescriptor[] = [
   {
     key: 'article',
     label: 'Артикул',
-    source: 'unit_products.article ← offer_id',
+    source: 'Артикул продавца из Ozon',
     category: 'identity',
   },
   {
     key: 'name',
     label: 'Название',
-    source: 'unit_products.name ← /v3/product/info/list',
+    source: 'Название из карточки Ozon',
     category: 'identity',
   },
   {
     key: 'price',
-    label: 'Цена (актуальная)',
-    source: 'metadata.priceWithSpp ← marketing_seller_price (с учетом скидки)',
-    note: 'Актуальная цена покупателя с учетом СПП и промо. Если нет маркетинговой цены — базовая.',
+    label: 'Цена до скидки',
+    source: 'Базовая цена продавца из каталога Ozon',
+    note: 'В модели скидка применяется к базовой цене один раз. Оплаты покупателей смотрите в аналитике.',
     category: 'core',
   },
   {
@@ -63,27 +63,26 @@ const FIELD_DESCRIPTORS: FieldDescriptor[] = [
   {
     key: 'stock',
     label: 'Остаток',
-    source: 'настраивается ниже (mode-aware / FBO / FBS / сумма)',
+    source: 'Данные Ozon по выбранной схеме',
     category: 'core',
   },
   {
     key: 'volumeL',
     label: 'Объём, л',
-    source: 'volume_l ← depth × width × height',
+    source: 'Объём по габаритам товара в упаковке',
     category: 'core',
   },
   {
     key: 'cost',
     label: 'Себестоимость',
-    source: 'unit_products.cost',
-    note: 'Ozon не отдаёт себестоимость — поле обычно остаётся равным 0. Включайте, только если вы уже сохраняли себестоимость через импорт XLSX.',
+    source: 'Склад или ручной ввод в каталоге',
+    note: 'Пропуски в каталоге сохраняют вашу плановую цену. Чтобы сохранить свой расчёт, оставьте поле выключенным.',
     category: 'core',
   },
   {
     key: 'commissionPct',
     label: 'Комиссия %',
-    source: 'metadata.commissions (FBO/FBS по mode блока)',
-    note: 'Комиссия берётся из текущего global.mode: при FBO — fboPct, при FBS — fbsPct.',
+    source: 'Ставка Ozon для текущей схемы продаж',
     category: 'advanced',
   },
   {
@@ -97,7 +96,7 @@ const FIELD_DESCRIPTORS: FieldDescriptor[] = [
     key: 'drrPct',
     label: 'ДРР %',
     source: 'Реклама / оплаты покупателей за 30 дней',
-    note: 'По начислениям до возвратов. CPO распределяется пропорционально оплатам в магазине. При пропусках дней поле остаётся пустым.',
+    note: 'За 30 дней по вчера включительно. CPO распределяется по оплатам до возвратов. Неполные данные не заменяют ваш расчёт.',
     category: 'advanced',
   },
   {
@@ -117,17 +116,17 @@ const POLICY_OPTIONS: Array<{ value: Policy; title: string; hint: string }> = [
   {
     value: 'fill-empty',
     title: 'Дополнить пустые ячейки',
-    hint: 'Безопасно. Уже введённые вами значения не трогаем. Заполняются только пустые поля.',
+    hint: 'Сохраняет уже заполненные значения. Проверьте настройку для нулей.',
   },
   {
     value: 'overwrite',
     title: 'Перезаписать все значения',
-    hint: 'Использовать Ozon как «источник правды». Все ваши ручные значения в перечисленных колонках будут заменены.',
+    hint: 'Данные Ozon заменят ручные значения в выбранных колонках. Формулы и привязки сохранятся.',
   },
   {
     value: 'skip',
     title: 'Пропустить заполненные строки',
-    hint: 'Радикально-безопасно. Если в строке есть хоть одно значение (кроме артикула/названия) — строку не трогаем целиком.',
+    hint: 'Пропустить всю строку, если хотя бы одна выбранная ячейка заполнена. Артикул и название не учитываются.',
   },
 ];
 
@@ -135,22 +134,22 @@ const STOCK_SOURCE_OPTIONS: Array<{ value: StockSource; title: string; hint: str
   {
     value: 'mode-aware',
     title: 'Авто по режиму блока',
-    hint: 'FBO-режим → склад Ozon; FBS-режим → ваши собственные остатки.',
+    hint: 'Использовать остаток FBO или FBS из Ozon в зависимости от схемы расчёта.',
   },
   {
     value: 'fbo',
     title: 'Только склад Ozon (FBO)',
-    hint: 'Игнорировать ваши собственные склады. Подходит для FBO-only товаров.',
+    hint: 'Для товаров со склада Ozon.',
   },
   {
     value: 'fbs',
-    title: 'Только ваши склады (FBS / cross-border)',
-    hint: 'Игнорировать остатки на складах Ozon. Полезно для FBS-only схемы.',
+    title: 'Остаток FBS по данным Ozon',
+    hint: 'Это доступное количество в кабинете Ozon. Физический остаток проверяйте в разделе «Склад».',
   },
   {
     value: 'sum',
     title: 'Сумма всех остатков',
-    hint: 'FBO + FBS + cross-border. Полезно если товар продаётся по обеим схемам.',
+    hint: 'Сумма FBO и FBS по данным Ozon.',
   },
 ];
 
@@ -170,15 +169,12 @@ export function OzonSyncSettingsForm({
 }: OzonSyncSettingsFormProps) {
   const { accounts, loading } = useMarketplaceAccounts({ marketplace: 'ozon' });
 
-  // Если сохранённый аккаунт удалён — фолбэк на первый доступный.
+  // Never rebind a saved shop to another account without explicit selection.
   useEffect(() => {
-    if (loading || accounts.length === 0) return;
-    const stillExists = value.accountId && accounts.some((a) => a.id === value.accountId);
-    if (!stillExists && accounts[0]) {
+    if (!loading && !value.accountId && accounts.length === 1 && accounts[0].status !== 'disabled') {
       onChange({ ...value, accountId: accounts[0].id });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, accounts.length]);
+  }, [loading, accounts, value, onChange]);
 
   const accountSelected = accounts.find((a) => a.id === value.accountId);
   const accountInvalid = !!(value.accountId && !accountSelected);
@@ -201,13 +197,13 @@ export function OzonSyncSettingsForm({
       case 'mode-aware':
         return blockMode === 'fbo'
           ? 'В текущем режиме блока (FBO) подставится остаток FBO-складов Ozon.'
-          : 'В текущем режиме блока (FBS) подставятся ваши собственные остатки.';
+          : 'Для FBS используется заявленный остаток из Ozon.';
       case 'fbo':
         return 'Всегда подставляется остаток FBO-складов Ozon.';
       case 'fbs':
-        return 'Всегда подставляются ваши собственные остатки (FBS + cross-border).';
+        return 'Используется заявленный остаток FBS из Ozon.';
       case 'sum':
-        return 'Сумма всех остатков (FBO + FBS + cross-border).';
+        return 'Суммарный остаток FBO и FBS из Ozon.';
       default:
         return '';
     }
@@ -313,7 +309,7 @@ export function OzonSyncSettingsForm({
           <div>
             <div className="font-medium">Считать «0» пустым значением</div>
             <div className="text-[11px] text-muted-foreground">
-              Применяется только к «Дополнить пустые». 0 ₽ / 0 шт → перезатираются.
+              При заполнении пустых ячеек и пропуске строк нули можно будет заменить данными Ozon.
             </div>
           </div>
           <Switch
@@ -357,7 +353,7 @@ export function OzonSyncSettingsForm({
           <Info className="mt-0.5 h-3 w-3 shrink-0" />
           <span>
             {stockSourceHint}{' '}
-            Если строка ниже отключена (Остаток), это поле не используется при сохранении в блок.
+            Для переноса в план включите колонку «Остаток».
           </span>
         </div>
       </Section>
@@ -378,14 +374,13 @@ export function OzonSyncSettingsForm({
                     : 'border-border/60 bg-background hover:bg-accent')
                 }
               >
-                {mb === 'article' ? 'По артикулу (offer_id)' : 'По SKU (product_id)'}
+                {mb === 'article' ? 'По артикулу (offer_id)' : 'По связи с товаром'}
               </button>
             );
           })}
         </div>
         <p className="mt-1 text-[11px] text-muted-foreground">
-          Артикул — стандартный режим. SKU подходит, если ваши артикулы
-          менялись со временем, но product_id Ozon сохранялся.
+          По артикулу сопоставляются только уникальные значения. По связи с товаром используются уже привязанные строки каталога.
         </p>
       </Section>
 
@@ -421,9 +416,8 @@ export function OzonSyncSettingsForm({
         <div className="mt-1 flex items-start gap-1.5 rounded border border-border/40 bg-muted/20 p-2 text-[11px] text-muted-foreground">
           <Info className="mt-0.5 h-3 w-3 shrink-0" />
           <span>
-            Сначала выполняется синхронизация с Ozon (см. /app/settings/integrations),
-            потом данные применяются к ячейкам блока согласно политике выше.
-            Перед записью вы увидите предпросмотр изменений.
+            «Из каталога» использует уже загруженные данные. «Синхронизировать» сначала обновляет их из Ozon.
+            Проверьте изменения в предпросмотре и нажмите «Применить», чтобы записать их в таблицу.
           </span>
         </div>
       </Section>
@@ -493,7 +487,7 @@ function ColumnGroup({
           <div key={f.key} className="flex items-center gap-2 px-2 py-1.5">
             <div className="min-w-0 flex-1">
               <div className="truncate text-[12px] font-medium">{f.label}</div>
-              <div className="truncate text-[11px] text-muted-foreground" title={f.source}>
+              <div className="break-words text-[11px] text-muted-foreground" title={f.source}>
                 {f.source}
               </div>
               {f.note && (

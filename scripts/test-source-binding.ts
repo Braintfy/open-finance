@@ -16,6 +16,12 @@ import {
   BOUND_BLOCK_TYPES,
   TX_BLOCK_TYPE,
 } from '../src/lib/blocks/source-binding';
+import { cashflowFields, cashflowSelection, transactionCsvCell, transactionListLayout, transactionSelection } from '../src/lib/blocks/cashflow-sources';
+import { cashKopecks, cashDay, transactionInput, transactionUpdate, transactionQuery, receiptDraft } from '../src/lib/cashflow/transaction-input';
+import { blockOutgoingRefs } from '../src/lib/blocks/relations';
+import { pageHref } from '../src/lib/blocks/page-links';
+import { mainNavigation, ADMIN_NAV } from '../src/components/hub-navigation';
+import { existsSync } from 'node:fs';
 import type { BlockInstance, SourceBinding } from '../src/lib/blocks/types';
 
 let passed = 0;
@@ -48,6 +54,75 @@ function makeBlock(
 }
 
 // ---------------------------------------------------------------------------
+console.log('\n=== Warehouse links, page scope and cashflow amounts ===');
+{
+  const tx = makeBlock('tx', 'cashflow.transactions', { defaultCategoryName: 'Склад', defaultType: 'expense' });
+  const pages = [
+    { pageKey: 'dashboard', blocks: [makeBlock('tx', 'cashflow.transactions', { defaultSourceOverride: 'manual' })] },
+    { pageKey: 'cashflow', blocks: [tx] },
+  ];
+  const period = (page: string) => ({ preset: page === 'cashflow' ? '7d' as const : 'mtd' as const, customFrom: null, customTo: null });
+  const source = (page: string) => page === 'cashflow' ? 'bank' : null;
+  const filters = { mode: 'block', pageKey: 'cashflow', blockId: 'tx' };
+  const stat = makeBlock('s', 'stat.custom', { sourceBinding: filters, metric: 'count', counterparty: 'Firm' });
+  const bound = cashflowSelection(stat, 'dashboard', pages, period, source);
+  ok('Cross-page selection keeps the source period', bound?.period.preset === '7d');
+  ok('Local namesakes cannot shadow a remote transaction list', bound?.source === 'bank');
+  ok('A count uses the requested direction and both filters', bound?.metric === 'expense' && bound.counterparty === 'Firm' && bound.categoryName === 'Склад');
+  ok('Missing page stays unavailable', cashflowSelection(stat, 'dashboard', pages.slice(0, 1), period, source) === null);
+  ok('Empty binding never falls back to monthly data', cashflowSelection(makeBlock('s', 'stat.balance', { sourceBinding: { mode: 'empty' } }), 'dashboard', pages, period, source) === null);
+  ok('Explicit all sources overrides page source', transactionSelection(makeBlock('tx', 'cashflow.transactions', { defaultSourceOverride: null }), 'cashflow', period, source)?.source === null);
+  ok('Malformed custom period cannot silently change to MTD', transactionSelection(makeBlock('tx', 'cashflow.transactions', { defaultPeriodOverride: { preset: 'custom' } }), 'cashflow', period, source) === null);
+  const kpi = { current: -5031, previous: 150, count: 3, prevCount: 2, deltaPct: -3454 };
+  const money = cashflowFields(kpi, false);
+  const count = cashflowFields(kpi, true);
+  ok('Negative amount remains signed kopecks', money[0].value === -5031 && money[0].format === 'money');
+  ok('Counts have their own delta and no currency', count[0].value === 3 && count[0].format === 'number' && count[3].value === 50);
+  ok('Zero previous count is not a zero delta', cashflowFields({ ...kpi, prevCount: 0 }, true)[3].value === null);
+  ok('Unavailable totals are not zero', cashflowFields(null, false).every((f) => f.value === null));
+  ok('manual money has at most two decimal places', cashKopecks('1 234,05') === 123405 &&
+    cashKopecks('0.10') === 10 && cashKopecks('21 474 836,47') === 2147483647 &&
+    ['0', '-1', '21 474 836,48', '1.234', '1e2', '12 3,45'].every(s => cashKopecks(s) === null));
+  ok('unverified receipt is not transferable as RUB', receiptDraft({ currency: 'EUR', amount: 321 }) === null &&
+    receiptDraft({ amount: 321 }) === null && receiptDraft({ currency: 'RUB', amount: -321 }) === null);
+  const snap = receiptDraft({ currency: 'RUB', amount: 12345, vendor: 'Vendor', date: '2026-11-30' });
+  ok('recognized amount is already in kopecks', snap?.amount === 12345 &&
+    transactionInput.safeParse({ ...snap, type: 'expense', source: 'inbox' }).success);
+  ok('invalid receipt date requires manual review', receiptDraft({ currency: 'RUB', amount: 321, date: '2026-02-30' })?.occurredAt === '');
+  ok('preserve Moscow date near midnight', cashDay('2026-11-30T21:00:00.000Z') === '2026-12-01');
+  ok('update supports clear but rejects fractional cents and impossible days', transactionUpdate.safeParse({ description: null }).success &&
+    !transactionUpdate.safeParse({ amount: 1.5 }).success && !transactionUpdate.safeParse({ occurredAt: '2026-02-30' }).success);
+  ok('valid interval and bounded transaction cursor', transactionQuery(new URLSearchParams('limit=50&from=2026-11-01&to=2026-12-01'))?.limit === 50 &&
+    ['limit=501', 'type=other', 'limit=5&limit=10', 'cursorAt=2026-11-01T00:00:00Z', 'cursorId=bad',
+      'from=2026-02-30', 'from=2026-03-02&to=2026-01-01'].every(s => !transactionQuery(new URLSearchParams(s))));
+  const short = transactionListLayout(361, 100);
+  const long = transactionListLayout(361, 101);
+  const wide = transactionListLayout(960, 101);
+  ok('phone shows amounts and actions before and after pagination', short.compact && !short.virtualize &&
+    long.compact && long.virtualize && short.rowHeight === long.rowHeight);
+  ok('virtual rows are remeasured after a width change', wide.virtualize && !wide.compact && wide.rowHeight < long.rowHeight);
+  ok('CSV keeps fractional amounts', transactionCsvCell('-50.31', true) === '"-50.31"');
+  ok('CSV escapes formula-like labels', transactionCsvCell('=2+3').startsWith("\"'="));
+  const links = blockOutgoingRefs(makeBlock('p', 'custom.data', { rows: [{ cells: {
+    one: { ref: 'warehouse:default-stock-balances.totalQty' },
+    two: { v: '=@cashflow:operation.row.column-20' },
+    three: { v: 'support@example.org' },
+    four: { v: '="@warehouse:unused.value"' },
+  } }] }), 'dashboard');
+  ok('Relations include direct references and nested field names only', links.length === 2 &&
+    links[0].blockId === 'default-stock-balances' && links[1].blockId === 'operation' && links[1].field === 'row.column');
+  const units = blockOutgoingRefs(makeBlock('table', 'unit.my-store-table', { rows: [{ bindings: {
+    stock: { mode: 'block_ref', ref: { pageKey: 'warehouse', blockId: 'default-stock-balances', field: 'ledgerQty' } },
+  } }] }), 'dashboard');
+  ok('Unit links keep the warehouse field', units[0]?.pageKey === 'warehouse' && units[0]?.field === 'ledgerQty');
+  ok('Bound data sources appear on the map', blockOutgoingRefs(stat, 'dashboard')[0]?.pageKey === 'cashflow');
+  ok('Unit tabs use actual page URLs', pageHref('unit-economics-custom-a') === '/app/unit-economics?tab=unit-economics-custom-a');
+  ok('Board paths cannot escape the app', pageHref('board-../settings') === '#');
+  ok('Only accessible transfer links appear', !mainNavigation(false).some((item) => item.key === 'product-transfer') &&
+    mainNavigation(true).some((item) => item.key === 'product-transfer'));
+  ok('All navigation entries have a page', [...mainNavigation(true), ...ADMIN_NAV].every(({ href }) => existsSync('src/app' + href + '/page.tsx')));
+}
+
 console.log('\n=== BOUND_BLOCK_TYPES / TX_BLOCK_TYPE constants ===');
 // ---------------------------------------------------------------------------
 ok(

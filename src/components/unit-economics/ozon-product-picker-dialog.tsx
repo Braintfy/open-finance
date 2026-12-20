@@ -6,7 +6,7 @@
 
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Search } from 'lucide-react';
 import {
   Dialog,
@@ -19,100 +19,73 @@ import {
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 
-type Product = {
-  id: string;
-  article: string | null;
-  name: string;
-  priceKopecks: number;
-  costKopecks: number;
-  stockMarketplace: number;
-  stockOwn: number;
-  volumeL: number;
-  metadata?: Record<string, unknown>;
-};
+import type { SyncOzonProduct } from './ozon-sync-diff';
+
+type Product = SyncOzonProduct & { costSource?: string };
 
 export function OzonProductPickerDialog({
   open,
+  accountId,
   onClose,
   onPick,
 }: {
   open: boolean;
+  accountId?: string | null;
   onClose: () => void;
-  onPick: (p: {
-    article: string;
-    name: string;
-    priceRub: number;
-    costRub: number;
-    volumeL: number;
-    commissionFboPct: number | null;
-    commissionFbsPct: number | null;
-  }) => void;
+  onPick: (p: Product) => void;
 }) {
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(false);
   const [query, setQuery] = useState('');
 
+  const [hasMore, setHasMore] = useState(false);
+  const [error, setError] = useState(false);
   useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
+    if (!open) {
+      setProducts([]);
+      setQuery('');
+      return;
+    }
+    const controller = new AbortController();
+    const params = new URLSearchParams({ marketplace: 'ozon', limit: '100', q: query.trim() });
+    if (accountId) params.set('accountId', accountId);
     setLoading(true);
-    fetch('/api/unit-economics/products?marketplace=ozon')
-      .then((r) => r.json())
-      .then((data) => {
-        if (cancelled) return;
-        if (data.ok) setProducts(data.products as Product[]);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open]);
-
-  const filtered = useMemo(() => {
-    if (!query.trim()) return products.slice(0, 100);
-    const q = query.toLowerCase();
-    return products
-      .filter(
-        (p) =>
-          (p.article ?? '').toLowerCase().includes(q) ||
-          p.name.toLowerCase().includes(q),
-      )
-      .slice(0, 100);
-  }, [products, query]);
-
-  function pick(p: Product) {
-    const meta = (p.metadata ?? {}) as Record<string, unknown>;
-    const commissions = (meta.commissions ?? {}) as Record<string, unknown>;
-    onPick({
-      article: p.article ?? '',
-      name: p.name,
-      priceRub: p.priceKopecks / 100,
-      costRub: p.costKopecks / 100,
-      volumeL: p.volumeL / 100,
-      commissionFboPct:
-        typeof commissions.fboPct === 'number' ? (commissions.fboPct as number) : null,
-      commissionFbsPct:
-        typeof commissions.fbsPct === 'number' ? (commissions.fbsPct as number) : null,
-    });
-  }
+    setError(false);
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await fetch('/api/unit-economics/products?' + params, {
+          signal: controller.signal, cache: 'no-store',
+        });
+        const data = await response.json();
+        if (!response.ok || !data.ok || !Array.isArray(data.products)) throw new Error('No products');
+        if (controller.signal.aborted) return;
+        setProducts(data.products);
+        setHasMore(data.hasMore);
+      } catch {
+        if (!controller.signal.aborted) setError(true);
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    }, query.trim() ? 200 : 0);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [open, query, accountId]);
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-2xl">
+      <DialogContent className="max-h-[94dvh] max-w-2xl overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Выбрать товар из Ozon</DialogTitle>
           <DialogDescription>
-            Цена, себестоимость, объём и комиссии заполнятся из последней
-            синхронизации. Себестоимость заполнится из БД (если задавали).
+            Цена, скидка и себестоимость берутся из каталога. Пропущенные цены нужно ввести.
+            Проверьте объём и комиссию. Если их нет в каталоге, используются настройки по умолчанию.
+            Привязанные поля сохраняются.
           </DialogDescription>
         </DialogHeader>
 
         <div className="relative">
           <Search className="absolute left-2 top-2 h-3.5 w-3.5 text-muted-foreground" />
           <Input
-            placeholder="Поиск по артикулу или названию"
+            placeholder="Артикул, SKU или название"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             className="pl-7"
@@ -125,27 +98,31 @@ export function OzonProductPickerDialog({
             <div className="px-3 py-4 text-center text-xs text-muted-foreground">
               Загрузка…
             </div>
-          ) : filtered.length === 0 ? (
+          ) : error ? (
+            <p role="alert" className="p-3 text-sm text-destructive">Не удалось загрузить каталог.</p>
+          ) : products.length === 0 ? (
             <div className="px-3 py-4 text-center text-xs text-muted-foreground">
-              {products.length === 0
+              {!query.trim()
                 ? 'Нет синхронизированных товаров. Запустите «Загрузить из Ozon».'
                 : 'Ничего не найдено.'}
             </div>
           ) : (
-            filtered.map((p) => (
+            products.map((p) => (
               <button
                 key={p.id}
                 type="button"
-                onClick={() => pick(p)}
+                onClick={() => onPick(p)}
                 className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-muted/40"
               >
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-xs font-medium">
                     {p.name || '(без названия)'}
                   </div>
-                  <div className="truncate text-[10px] text-muted-foreground">
-                    {p.article ?? '—'} · {(p.priceKopecks / 100).toLocaleString('ru-RU')} ₽ ·{' '}
-                    Остаток {p.stockMarketplace + p.stockOwn}
+                  <div className="break-words text-[11px] text-muted-foreground">
+                    {p.article ?? '—'} · {p.priceKopecks > 0 ? `${(p.priceKopecks / 100).toLocaleString('ru-RU')} ₽` : 'Нет цены'} ·{' '}
+                    Остаток {p.stockMarketplace + p.stockOwn} · {p.costKopecks > 0
+                      ? `Себестоимость ${(p.costKopecks / 100).toLocaleString('ru-RU')} ₽ (${p.costSource === 'inventory' ? 'склад' : 'вручную'})`
+                      : 'Нет себестоимости'}
                   </div>
                 </div>
               </button>
@@ -153,6 +130,7 @@ export function OzonProductPickerDialog({
           )}
         </div>
 
+        {!loading && !error && hasMore && <p className="text-xs text-muted-foreground">Первые 100 совпадений. Уточните поиск.</p>}
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             Закрыть

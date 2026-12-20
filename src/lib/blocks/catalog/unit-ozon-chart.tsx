@@ -248,7 +248,7 @@ function SettingsForm({ config, onChange }: BlockSettingsFormProps) {
   const patch: Patch = (updates) => onChange({ ...parsed, ...updates });
   return (
     <div className="space-y-4">
-      <OzonAccountSelector value={parsed.accountId} onChange={(accountId) => patch({ accountId })} showPerfStatus />
+      <OzonAccountSelector aggregate value={parsed.accountId} onChange={(accountId) => patch({ accountId })} showPerfStatus />
       <PeriodSettings config={parsed} preset="30d" patch={patch} />
       <DropdownSelect options={intervals} value={parsed.granularity} triggerClassName="h-8 w-full"
         onChange={(v) => patch({ granularity: v as OzonChartBlockConfig['granularity'] })} />

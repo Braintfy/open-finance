@@ -9,6 +9,8 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
+import { usePagePeriod } from './page-period-context';
+export { pageHref } from './page-links';
 
 export type CrossPageLink = {
   pageKey: string;
@@ -42,45 +44,34 @@ type RelationsResponse = {
   }>;
 };
 
-/**
- * Internal cache: ключ — currentPageKey, значение — последний computed map.
- * При повторном маунте overlay'а используется уже загруженный snapshot,
- * а свежий fetch обновит data в фоне (stale-while-revalidate).
- */
-const cache = new Map<string, CrossPageRelations>();
-
 export function useCrossPageRelations(
   currentPageKey: string,
   /** Если false — fetch не делается (overlay скрыт). Экономит сеть. */
   enabled: boolean,
 ): { relations: CrossPageRelations; loading: boolean } {
-  const [data, setData] = useState<RelationsResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  const { scope } = usePagePeriod();
+  const key = enabled ? JSON.stringify([scope, currentPageKey]) : null;
+  const [result, setResult] = useState<{ key: string; data: RelationsResponse } | null>(null);
+  const data = result?.key === key ? result.data : null;
+  const loading = enabled && data === null;
 
   useEffect(() => {
-    if (!enabled) return;
-    let cancelled = false;
-    setLoading(true);
-    fetch('/api/blocks/relations', { cache: 'no-store' })
-      .then((r) => r.json() as Promise<RelationsResponse>)
-      .then((res) => {
-        if (cancelled) return;
-        setData(res);
+    setResult(null);
+    if (!key) return;
+    const controller = new AbortController();
+    fetch('/api/blocks/relations', { cache: 'no-store', signal: controller.signal })
+      .then((response) => response.ok ? response.json() as Promise<RelationsResponse> : { ok: false })
+      .then((data) => {
+        if (!controller.signal.aborted) setResult({ key, data });
       })
       .catch(() => {
-        if (cancelled) return;
-        setData({ ok: false });
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) setResult({ key, data: { ok: false } });
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [enabled]);
+    return () => controller.abort();
+  }, [key]);
 
   const relations = useMemo<CrossPageRelations>(() => {
-    if (!data?.ok || !data.pages) return cache.get(currentPageKey) ?? {};
+    if (!data?.ok || !data.pages) return {};
 
     // Карта (pageKey, blockId) → label для popover'ов
     const labelByKey = new Map<string, { pageLabel: string; label: string; type: string }>();
@@ -94,7 +85,7 @@ export function useCrossPageRelations(
       }
     }
 
-    const result: CrossPageRelations = {};
+    const result: CrossPageRelations = Object.create(null);
     const ensure = (id: string) => {
       if (!result[id]) result[id] = { incoming: [], outgoing: [] };
       return result[id];
@@ -154,27 +145,8 @@ export function useCrossPageRelations(
       }
     }
 
-    cache.set(currentPageKey, result);
     return result;
   }, [data, currentPageKey]);
 
   return { relations, loading };
-}
-
-/** href по pageKey для кликабельных ссылок в popover. Best-effort. */
-export function pageHref(pageKey: string): string {
-  if (pageKey === 'dashboard') return '/app/dashboard';
-  if (pageKey === 'cashflow') return '/app/cashflow';
-  if (pageKey === 'inbox') return '/app/inbox';
-  if (pageKey === 'taxes') return '/app/taxes';
-  if (pageKey === 'deadlines') return '/app/deadlines';
-  if (pageKey === 'settings') return '/app/settings';
-  if (pageKey === 'warehouse') return '/app/warehouse';
-  if (pageKey === 'marketplaces-ozon-dashboard') return '/app/marketplaces/ozon';
-  if (pageKey.startsWith('unit-economics-')) {
-    const slug = pageKey.replace('unit-economics-', '');
-    return `/app/unit-economics/${slug}`;
-  }
-  if (pageKey.startsWith('board-')) return `/app/boards/${pageKey.replace('board-', '')}`;
-  return '#';
 }

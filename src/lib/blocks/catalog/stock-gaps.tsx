@@ -24,7 +24,7 @@
 
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react';
 import { z } from 'zod';
 import { AlertTriangle, CheckCircle2, ChevronRight, Link2, Lock, RefreshCw } from 'lucide-react';
 import { Card } from '@/components/ui/card';
@@ -36,17 +36,17 @@ import {
 } from '@/components/blocks/period-picker';
 import { resolveOzonPeriod } from '@/lib/blocks/period-resolver';
 import { shiftIsoDate } from '@/lib/marketplaces/ozon/sync/perf-period';
-import { useReportBlockLoading } from '@/components/blocks/use-block-loading';
+import { useStockRead } from '@/lib/blocks/use-stock-read';
+import { useStockAccess } from '@/lib/blocks/use-stock-access';
+import { stockSource } from '@/lib/blocks/stock-sources';
+import Link from 'next/link';
 import { KopecksRow, SettingsSection } from '@/components/blocks/settings';
 import { useFormatSettings } from '@/lib/format-settings';
 import { formatPeriodKey, useBlockValuePublisher } from '@/lib/blocks/values';
 import { useBlockPeriod } from '@/lib/blocks/use-block-period';
-import {
-  emitStockChanged,
-  useStockChangedListener,
-} from '@/lib/blocks/use-stock-changed';
+import { emitStockChanged } from '@/lib/blocks/use-stock-changed';
 import { MatchingDialog } from '@/components/stock/matching-dialog';
-import { formatMoney, stockFetch } from '@/components/stock/stock-api';
+import { formatMoney } from '@/components/stock/stock-api';
 import { cn } from '@/lib/utils';
 import type { StockGapsResponse } from '@/app/api/stock/gaps/route';
 import type { BlockDef, BlockRenderProps, BlockSettingsFormProps } from '../types';
@@ -237,7 +237,8 @@ function MoreHint({
   );
 }
 
-function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
+function RenderStockGaps({ instance, tenantId, onConfigChange }: BlockRenderProps) {
+  const { canEdit, retryAccess } = useStockAccess(tenantId);
   const config = useMemo(() => parseConfig(instance.config), [instance.config]);
   const { settings: globalSettings } = useFormatSettings();
 
@@ -283,12 +284,7 @@ function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
     [setPeriodOverride],
   );
 
-  const [data, setData] = useState<GapsResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  useReportBlockLoading(loading);
-  const [error, setError] = useState<string | null>(null);
   const [matchingOpen, setMatchingOpen] = useState(false);
-  const mountedRef = useRef(true);
 
   // Раскрытие секций персистится в config. Когда onConfigChange нет (превью в
   // маркете блоков, свёрнутая карта связей), включается локальная тень: секции
@@ -315,13 +311,6 @@ function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
     [canPersist, patchConfig, uiCollapsed],
   );
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
   // MSC-строки как есть: resolveOzonPeriod уже вернул календарные дни Москвы,
   // и переводить их в Date, чтобы прочитать локальными геттерами, значило бы
   // сдвинуть границы на сутки у любого пользователя западнее UTC.
@@ -339,29 +328,10 @@ function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
     };
   }, [period.preset, period.customFrom, period.customTo]);
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    const params = new URLSearchParams({ from: range.from, to: range.to });
-    const res = await stockFetch<GapsResponse>(`/api/stock/gaps?${params}`);
-    if (!mountedRef.current) return;
-    setLoading(false);
-    if (!res.ok) {
-      setError(res.error);
-      setData(null);
-      return;
-    }
-    setData(res.data);
-  }, [range.from, range.to]);
-
-  useEffect(() => {
-    if (!periodReady) return;
-    fetchData();
-  }, [fetchData, periodReady]);
-
-  // Каждый проведённый документ и каждая сшивка убирают строки отсюда —
-  // «Пробелы» обязаны перечитаться, а не показывать уже сделанную работу.
-  useStockChangedListener(fetchData, instance.id);
+  const params = new URLSearchParams({ from: range.from, to: range.to });
+  const { data, loading, error, fetchData } = useStockRead<GapsResponse & { salesComplete?: boolean }>(
+    periodReady ? `/api/stock/gaps?${params}` : null, instance.id,
+  );
 
   /** Сопоставление меняет и остатки, и карантин — сообщаем всей странице. */
   const onMatchingDone = useCallback(() => {
@@ -370,10 +340,14 @@ function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
   }, [fetchData, instance.id]);
 
   const totals = data?.totals;
+  const source = useMemo(() => stockSource('stock.gaps', data), [data]);
+  const complete = data?.salesComplete === true;
+  const paid = source.values.quarantineRevenueKopecks;
 
   // Снимок для ИИ: ровно то, что блок реально знает. Топ-5 позиций без сшивки
   // по выручке — это ответ на «с чего начать», а не украшение.
   const aiContext = useMemo(() => {
+    if (!data) return null;
     const topUnlinked = [...(data?.unlinkedSales ?? [])]
       .sort((a, b) => b.revenueKopecks - a.revenueKopecks)
       .slice(0, 5)
@@ -388,48 +362,18 @@ function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
       block: 'stock.gaps',
       periodFrom: range.from,
       periodTo: range.to,
-      quarantineRevenueKopecks: totals?.quarantineRevenueKopecks ?? 0,
-      unlinkedRevenueKopecks: totals?.unlinkedRevenueKopecks ?? 0,
-      withoutCostRevenueKopecks: totals?.withoutCostRevenueKopecks ?? 0,
-      unlinkedCount: totals?.unlinkedCount ?? 0,
-      withoutCostCount: totals?.withoutCostCount ?? 0,
-      unmatchedCount: totals?.unmatchedCount ?? 0,
-      noCostItemsCount: totals?.noCostItemsCount ?? 0,
-      negativeCount: totals?.negativeCount ?? 0,
-      uncoveredCount: totals?.uncoveredCount ?? 0,
-      uncoveredQty: totals?.uncoveredQty ?? 0,
-      gapsCount: totals?.gapsCount ?? 0,
-      reconOpenCount: data?.reconOpenCount ?? 0,
-      // Счётчики и суммы выше — ПОЛНЫЕ (агрегаты в SQL). Усечены только списки,
-      // и ассистент обязан знать, где именно, чтобы не выдавать топ-5 за «всё».
+      ...source.values,
+      salesComplete: complete,
+      salesBasis: 'customer_payments_before_refunds_on_accrual_date',
       listsTruncated: data?.truncated ?? null,
-      topUnlinkedByRevenue: topUnlinked,
+      topUnlinkedByRevenue: complete ? topUnlinked : [],
     });
-  }, [data, totals, range.from, range.to]);
+  }, [data, complete, source, range.from, range.to]);
 
-  // Publisher ВЫШЕ early-returns (rules-of-hooks).
   useBlockValuePublisher(instance.id, {
-    value: totals?.quarantineRevenueKopecks ?? 0,
-    quarantineRevenueKopecks: totals?.quarantineRevenueKopecks ?? 0,
-    unlinkedRevenueKopecks: totals?.unlinkedRevenueKopecks ?? 0,
-    withoutCostRevenueKopecks: totals?.withoutCostRevenueKopecks ?? 0,
-    gapsCount: totals?.gapsCount ?? 0,
-    unmatchedCount: totals?.unmatchedCount ?? 0,
-    noCostItemsCount: totals?.noCostItemsCount ?? 0,
-    negativeCount: totals?.negativeCount ?? 0,
-    uncoveredCount: totals?.uncoveredCount ?? 0,
-    uncoveredQty: totals?.uncoveredQty ?? 0,
+    ...source.published,
     label: instance.appearance?.title ?? 'Склад · Пробелы',
-    __money:
-      'value,quarantineRevenueKopecks,unlinkedRevenueKopecks,withoutCostRevenueKopecks',
     __periodKey: formatPeriodKey(period),
-    __labels:
-      'value=Выручка мимо себестоимости,quarantineRevenueKopecks=Выручка мимо себестоимости,' +
-      'unlinkedRevenueKopecks=Выручка продаж без сшивки,' +
-      'withoutCostRevenueKopecks=Выручка продаж без себестоимости,' +
-      'gapsCount=Всего пробелов,unmatchedCount=Позиций канала без товара,' +
-      'noCostItemsCount=Товаров без себестоимости,negativeCount=Отрицательных остатков,' +
-      'uncoveredCount=Движений без покрытия,uncoveredQty=Штук без покрытия',
     __aiContext: aiContext,
   });
 
@@ -438,9 +382,9 @@ function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
 
   const isOpen = (key: string) => !collapsedSet.has(key);
   const nothingToDo =
-    data != null && (totals?.gapsCount ?? 0) === 0 && (data.reconOpenCount ?? 0) === 0;
+    complete && source.values.gapsCount === 0 && data?.reconOpenCount === 0;
 
-  const matchButton = (
+  const matchButton = canEdit && (
     <Button
       size="sm"
       variant="outline"
@@ -455,6 +399,7 @@ function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
     <Card className="flex h-full min-w-0 flex-col overflow-hidden p-0">
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/40 px-3 py-2">
         <PeriodPicker
+          maxDays={400}
           value={{
             preset: period.preset as PeriodPreset,
             customFrom: period.customFrom,
@@ -478,9 +423,9 @@ function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
         <div className="ml-auto flex shrink-0 items-center gap-1">
           <span
             className="text-[11px] tabular-nums text-muted-foreground"
-            title="Выручка за период, которая сейчас идёт мимо себестоимости: продажи без сшивки плюс продажи без цены закупки"
+            title="Оплаты покупателей Ozon до вычета возвратов на дату начисления. Сумма по позициям без сопоставления или с неполной себестоимостью."
           >
-            Выручка мимо себестоимости:{' '}
+            Оплаты без себестоимости:{' '}
             <span
               className={cn(
                 'tabular-nums',
@@ -488,15 +433,24 @@ function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
                   'font-medium text-rose-600 dark:text-rose-400',
               )}
             >
-              {formatMoney(totals?.quarantineRevenueKopecks ?? 0, showKopecks)} ₽
+              {paid == null ? '—' : `${formatMoney(paid, showKopecks)} ₽`}
             </span>
           </span>
-          <Button size="sm" variant="ghost" className="h-6 px-1.5" onClick={fetchData}>
+          <Button size="sm" variant="ghost" className="h-6 px-1.5" onClick={fetchData} title="Обновить пробелы">
             <RefreshCw className={cn('h-3 w-3', loading && 'animate-spin')} />
           </Button>
         </div>
       </div>
 
+      {retryAccess}
+      {data && (
+        <div className="flex flex-wrap justify-between gap-1 px-3 pt-1 text-[11px] text-muted-foreground">
+          {complete ? <span>Ozon · до возвратов по дате начисления</span> : (
+            <span className="text-amber-800 dark:text-amber-300">Данные об оплатах Ozon неполные. Итог недоступен.</span>
+          )}
+          <Link href="/app/warehouse?tab=costs" className="text-primary underline">Себестоимость</Link>
+        </div>
+      )}
       {error && (
         <div className="shrink-0 border-b border-border/40 bg-rose-50 px-3 py-1.5 text-[11px] text-rose-700 dark:bg-rose-950 dark:text-rose-300">
           {error}
@@ -512,22 +466,21 @@ function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
           <div className="flex h-full flex-col items-center justify-center gap-1.5 px-6 text-center">
             <CheckCircle2 className="h-6 w-6 text-emerald-600 dark:text-emerald-400" />
             <p className="text-[13px] font-medium text-emerald-700 dark:text-emerald-300">
-              Пробелов нет: каждая продажа сшита и оценена
+              В загруженных данных пробелов не найдено
             </p>
             <p className="text-[11px] text-muted-foreground">
               За период {range.from.split('-').reverse().join('.')} —{' '}
-              {range.to.split('-').reverse().join('.')} себестоимость посчитана целиком,
-              валовая прибыль не завышена.
+              {range.to.split('-').reverse().join('.')}. Для проверки прибыли сверьте начисления и расходы.
             </p>
           </div>
         ) : (
           <div className="min-w-0">
             <GapSection
-              title="Продажи без сшивки"
-              consequence="эти продажи не попадут в себестоимость — валовая прибыль завышена"
+              title="Продажи без сопоставления"
+              consequence="для расчёта себестоимости нужна привязка к складским товарам"
               count={totals?.unlinkedCount ?? 0}
               tone="danger"
-              moneyKopecks={totals?.unlinkedRevenueKopecks ?? 0}
+              moneyKopecks={complete ? totals?.unlinkedRevenueKopecks : undefined}
               showKopecks={showKopecks}
               open={isOpen('unlinked')}
               onToggle={() => toggleSection('unlinked')}
@@ -535,10 +488,10 @@ function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
             >
               {data.unlinkedSales.slice(0, MAX_ROWS).map((row) => (
                 <GapRow
-                  key={row.externalId}
+                  key={`${'accountId' in row ? row.accountId : ''}:${row.externalId}:${row.externalSku}`}
                   title={row.name ?? row.externalId}
                   subtitle={row.externalSku ?? row.externalId}
-                  right={`${formatMoney(row.revenueKopecks, showKopecks)} ₽`}
+                  right={complete ? `${formatMoney(row.revenueKopecks, showKopecks)} ₽` : '—'}
                   rightHint={`${formatQty(row.qty)} шт`}
                 />
               ))}
@@ -551,20 +504,20 @@ function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
 
             <GapSection
               title="Продажи без себестоимости"
-              consequence="товар сшит, но цена закупки неизвестна — прибыль по нему считается как вся выручка"
+              consequence="для части проданных единиц нет цены закупки на дату продажи"
               count={totals?.withoutCostCount ?? 0}
               tone="danger"
-              moneyKopecks={totals?.withoutCostRevenueKopecks ?? 0}
+              moneyKopecks={complete ? totals?.withoutCostRevenueKopecks : undefined}
               showKopecks={showKopecks}
               open={isOpen('withoutCost')}
               onToggle={() => toggleSection('withoutCost')}
             >
               {data.salesWithoutCost.slice(0, MAX_ROWS).map((row) => (
                 <GapRow
-                  key={row.externalId}
+                  key={`${'accountId' in row ? row.accountId : ''}:${row.externalId}:${row.externalSku}`}
                   title={row.itemName ?? row.name ?? row.externalId}
                   subtitle={row.externalSku ?? row.externalId}
-                  right={`${formatMoney(row.revenueKopecks, showKopecks)} ₽`}
+                  right={complete ? `${formatMoney(row.revenueKopecks, showKopecks)} ₽` : '—'}
                   rightHint={`${formatQty(row.qty)} шт`}
                 />
               ))}
@@ -641,7 +594,7 @@ function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
                   title={row.name || row.sku}
                   subtitle={row.sku}
                   right={`${formatQty(row.qtyPool)} шт`}
-                  rightHint="введите недостающий приход"
+                  rightHint="проверьте поступления"
                 />
               ))}
               <MoreHint
@@ -698,7 +651,7 @@ function RenderStockGaps({ instance, onConfigChange }: BlockRenderProps) {
       </div>
 
       <MatchingDialog
-        open={matchingOpen}
+        open={canEdit && matchingOpen}
         onClose={() => setMatchingOpen(false)}
         onDone={onMatchingDone}
       />
@@ -724,12 +677,12 @@ export const StockGapsBlock: BlockDef = {
   type: 'stock.gaps',
   displayName: 'Склад · Пробелы',
   description:
-    'Единый список того, что прямо сейчас тихо искажает себестоимость: продажи без сшивки и без цены закупки (с суммой выручки), позиции канала без товара, товары без себестоимости, отрицательные остатки и движения без покрытия. У каждой секции — последствие для прибыли и кнопка сопоставления. Публикует «Выручку мимо себестоимости» за период.',
+    'Оплаты покупателей Ozon до возвратов по дате начисления с неполной себестоимостью. Позиции без сопоставления, остатки без цены, отрицательные остатки и движения без покрытия.',
   category: 'tables',
   icon: AlertTriangle,
   defaultSize: { w: 6, h: 7 },
   minSize: { w: 4, h: 4 },
-  minContentSize: { w: 380, h: 180 },
+  minContentSize: { w: 280, h: 180 },
   pages: ['warehouse', '*'],
   usesPeriod: true,
   configSchema: StockGapsConfigSchema,

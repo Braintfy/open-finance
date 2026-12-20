@@ -18,7 +18,7 @@
 // postgres.js gotcha (drizzle.mdc): Date НЕЛЬЗЯ передавать в sql`${dateObj}` —
 // только ISO-строку с явным кастом (`${iso}::timestamp`).
 
-import { and, asc, desc, eq, gte, inArray, lte, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, lte, sql, type SQL } from 'drizzle-orm';
 import { db, type DB } from '@/lib/db/client';
 import {
   stockItemLinks,
@@ -41,6 +41,14 @@ import {
   type StockSettingsRow,
 } from '@/lib/db/schema/stock-ledger';
 import { moscowDateString, shiftIsoDate } from '@/lib/marketplaces/ozon/sync/perf-period';
+import { getCostOfSales } from './cost-of-sales';
+import { getOzonSales, relatedOzonSales } from '@/lib/metrics/ozon-sales-query';
+import { productKey, saleDirection, isDeliveryOnly } from '@/lib/metrics/ozon-sales';
+import { parseAmountKopecks, parseIntId } from '@/lib/marketplaces/ozon/accruals-map';
+import { ledgerIds } from './ledger-ids';
+import { lockStockLedger } from './ledger-lock';
+import { type CostCatalog, itemPrice, loadCostCatalog, linkParts } from './cost-catalog';
+import { readOzonBalances } from './external-balances';
 import { BUILTIN_STOCK_PLACES } from './places';
 
 /**
@@ -73,16 +81,6 @@ function num(value: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-function isoDaysAgo(days: number): string {
-  return new Date(Date.now() - days * 24 * 3600 * 1000).toISOString();
-}
-
-/**
- * 'YYYY-MM-DD' сегодняшнего дня по календарю МОСКВЫ — той же зоне, в которой
- * работают фильтры документов и проставляются doc_date из UI (грабля Релиза 1:
- * локальные геттеры Date дают пользователю западнее UTC документ, не попадающий
- * в свой же период, а сроку годности — «минус сутки»).
- */
 export function todayIsoDate(): string {
   return moscowDateString(new Date());
 }
@@ -180,6 +178,8 @@ export async function updateStockSettings(
   patch: StockSettingsPatch,
   client: StockDb = db,
 ): Promise<StockSettingsRow> {
+  if (client === db) return db.transaction((tx) => updateStockSettings(ctx, patch, tx));
+  await lockStockLedger(ctx, client);
   await getStockSettings(ctx, client);
   const [row] = await client
     .update(stockSettings)
@@ -220,7 +220,7 @@ export async function listStockItems(
     .from(stockItems)
     .where(and(...conds))
     .orderBy(asc(stockItems.name), asc(stockItems.sku))
-    .limit(Math.min(2000, Math.max(1, filter.limit ?? 500)))
+    .limit(Math.min(2001, Math.max(1, Math.trunc(filter.limit || 500))))
     .offset(Math.max(0, filter.offset ?? 0));
 }
 
@@ -289,7 +289,7 @@ export async function getLedgerBalances(
 ): Promise<LedgerBalanceRow[]> {
   if (itemIds && itemIds.length === 0) return [];
   const conds: SQL[] = [eq(stockMoves.tenantId, ctx.tenantId)];
-  if (itemIds) conds.push(inArray(stockMoves.itemId, itemIds));
+  if (itemIds) conds.push(ledgerIds(stockMoves.itemId, itemIds));
   const rows = await client
     .select({
       itemId: stockMoves.itemId,
@@ -319,51 +319,16 @@ export interface ExternalBalanceRow {
 }
 
 /**
- * Остатки Ozon, приведённые к БАЗОВЫМ единицам через qty_per_unit (§2.3):
- * карточка «3 банки» с остатком 4 шт — это 12 банок на складе.
- *
- * Одна строка ozon_warehouse_stocks сшивается РОВНО с одной ссылкой
- * (LATERAL + LIMIT 1, приоритет у совпадения по offer_id): иначе товар,
- * у которого сшивка есть и по offer_id, и по числовому sku, посчитался бы дважды.
+ * Состав для остатков Ozon определяется на сегодня по связке магазин и SKU.
+ * FBS служит для сравнения с собственным складом. В суммарный запас входит только внешнее FBO.
  */
 export async function getOzonExternalBalances(
   ctx: StockCtx,
   client: StockDb = db,
 ): Promise<ExternalBalanceRow[]> {
-  const rows = await client.execute<{
-    item_id: string;
-    source: string;
-    qty: string;
-    promised: string;
-  }>(sql`
-    SELECT
-      l.item_id,
-      ws.source,
-      SUM((ws.free_to_sell_amount + ws.reserved_amount) * l.qty_per_unit) AS qty,
-      SUM(ws.promised_amount * l.qty_per_unit) AS promised
-    FROM ozon_warehouse_stocks ws
-    JOIN LATERAL (
-      SELECT sl.item_id, sl.qty_per_unit
-      FROM stock_item_links sl
-      WHERE sl.tenant_id = ${ctx.tenantId}
-        AND sl.channel = 'ozon'
-        AND (sl.scope_key = ws.account_id::text OR sl.scope_key = '-')
-        AND (sl.external_id = ws.offer_id OR sl.external_sku = ws.sku)
-      ORDER BY (sl.external_id = ws.offer_id) DESC, sl.id
-      LIMIT 1
-    ) l ON TRUE
-    WHERE ws.tenant_id = ${ctx.tenantId}
-    GROUP BY l.item_id, ws.source
-  `);
-  return Array.from(rows).map((r) => ({
-    itemId: r.item_id,
-    source: r.source,
-    qty: num(r.qty),
-    promisedQty: num(r.promised),
-  }));
+  return (await readOzonBalances(ctx.tenantId, client)).balances;
 }
 
-/** Позиция канала, у которой сшивки нет — группа «Не сопоставлено» (§7 блок 1). */
 export interface UnmatchedChannelRow {
   channel: StockChannel;
   accountId: string | null;
@@ -377,90 +342,55 @@ export async function getUnmatchedOzonOffers(
   ctx: StockCtx,
   client: StockDb = db,
 ): Promise<UnmatchedChannelRow[]> {
-  const rows = await client.execute<{
-    account_id: string;
-    offer_id: string | null;
-    sku: string;
-    qty: string;
-  }>(sql`
-    SELECT
-      ws.account_id::text AS account_id,
-      ws.offer_id,
-      ws.sku,
-      SUM(ws.free_to_sell_amount + ws.reserved_amount) AS qty
-    FROM ozon_warehouse_stocks ws
-    WHERE ws.tenant_id = ${ctx.tenantId}
-      AND NOT EXISTS (
-        SELECT 1 FROM stock_item_links sl
-        WHERE sl.tenant_id = ${ctx.tenantId}
-          AND sl.channel = 'ozon'
-          AND (sl.scope_key = ws.account_id::text OR sl.scope_key = '-')
-          AND (sl.external_id = ws.offer_id OR sl.external_sku = ws.sku)
-      )
-    GROUP BY ws.account_id, ws.offer_id, ws.sku
-    ORDER BY qty DESC
-    LIMIT ${UNMATCHED_OFFERS_LIMIT}
-  `);
-  return Array.from(rows).map((r) => ({
-    channel: 'ozon' as const,
-    accountId: r.account_id,
-    externalId: r.offer_id ?? r.sku,
-    externalSku: r.sku,
-    name: null,
-    qty: num(r.qty),
-  }));
+  return (await readOzonBalances(ctx.tenantId, client)).unmatched.slice(0, UNMATCHED_OFFERS_LIMIT);
 }
 
-/**
- * Скорость продаж в БАЗОВЫХ единицах в день за последние 30 дней — вход для
- * «дней запаса». Источник — ozon_orders (заказы за вычетом отмен и возвратов),
- * приведённые к нашим товарам через сшивку и qty_per_unit.
- *
- * Почему не ozon_realization: у неё естественный ключ (account, period, sku) и
- * период закрывается раз в месяц — для «дней запаса» нужна свежая скользящая
- * скорость, а не бухгалтерский срез (в COGS периода, наоборот, пойдёт realization).
- */
+/** Sales by Moscow accrual day. Missing days do not mean zero sales. */
 export async function getSalesVelocityPerDay(
-  ctx: StockCtx,
-  client: StockDb = db,
-): Promise<Map<string, number>> {
-  const sinceIso = isoDaysAgo(VELOCITY_WINDOW_DAYS);
-  const rows = await client.execute<{ item_id: string; qty: string }>(sql`
-    WITH sold AS (
-      SELECT
-        (it->>'offerId')::text AS offer_id,
-        (it->>'sku')::text AS sku,
-        COALESCE(NULLIF(it->>'quantity', '')::numeric, 0) AS qty
-      FROM ozon_orders o
-      CROSS JOIN LATERAL jsonb_array_elements(o.items) AS it
-      WHERE o.tenant_id = ${ctx.tenantId}
-        AND o.order_created_at >= ${sinceIso}::timestamp
-        AND o.cancelled_at IS NULL
-        AND o.returned_at IS NULL
-        AND lower(o.status) NOT LIKE '%cancel%'
-        AND lower(o.status) NOT LIKE '%return%'
-    )
-    SELECT l.item_id, SUM(sold.qty * l.qty_per_unit) AS qty
-    FROM sold
-    JOIN LATERAL (
-      SELECT sl.item_id, sl.qty_per_unit
-      FROM stock_item_links sl
-      WHERE sl.tenant_id = ${ctx.tenantId}
-        AND sl.channel = 'ozon'
-        AND (sl.external_id = sold.offer_id OR sl.external_sku = sold.sku)
-      ORDER BY (sl.external_id = sold.offer_id) DESC, sl.id
-      LIMIT 1
-    ) l ON TRUE
-    GROUP BY l.item_id
-  `);
+  ctx: StockCtx, client: StockDb = db, existing?: CostCatalog,
+): Promise<Map<string, number> | null> {
+  const today = todayIsoDate();
+  const [sales, catalog] = await Promise.all([
+    getOzonSales({ tenantId: ctx.tenantId, accountId: null, fromDate: shiftIsoDate(today, -VELOCITY_WINDOW_DAYS), toDateExclusive: today }, client),
+    existing ?? loadCostCatalog(ctx.tenantId, client),
+  ]);
   const map = new Map<string, number>();
-  for (const r of Array.from(rows)) {
-    map.set(r.item_id, num(r.qty) / VELOCITY_WINDOW_DAYS);
+  if (sales.coverage.days !== VELOCITY_WINDOW_DAYS || sales.coverage.rejected) return null;
+  for (const link of catalog.links.values()) {
+    for (const part of linkParts(link, today)) map.set(part.itemId, 0);
   }
+  const reverseKey = (l: typeof sales.lines[number]) => JSON.stringify([l.account, l.posting, l.sku]);
+  const corrections = sales.lines.flatMap((l) => {
+    const n = parseAmountKopecks(l.amount);
+    return l.posting && n != null && saleDirection(l, n) === 'reversal'
+      ? [{ account: l.account, posting: l.posting }] : [];
+  });
+  const dates = new Map<string, string>();
+  for (const l of await relatedOzonSales(ctx.tenantId, client, corrections)) {
+    const n = parseAmountKopecks(l.amount);
+    if (isDeliveryOnly(l) || n == null || saleDirection(l, n) !== 'sale') continue;
+    const key = reverseKey(l);
+    dates.set(key, !dates.has(key) || dates.get(key) === l.day ? l.day : '');
+  }
+  for (const line of sales.lines) {
+    if (!line.sku || isDeliveryOnly(line)) continue;
+    const price = parseAmountKopecks(line.amount);
+    const qty = parseIntId(line.quantity, 1);
+    const sign = price === null ? null : saleDirection(line, price);
+    if (!sign || !qty || sign === 'return') continue;
+    const link = catalog.bySku.get(productKey(line.account, line.sku));
+    const day = sign === 'sale' ? line.day : dates.get(reverseKey(line));
+    if (!day || day > line.day) return null;
+    const parts = linkParts(link, day);
+    if (!parts.length) return null;
+    for (const part of parts) {
+      map.set(part.itemId, (map.get(part.itemId) ?? 0) + (sign === 'sale' ? qty : -qty) * part.qty);
+    }
+  }
+  for (const [id, qty] of map) map.set(id, Math.max(0, qty) / VELOCITY_WINDOW_DAYS);
   return map;
 }
 
-/** Строка блока stock.balances: товар × места. */
 export interface StockBalanceRow {
   itemId: string;
   sku: string;
@@ -490,16 +420,19 @@ export interface StockBalanceRow {
   /** Базис оценки: gross | net | mixed (§12.2). */
   costBasis: string;
   /** Продаж в базовых единицах в день (30-дневное окно). */
-  salesPerDay: number;
+  salesPerDay: number | null;
   /** Дней запаса; null — продаж нет или скорость неизвестна. */
   daysOfSupply: number | null;
   /** Заканчивается: ИТОГО <= min_qty (при min_qty > 0). */
   isLow: boolean;
   /** Себестоимость неизвестна — товар попадает в карантин (§1.10). */
   noCost: boolean;
+  knownUnitCost: boolean;
 }
 
 export interface StockBalancesResult {
+  velocityKnown: boolean;
+  truncated: boolean;
   places: StockPlace[];
   rows: StockBalanceRow[];
   unmatched: UnmatchedChannelRow[];
@@ -539,7 +472,9 @@ export async function getStockBalances(
   filter: BalancesFilter = {},
   client: StockDb = db,
 ): Promise<StockBalancesResult> {
-  const [places, items, external, unmatched, velocity] = await Promise.all([
+  const limit = Math.min(2000, Math.max(1, Math.trunc(filter.limit || 1000)));
+  const catalog = await loadCostCatalog(ctx.tenantId, client);
+  const [places, allItems, snapshot, velocity] = await Promise.all([
     listStockPlaces(ctx, client),
     listStockItems(
       ctx,
@@ -547,15 +482,17 @@ export async function getStockBalances(
         search: filter.search,
         brand: filter.brand,
         includeInactive: filter.includeInactive,
-        limit: filter.limit ?? 1000,
+        limit: limit + 1,
       },
       client,
     ),
-    getOzonExternalBalances(ctx, client),
-    getUnmatchedOzonOffers(ctx, client),
-    getSalesVelocityPerDay(ctx, client),
+    readOzonBalances(ctx.tenantId, client, catalog),
+    getSalesVelocityPerDay(ctx, client, catalog),
   ]);
-
+  const items = allItems.slice(0, limit);
+  const { balances: external } = snapshot;
+  const unmatched = snapshot.unmatched.slice(0, UNMATCHED_OFFERS_LIMIT);
+  const truncated = allItems.length > limit || snapshot.unmatched.length > unmatched.length;
   const itemIds = items.map((i) => i.id);
   const ledger = await getLedgerBalances(ctx, itemIds, client);
 
@@ -588,16 +525,17 @@ export async function getStockBalances(
     let promisedQty = 0;
     for (const e of externalByItem.get(item.id) ?? []) {
       byExternal[e.source] = (byExternal[e.source] ?? 0) + e.qty;
-      externalQty += e.qty;
-      promisedQty += e.promisedQty;
+      if (e.source === 'FBO') {
+        externalQty += e.qty;
+        promisedQty += e.promisedQty;
+      }
     }
 
     const totalQty = ledgerQty + externalQty;
-    const isOverride = item.costOverrideKopecks != null;
-    const unitCost = isOverride
-      ? (item.costOverrideKopecks as number)
-      : item.avgCostKopecks;
-    const salesPerDay = velocity.get(item.id) ?? 0;
+    const price = itemPrice(catalog.items.get(item.id), todayIsoDate());
+    const isOverride = price != null && !price.estimated;
+    const unitCost = price?.kopecks ?? 0;
+    const salesPerDay = velocity?.get(item.id) ?? null;
 
     const row: StockBalanceRow = {
       itemId: item.id,
@@ -618,11 +556,12 @@ export async function getStockBalances(
       // Ozon (§10 риск 2: это текущая средняя, а не средняя на момент отгрузки).
       totalValueKopecks: unitCost * totalQty,
       ledgerValueKopecks: ledgerValue,
-      costBasis: item.costBasisMixed ? 'mixed' : item.costBasis,
+      costBasis: price?.basis ?? (item.costBasisMixed ? 'mixed' : item.costBasis),
       salesPerDay,
-      daysOfSupply: salesPerDay > 0 ? Math.round(totalQty / salesPerDay) : null,
+      daysOfSupply: salesPerDay !== null && salesPerDay > 0 ? Math.round(totalQty / salesPerDay) : null,
       isLow: item.minQty > 0 && totalQty <= item.minQty,
-      noCost: unitCost <= 0 && totalQty !== 0,
+      knownUnitCost: price !== null && price.basis !== 'mixed',
+      noCost: (price === null || price.basis === 'mixed') && totalQty !== 0,
     };
     if (filter.onlyLow && !row.isLow) continue;
     if (filter.hideZero && totalQty === 0) continue;
@@ -652,7 +591,7 @@ export async function getStockBalances(
     },
   );
 
-  return { places, rows, unmatched, totals };
+  return { places, rows, unmatched, totals, truncated, velocityKnown: velocity !== null };
 }
 
 /** «Что заканчивается» — товары, где ИТОГО опустился до min_qty (§7 блок 1). */
@@ -688,6 +627,7 @@ export interface DocsFilter {
 }
 
 export interface StockDocListRow {
+  source: string;
   id: string;
   kind: StockDocKind;
   status: StockDocStatus;
@@ -701,6 +641,7 @@ export interface StockDocListRow {
   costBasis: string;
   linesCount: number;
   qtyTotal: number;
+  movementKopecks: number | null;
   reversesDocId: string | null;
   comment: string | null;
   postedAt: string | null;
@@ -735,6 +676,7 @@ export async function listStockDocs(
   const rows = await client
     .select({
       id: stockDocs.id,
+      source: stockDocs.source,
       kind: stockDocs.kind,
       status: stockDocs.status,
       number: stockDocs.number,
@@ -752,28 +694,33 @@ export async function listStockDocs(
       // (security.mdc). Утечки тут нет и без него — внешний запрос уже скоуплен,
       // а doc_id это PK, — но правило не знает исключений «здесь и так видно»:
       // именно так подзапрос переживает копипаст в место без внешнего скоупа.
-      linesCount: sql<string>`(SELECT count(*) FROM ${stockDocLines} dl WHERE dl.tenant_id = ${ctx.tenantId} AND dl.doc_id = ${stockDocs.id})`,
-      qtyTotal: sql<string>`(SELECT coalesce(sum(dl.qty), 0) FROM ${stockDocLines} dl WHERE dl.tenant_id = ${ctx.tenantId} AND dl.doc_id = ${stockDocs.id})`,
+      // Drizzle removes the table qualifier from interpolated columns in a
+      // single-table select. An unqualified id here would resolve to dl.id.
+      linesCount: sql<string>`(SELECT count(*) FROM ${stockDocLines} dl
+        WHERE dl.tenant_id=${ctx.tenantId} AND dl.doc_id=coalesce(stock_docs.reverses_doc_id,stock_docs.id))`,
+      qtyTotal: sql<string>`(SELECT coalesce(sum(dl.qty),0) FROM ${stockDocLines} dl
+        WHERE dl.tenant_id=${ctx.tenantId} AND dl.doc_id=coalesce(stock_docs.reverses_doc_id,stock_docs.id)
+          AND (stock_docs.kind<>'regrade' OR dl.direction='out'))`,
+      movementKopecks: sql<string | null>`CASE
+        WHEN stock_docs.kind IN ('transfer','accept','writeoff','adjust','sale') AND stock_docs.status<>'draft' THEN
+          (SELECT sum(CASE WHEN stock_docs.kind='adjust' THEN sm.value_delta_kopecks
+              WHEN stock_docs.reverses_doc_id IS NULL THEN greatest(0,-sm.value_delta_kopecks)
+              ELSE -greatest(0,sm.value_delta_kopecks) END)
+            FROM ${stockMoves} sm WHERE sm.tenant_id=${ctx.tenantId} AND sm.doc_id=stock_docs.id)
+        END`,
     })
     .from(stockDocs)
     .where(and(...conds))
-    .orderBy(desc(stockDocs.docDate), desc(stockDocs.createdAt))
+    .orderBy(desc(stockDocs.docDate), desc(stockDocs.createdAt), desc(stockDocs.id))
     .limit(Math.min(500, Math.max(1, filter.limit ?? 100)))
     .offset(Math.max(0, filter.offset ?? 0));
 
-  // «Закуплено за период» — только проведённые приходные документы.
-  // Сторно (status='void' у оригинала + отдельный сторно-документ) из суммы
-  // выпадает автоматически: у сторно-документа total_kopecks отрицательный.
-  //
-  // Возвраты ИМПОРТА продаж (WB/ЯМ) исключены сознательно: их стоимость взята
-  // по текущей средней, ничего при этом не закупалось, и «Закуплено за период»
-  // росло бы на каждый возврат покупателя. Ручной return_in остаётся в сумме —
-  // там речь про реальный приход на склад.
+  // Закупки не включают возвраты, начальные остатки и документы сторно.
   const purchaseConds: SQL[] = [
     eq(stockDocs.tenantId, ctx.tenantId),
     eq(stockDocs.status, 'posted'),
-    inArray(stockDocs.kind, ['purchase', 'opening', 'return_in']),
-    sql`NOT (${stockDocs.kind} = 'return_in' AND ${stockDocs.source} LIKE 'import:%')`,
+    eq(stockDocs.kind, 'purchase'),
+    sql`${stockDocs.reversesDocId} IS NULL`,
   ];
   if (filter.from) purchaseConds.push(gte(stockDocs.docDate, filter.from));
   if (filter.to) purchaseConds.push(lte(stockDocs.docDate, filter.to));
@@ -797,7 +744,7 @@ export async function listStockDocs(
     .select({
       loss: sql<string>`coalesce(-sum(${stockMoves.valueDeltaKopecks}) FILTER (WHERE ${stockMoves.kind} = 'writeoff'), 0)`,
       shortage: sql<string>`coalesce(-sum(${stockMoves.valueDeltaKopecks}) FILTER (WHERE ${stockMoves.reason} = 'mp_shortage'), 0)`,
-      cogs: sql<string>`coalesce(-sum(${stockMoves.valueDeltaKopecks}) FILTER (WHERE ${stockMoves.kind} = 'sale'), 0)`,
+      cogs: sql<string>`coalesce(-sum(${stockMoves.valueDeltaKopecks}) FILTER (WHERE ${stockMoves.kind} = 'sale' OR (${stockMoves.kind} = 'return_in' AND ${stockMoves.returnOfMoveId} IS NOT NULL)), 0)`,
     })
     .from(stockMoves)
     .where(and(...moveConds));
@@ -805,6 +752,7 @@ export async function listStockDocs(
   return {
     rows: rows.map((r) => ({
       id: r.id,
+      source: r.source,
       kind: r.kind,
       status: r.status,
       number: r.number,
@@ -817,6 +765,7 @@ export async function listStockDocs(
       costBasis: r.costBasis,
       linesCount: num(r.linesCount),
       qtyTotal: num(r.qtyTotal),
+      movementKopecks: r.movementKopecks == null ? null : num(r.movementKopecks),
       reversesDocId: r.reversesDocId,
       comment: r.comment,
       postedAt: r.postedAt ? r.postedAt.toISOString() : null,
@@ -891,7 +840,7 @@ export async function getStockDoc(
       comment: stockDocLines.comment,
     })
     .from(stockDocLines)
-    .innerJoin(stockItems, eq(stockItems.id, stockDocLines.itemId))
+    .innerJoin(stockItems, and(eq(stockItems.tenantId, stockDocLines.tenantId), eq(stockItems.id, stockDocLines.itemId)))
     .where(
       and(eq(stockDocLines.tenantId, ctx.tenantId), eq(stockDocLines.docId, docId)),
     )
@@ -1058,19 +1007,16 @@ export interface ExpiringBatchRow {
   /** Дней до срока по календарю Москвы; отрицательное — уже просрочено. */
   daysLeft: number;
   qtyLeft: number;
-  /**
-   * ТЕКУЩАЯ себестоимость единицы товара (override, иначе скользящая средняя
-   * пула) — именно по ней спишется партия, если протухнет (§4.4), и именно ею
-   * оценивает остаток блок «Склад · Остатки».
-   */
+  /** Current ledger average. Manual analytics prices do not revalue physical stock. */
   unitCostKopecks: number;
+  noCost: boolean;
   /**
    * Витринная цена прихода САМОЙ партии — `round(value_in/qty_in)`. Держится
    * рядом справочно («по какой цене брали»), в оценке НЕ участвует: схема
    * помечает это поле «для оценки не используется» (§2.6).
    */
   batchUnitCostKopecks: number;
-  /** qty_left × текущая себестоимость — сколько денег на кону. */
+  /** Rounded proportional value from the current ledger pool. */
   valueKopecks: number;
   isEstimated: boolean;
   status: ExpiryStatus;
@@ -1083,7 +1029,7 @@ export interface ExpiryResult {
   totalCount: number;
   /** rows короче реального списка: цифры в totals всё равно полные. */
   truncated: boolean;
-  /** Порядок списания штук из партий (§2.8) — от него зависит, что заберёт FEFO. */
+  /** Порядок распределения при обычном списании. Для выбранной партии действует явная привязка. */
   lotPolicy: StockSettingsRow['lotPolicy'];
   totals: {
     /** Деньги в партиях, попавших в горизонт. ВКЛЮЧАЕТ просрочку. */
@@ -1093,11 +1039,7 @@ export interface ExpiryResult {
     criticalCount: number;
     soonCount: number;
     qtyLeft: number;
-    /**
-     * Партий, у товара которых себестоимость неизвестна (нет override и
-     * avg = 0). Их вклад в «деньги под риском» — ноль, и это НЕ «бесплатно»
-     * (§1.10): цифру надо показывать рядом с суммой, иначе сумма врёт вниз.
-     */
+    /** Excludes undefined values due to mixed basis or an insufficient pool. Explicit free lots are valid. */
     noCostCount: number;
   };
 }
@@ -1127,12 +1069,7 @@ export interface ExpiryFilter {
  * при `ORDER BY expires_at ASC` вытесняет всё остальное за лимит. Тот же приём,
  * что у listStockDocs с потерями и COGS.
  *
- * ОЦЕНКА — ПО ТЕКУЩЕЙ СЕБЕСТОИМОСТИ ТОВАРА (override, иначе скользящая
- * средняя), а не по `stock_batches.unit_cost_kopecks`: то поле схема прямо
- * помечает «витринное, для оценки не используется» (§2.6), а списание партии
- * забирает долю ОСТАТОЧНОЙ стоимости пула (§4.4). Побочный эффект правильный:
- * сумма блока сходится с «Деньги в товаре» в stock.balances, который считает
- * ровно так же.
+ * Value each batch at the amount that a full write-off would remove from the pool.
  */
 export async function getExpiringBatches(
   ctx: StockCtx,
@@ -1160,8 +1097,10 @@ export async function getExpiringBatches(
     lte(stockBatches.expiresAt, horizonDate),
   );
 
-  /** Текущая себестоимость единицы: override важнее средней (как в balances). */
-  const unitCostSql = sql<string>`coalesce(${stockItems.costOverrideKopecks}, ${stockItems.avgCostKopecks}, 0)`;
+  const known = sql`NOT ${stockItems.costBasisMixed} AND ${stockItems.qtyPool} >= ${stockBatches.qtyLeft}`;
+  const unitCostSql = sql<string | null>`CASE WHEN ${known} THEN ${stockItems.avgCostKopecks} END`;
+  const lotCostSql = sql<string | null>`CASE WHEN ${known}
+    THEN round(${stockItems.valuePoolKopecks}::numeric * ${stockBatches.qtyLeft} / nullif(${stockItems.qtyPool},0)) END`;
 
   const [rows, aggRows, settings] = await Promise.all([
     client
@@ -1179,10 +1118,11 @@ export async function getExpiringBatches(
         qtyLeft: stockBatches.qtyLeft,
         batchUnitCostKopecks: stockBatches.unitCostKopecks,
         unitCostKopecks: unitCostSql,
+        amount: lotCostSql,
         isEstimated: stockBatches.isEstimated,
       })
       .from(stockBatches)
-      .innerJoin(stockItems, eq(stockItems.id, stockBatches.itemId))
+      .innerJoin(stockItems, and(eq(stockItems.tenantId, stockBatches.tenantId), eq(stockItems.id, stockBatches.itemId)))
       .where(conds)
       .orderBy(asc(stockBatches.expiresAt), asc(stockItems.name))
       .limit(limit),
@@ -1190,15 +1130,15 @@ export async function getExpiringBatches(
       .select({
         totalCount: sql<string>`count(*)`,
         qtyLeft: sql<string>`coalesce(sum(${stockBatches.qtyLeft}), 0)`,
-        value: sql<string>`coalesce(sum(${stockBatches.qtyLeft} * ${unitCostSql}), 0)`,
-        expiredValue: sql<string>`coalesce(sum(${stockBatches.qtyLeft} * ${unitCostSql}) FILTER (WHERE ${stockBatches.expiresAt} < ${today}), 0)`,
+        value: sql<string>`coalesce(sum(${lotCostSql}), 0)`,
+        expiredValue: sql<string>`coalesce(sum(${lotCostSql}) FILTER (WHERE ${stockBatches.expiresAt} < ${today}), 0)`,
         expiredCount: sql<string>`count(*) FILTER (WHERE ${stockBatches.expiresAt} < ${today})`,
         criticalCount: sql<string>`count(*) FILTER (WHERE ${stockBatches.expiresAt} >= ${today} AND ${stockBatches.expiresAt} <= ${criticalDate})`,
         soonCount: sql<string>`count(*) FILTER (WHERE ${stockBatches.expiresAt} > ${criticalDate})`,
-        noCostCount: sql<string>`count(*) FILTER (WHERE ${unitCostSql} <= 0)`,
+        noCostCount: sql<string>`count(*) FILTER (WHERE ${unitCostSql} IS NULL)`,
       })
       .from(stockBatches)
-      .innerJoin(stockItems, eq(stockItems.id, stockBatches.itemId))
+      .innerJoin(stockItems, and(eq(stockItems.tenantId, stockBatches.tenantId), eq(stockItems.id, stockBatches.itemId)))
       .where(conds),
     getStockSettings(ctx, client),
   ]);
@@ -1221,8 +1161,9 @@ export async function getExpiringBatches(
       daysLeft,
       qtyLeft: r.qtyLeft,
       unitCostKopecks: unitCost,
+      noCost: r.unitCostKopecks == null,
       batchUnitCostKopecks: num(r.batchUnitCostKopecks),
-      valueKopecks: unitCost * r.qtyLeft,
+      valueKopecks: num(r.amount),
       isEstimated: r.isEstimated,
       status:
         daysLeft < 0
@@ -1279,9 +1220,10 @@ export interface QuarantineSaleRow {
 }
 
 export interface StockQuarantine {
+  salesComplete: boolean;
   /** Продажи по позициям, у которых нет сшивки товар ↔ SKU канала (усечено). */
   unlinkedSales: QuarantineSaleRow[];
-  /** Продажи сшитых товаров, у которых себестоимость неизвестна (0 и нет override). */
+  /** Товары с неполной стоимостью на дату операции. */
   salesWithoutCost: QuarantineSaleRow[];
   /** Отрицательные остатки (allow_negative=true — это не ошибка, но требует внимания). */
   negativePools: Array<{ itemId: string; sku: string; name: string; qtyPool: number }>;
@@ -1322,111 +1264,40 @@ export async function getStockQuarantine(
   period: { from: string; to: string },
   client: StockDb = db,
 ): Promise<StockQuarantine> {
-  const fromIso = `${period.from}T00:00:00.000Z`;
-  const toIso = `${period.to}T23:59:59.999Z`;
+  return (await readQuarantine(ctx, period, client)).quarantine;
+}
 
-  // Витрина (LIMIT) и ИТОГИ считаются одним проходом: `grouped` — общий CTE, из
-  // него отдельно берётся топ-500 строк и отдельно агрегат по ВСЕМУ набору,
-  // приклеенный к каждой строке через CROSS JOIN. Так «Выручка мимо
-  // себестоимости» перестала зависеть от лимита витрины (регресс ревью Р2:
-  // сумма считалась reduce'ом по усечённому списку и молча занижалась).
-  // Пустой набор даёт ноль строк — и итоги там честно нулевые.
-  const salesRows = await client.execute<{
-    offer_id: string | null;
-    sku: string | null;
-    name: string | null;
-    qty: string;
-    revenue: string;
-    item_id: string | null;
-    item_name: string | null;
-    unit_cost: string | null;
-    unlinked_count: string;
-    unlinked_revenue: string;
-    without_cost_count: string;
-    without_cost_revenue: string;
-  }>(sql`
-    WITH sold AS (
-      SELECT
-        (it->>'offerId')::text AS offer_id,
-        (it->>'sku')::text AS sku,
-        (it->>'name')::text AS name,
-        COALESCE(NULLIF(it->>'quantity', '')::numeric, 0) AS qty,
-        COALESCE(NULLIF(it->>'price', '')::numeric, 0) AS price_rub
-      FROM ozon_orders o
-      CROSS JOIN LATERAL jsonb_array_elements(o.items) AS it
-      WHERE o.tenant_id = ${ctx.tenantId}
-        AND o.order_created_at >= ${fromIso}::timestamp
-        AND o.order_created_at <= ${toIso}::timestamp
-        AND o.cancelled_at IS NULL
-        AND o.returned_at IS NULL
-        AND lower(o.status) NOT LIKE '%cancel%'
-        AND lower(o.status) NOT LIKE '%return%'
-    ),
-    grouped AS (
-      SELECT
-        sold.offer_id,
-        sold.sku,
-        max(sold.name) AS name,
-        SUM(sold.qty) AS qty,
-        ROUND(SUM(sold.qty * sold.price_rub) * 100) AS revenue,
-        max(si.id::text) AS item_id,
-        max(si.name) AS item_name,
-        max(COALESCE(si.cost_override_kopecks, si.avg_cost_kopecks)) AS unit_cost
-      FROM sold
-      LEFT JOIN LATERAL (
-        SELECT sl.item_id
-        FROM stock_item_links sl
-        WHERE sl.tenant_id = ${ctx.tenantId}
-          AND sl.channel = 'ozon'
-          AND (sl.external_id = sold.offer_id OR sl.external_sku = sold.sku)
-        ORDER BY (sl.external_id = sold.offer_id) DESC, sl.id
-        LIMIT 1
-      ) l ON TRUE
-      LEFT JOIN stock_items si
-        ON si.id = l.item_id AND si.tenant_id = ${ctx.tenantId}
-      GROUP BY sold.offer_id, sold.sku
-    ),
-    tot AS (
-      SELECT
-        count(*) FILTER (WHERE item_id IS NULL) AS unlinked_count,
-        COALESCE(sum(revenue) FILTER (WHERE item_id IS NULL), 0) AS unlinked_revenue,
-        count(*) FILTER (WHERE item_id IS NOT NULL AND COALESCE(unit_cost, 0) <= 0)
-          AS without_cost_count,
-        COALESCE(
-          sum(revenue) FILTER (WHERE item_id IS NOT NULL AND COALESCE(unit_cost, 0) <= 0),
-          0
-        ) AS without_cost_revenue
-      FROM grouped
-    )
-    SELECT g.*, t.*
-    FROM (SELECT * FROM grouped ORDER BY revenue DESC LIMIT 500) g
-    CROSS JOIN tot t
-  `);
-
-  const unlinkedSales: QuarantineSaleRow[] = [];
-  const salesWithoutCost: QuarantineSaleRow[] = [];
-  const salesArray = Array.from(salesRows);
-  for (const r of salesArray) {
-    const row: QuarantineSaleRow = {
-      externalId: r.offer_id ?? r.sku ?? '',
-      externalSku: r.sku,
-      name: r.name,
-      qty: num(r.qty),
-      revenueKopecks: num(r.revenue),
-      itemId: r.item_id,
-      itemName: r.item_name,
-    };
-    if (!r.item_id) unlinkedSales.push(row);
-    else if (num(r.unit_cost) <= 0) salesWithoutCost.push(row);
+async function readQuarantine(
+  ctx: StockCtx,
+  period: { from: string; to: string },
+  client: StockDb,
+): Promise<{ quarantine: StockQuarantine; catalog: CostCatalog }> {
+  const sales = await getOzonSales({
+    tenantId: ctx.tenantId, accountId: null, fromDate: period.from, toDateExclusive: shiftIsoDate(period.to, 1),
+  }, client);
+  const { byProduct, catalog } = await getCostOfSales(ctx.tenantId, sales, client);
+  const salesComplete = sales.coverage.days === sales.coverage.requested && !sales.coverage.rejected;
+  const unlinked: QuarantineSaleRow[] = [];
+  const unpriced: QuarantineSaleRow[] = [];
+  for (const [key, cost] of byProduct) {
+    if (cost.net !== null) continue;
+    const sale = sales.byProduct.get(key);
+    const link = catalog.bySku.get(key);
+    const ambiguous = !link || link.ambiguous || cost.unlinked;
+    const item = !ambiguous && link ? catalog.items.get(link.itemId) : undefined;
+    const sku = key.slice(key.indexOf(':') + 1);
+    (ambiguous ? unlinked : unpriced).push({
+      externalId: ambiguous ? sku : link?.offer || sku, externalSku: sku, name: link?.name ?? null,
+      qty: cost.mixed ? sale?.units ?? 0 : cost.missingQty,
+      revenueKopecks: cost.mixed ? sale?.gross ?? 0 : cost.missingGross,
+      itemId: item?.id ?? null, itemName: item?.name ?? null,
+    });
   }
-  // Итоги приклеены к каждой строке (CROSS JOIN) — берём с первой; пустой
-  // набор строк означает пустой карантин, и нули здесь не «потерянные данные».
-  const salesAgg = salesArray[0];
-  const unlinkedCount = num(salesAgg?.unlinked_count);
-  const withoutCostCount = num(salesAgg?.without_cost_count);
-
-  // Счётчики отдельным агрегатом по тому же WHERE: length усечённого списка —
-  // это «сколько влезло на витрину», а не «сколько есть».
+  const first = (rows: QuarantineSaleRow[]) => rows.sort((a, b) => b.revenueKopecks - a.revenueKopecks).slice(0, 200);
+  const unlinkedSales = first(unlinked);
+  const salesWithoutCost = first(unpriced);
+  const unlinkedCount = unlinked.length;
+  const withoutCostCount = unpriced.length;
   const [negativeRows, negativeAgg, uncoveredRows, uncoveredAgg] = await Promise.all([
     client
       .select({
@@ -1453,7 +1324,7 @@ export async function getStockQuarantine(
         uncoveredQty: stockMoves.uncoveredQty,
       })
       .from(stockMoves)
-      .innerJoin(stockItems, eq(stockItems.id, stockMoves.itemId))
+      .innerJoin(stockItems, and(eq(stockItems.tenantId, stockMoves.tenantId), eq(stockItems.id, stockMoves.itemId)))
       .where(
         and(
           eq(stockMoves.tenantId, ctx.tenantId),
@@ -1483,14 +1354,15 @@ export async function getStockQuarantine(
   const negativeCount = num(negativeAgg[0]?.count);
   const uncoveredCount = num(uncoveredAgg[0]?.count);
 
-  return {
+  const quarantine = {
+    salesComplete,
     unlinkedSales,
     salesWithoutCost,
     negativePools: negativeRows,
     uncoveredMoves: uncoveredRows,
     totals: {
-      unlinkedRevenueKopecks: num(salesAgg?.unlinked_revenue),
-      withoutCostRevenueKopecks: num(salesAgg?.without_cost_revenue),
+      unlinkedRevenueKopecks: unlinked.reduce((n, r) => n + r.revenueKopecks, 0),
+      withoutCostRevenueKopecks: unpriced.reduce((n, r) => n + r.revenueKopecks, 0),
       unlinkedCount,
       withoutCostCount,
       negativeCount,
@@ -1505,6 +1377,7 @@ export async function getStockQuarantine(
       uncovered: uncoveredRows.length < uncoveredCount,
     },
   };
+  return { quarantine, catalog };
 }
 
 // ---------------------------------------------------------------------------
@@ -1520,6 +1393,7 @@ export interface StockGapItemRow {
 }
 
 export interface StockGapsResult {
+  salesComplete: boolean;
   period: { from: string; to: string };
   /** Продажи по позициям канала без сшивки — с суммой выручки (§1.10). */
   unlinkedSales: QuarantineSaleRow[];
@@ -1581,53 +1455,33 @@ export async function getStockGaps(
 ): Promise<StockGapsResult> {
   // Условие «товар с остатком, но без себестоимости» — ОДНО на витрину и на
   // счётчик: разъехавшись, они дали бы «в списке 200, в бейдже 173».
-  const noCostConds = and(
-    eq(stockItems.tenantId, ctx.tenantId),
-    eq(stockItems.isActive, true),
-    sql`${stockItems.costOverrideKopecks} is null`,
-    sql`${stockItems.avgCostKopecks} <= 0`,
-    sql`${stockItems.qtyPool} <> 0`,
-  );
-
-  const [quarantine, unmatched, noCostRows, noCostAgg, reconRows] = await Promise.all([
-    getStockQuarantine(ctx, period, client),
-    getUnmatchedOzonOffers(ctx, client),
-    client
-      .select({
-        itemId: stockItems.id,
-        sku: stockItems.sku,
-        name: stockItems.name,
-        qtyPool: stockItems.qtyPool,
-      })
-      .from(stockItems)
-      .where(noCostConds)
-      .orderBy(desc(stockItems.qtyPool))
-      .limit(NO_COST_ITEMS_LIMIT),
-    client.select({ count: sql<string>`count(*)` }).from(stockItems).where(noCostConds),
-    client
-      .select({ count: sql<string>`count(*)` })
-      .from(stockRecon)
+  const [{ quarantine, catalog }, reconRows] = await Promise.all([
+    readQuarantine(ctx, period, client),
+    client.select({ count: sql<string>`count(*)` }).from(stockRecon)
       .where(and(eq(stockRecon.tenantId, ctx.tenantId), eq(stockRecon.status, 'open'))),
   ]);
-
-  const itemsWithoutCost: StockGapItemRow[] = noCostRows.map((r) => ({
-    itemId: r.itemId,
-    sku: r.sku,
-    name: r.name,
-    qtyPool: r.qtyPool,
-    totalQty: r.qtyPool,
-  }));
-
+  const snapshot = await readOzonBalances(ctx.tenantId, client, catalog);
+  const today = todayIsoDate();
+  const rows = [...catalog.items.values()].filter((item) => {
+    const price = itemPrice(item, today);
+    return item.active && (!price || price.basis === 'mixed');
+  }).map(({ id, sku, name, qtyPool }) => ({ itemId: id, sku, name, qtyPool: Number(qtyPool) }));
+  const unmatched = snapshot.unmatched.slice(0, UNMATCHED_OFFERS_LIMIT);
+  const fbo = new Map(snapshot.balances.filter((b) => b.source === 'FBO').map((b) => [b.itemId, b.qty]));
+  const missing = rows.map((r) => ({ ...r, totalQty: r.qtyPool + (fbo.get(r.itemId) ?? 0) }))
+    .filter((r) => r.totalQty !== 0 || r.qtyPool !== 0).sort((a, b) => b.totalQty - a.totalQty);
+  const itemsWithoutCost = missing.slice(0, NO_COST_ITEMS_LIMIT);
   const unlinkedRevenueKopecks = quarantine.totals.unlinkedRevenueKopecks;
   const withoutCostRevenueKopecks = quarantine.totals.withoutCostRevenueKopecks;
-  const noCostItemsCount = num(noCostAgg[0]?.count);
+  const noCostItemsCount = missing.length;
   // Позиции канала без сшивки приходят одним списком с жёстким LIMIT внутри
   // getUnmatchedOzonOffers: отдельного счётчика у него нет, поэтому «упёрлись в
   // потолок» определяется по длине — честнее, чем молча показать ровный лимит.
-  const unmatchedCount = unmatched.length;
+  const unmatchedCount = snapshot.unmatched.length;
 
   return {
     period,
+    salesComplete: quarantine.salesComplete,
     unlinkedSales: quarantine.unlinkedSales,
     salesWithoutCost: quarantine.salesWithoutCost,
     unmatched,
@@ -1656,7 +1510,7 @@ export async function getStockGaps(
     },
     truncated: {
       sales: quarantine.truncated.sales,
-      unmatched: unmatched.length >= UNMATCHED_OFFERS_LIMIT,
+      unmatched: unmatched.length < unmatchedCount,
       noCostItems: itemsWithoutCost.length < noCostItemsCount,
       negative: quarantine.truncated.negative,
       uncovered: quarantine.truncated.uncovered,

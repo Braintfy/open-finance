@@ -13,15 +13,18 @@ export function ozonReference(name: string, currentPage?: string | null) {
 }
 
 export function liveOnly(name: string, currentPage?: string | null) {
+  if (name.startsWith('__virtual:')) return false;
   // Older UUID links contain no type information. A missing publisher cannot
   // establish the account or period to which the persisted number belonged.
   const id = name.slice(name.indexOf(':') + 1).split('.')[0];
-  return ozonReference(name, currentPage) || /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id);
+  return ozonReference(name, currentPage) || /(?:^|-)(?:stock|cashflow)(?:-|$)/i.test(id) ||
+    /^(?:default|dash)-(?:income|expense|balance|list|unit-my-store)$/.test(id) ||
+    /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id);
 }
 
-/** Ozon links persist a key and a unit. Their value must come from the selected reporting period. */
+/** Live financial links persist a key and a unit. Amounts must come from the selected reporting period. */
 export function linkSnapshot(ref: string, block: SourceBlock, field: SourceField, page?: string | null) {
-  return liveOnly(ref, page) || block.category === 'Аналитика Ozon' ? null : field.value;
+  return liveOnly(ref, page) || block.category === 'Аналитика Ozon' || ['Склад', 'Кэшфлоу', 'KPI', 'Юнит-экономика'].includes(block.category) ? null : field.value;
 }
 
 export function formulaValues(
@@ -210,4 +213,24 @@ export function bindFormula(
     return number < 0 ? '(' + number + ')' : String(number);
   });
   return { expression, missing, money };
+}
+
+/** A live binding or a formula takes precedence over the saved manual input. */
+export function configuredInput(row: Record<string, unknown>, key: string, bucket: 'inputs' | 'values' = 'inputs') {
+  const bindings = row?.bindings as Record<string, { mode?: string }> | undefined;
+  if (bindings?.[key]?.mode === 'block_ref') return null;
+  const input = (row?.[bucket] as Record<string, unknown> | undefined)?.[key];
+  if (typeof input !== 'number' && (typeof input !== 'string' || !input.trim())) return null;
+  const n = Number(input);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function configuredStockTotal(rows: Array<Record<string, unknown>>, bucket: 'inputs' | 'values') {
+  let sum = 0;
+  for (const row of rows) {
+    const qty = configuredInput(row, 'stock', bucket);
+    if (qty === null || !Number.isSafeInteger(sum + qty)) return null;
+    sum += qty;
+  }
+  return sum;
 }

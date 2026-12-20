@@ -197,7 +197,7 @@ function SettingsForm({ config, onChange }: BlockSettingsFormProps) {
   const patch = (updates: Partial<OzonKpiBlockConfig>) => onChange({ ...parsed, ...updates });
   return (
     <div className="space-y-4">
-      <OzonAccountSelector value={parsed.accountId} onChange={(accountId) => patch({ accountId })} showPerfStatus />
+      <OzonAccountSelector aggregate value={parsed.accountId} onChange={(accountId) => patch({ accountId })} showPerfStatus />
       <PeriodSettings config={parsed} preset="7d" patch={patch} />
       <div className="space-y-1.5">
         <Label className="text-xs text-muted-foreground">Сравнение</Label>

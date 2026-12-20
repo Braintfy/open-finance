@@ -101,8 +101,13 @@ export async function DELETE(_req: Request, ctx: RouteCtx) {
     await deleteAccount({ tenantId: t.ctx.tenantId, id });
     return NextResponse.json({ ok: true });
   } catch (e) {
-    const err = e as {code?:string;cause?:{code?:string}};
-    if ((err?.cause?.code ?? err?.code) === '23503') {
+    type DbError = { code?: string; constraint_name?: string };
+    const failure = e as DbError & { cause?: DbError };
+    const err = failure.cause ?? failure;
+    if (err?.code === '23503') {
+      if (err.constraint_name?.startsWith('stock_ozon_postings_')) {
+        return NextResponse.json({ ok: false, error: 'По магазину уже есть складские проводки. Можно отключить синхронизацию, сохранив историю продаж и возвратов.' }, { status: 409 });
+      }
       return NextResponse.json({ok:false,error:'Магазин связан с журналом переноса. Удаление заблокировано.'},{status:409});
     }
     console.error('[marketplaces] DELETE /accounts/[id] failed');

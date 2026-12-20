@@ -1,5 +1,5 @@
 // PURPOSE: Серверные запросы к транзакциям и категориям (с tenant scoping)
-import { and, desc, eq, gte, ilike, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, ilike, lt, or, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { transactions, categories, type Transaction } from '@/lib/db/schema/transactions';
 
@@ -21,6 +21,21 @@ export type ListFilters = {
   cursorId?: string;
 };
 
+const scopedCategory = and(eq(transactions.tenantId, categories.tenantId), eq(transactions.categoryId, categories.id));
+
+export async function validCashCategory(tenantId: string, id: string, type?: string) {
+  const [row] = await db.select({ id: categories.id }).from(categories).where(and(
+    eq(categories.id, id), eq(categories.tenantId, tenantId), type ? eq(categories.type, type) : undefined,
+  )).limit(1);
+  return !!row;
+}
+
+// Typed predicates serialize timestamps with the same column codec as inserts.
+function beforeTransaction(at: Date, id?: string) {
+  const older = lt(transactions.occurredAt, at);
+  return id ? or(older, and(eq(transactions.occurredAt, at), lt(transactions.id, id)))! : older;
+}
+
 export async function listTransactions(filters: ListFilters): Promise<Transaction[]> {
   const conds = [eq(transactions.tenantId, filters.tenantId)];
   if (filters.type) conds.push(eq(transactions.type, filters.type));
@@ -32,23 +47,14 @@ export async function listTransactions(filters: ListFilters): Promise<Transactio
   }
   if (filters.source) conds.push(eq(transactions.source, filters.source));
 
-  if (filters.cursorOccurredAt) {
-    // Cursor: occurredAt < cursor OR (=cursor AND id < cursorId) — стабильная пагинация
-    if (filters.cursorId) {
-      conds.push(
-        sql`(${transactions.occurredAt}, ${transactions.id}) < (${filters.cursorOccurredAt}, ${filters.cursorId})`,
-      );
-    } else {
-      conds.push(lt(transactions.occurredAt, filters.cursorOccurredAt));
-    }
-  }
+  if (filters.cursorOccurredAt) conds.push(beforeTransaction(filters.cursorOccurredAt, filters.cursorId));
 
   // categoryName — join с categories
   if (filters.categoryName) {
     const rows = await db
       .select({ tx: transactions })
       .from(transactions)
-      .leftJoin(categories, eq(transactions.categoryId, categories.id))
+      .leftJoin(categories, scopedCategory)
       .where(and(...conds, eq(categories.name, filters.categoryName)))
       .orderBy(desc(transactions.occurredAt), desc(transactions.id))
       .limit(filters.limit ?? 100)
@@ -83,15 +89,7 @@ export async function listTransactionsWithCategory(
   if (filters.categoryName) {
     conds.push(eq(categories.name, filters.categoryName));
   }
-  if (filters.cursorOccurredAt) {
-    if (filters.cursorId) {
-      conds.push(
-        sql`(${transactions.occurredAt}, ${transactions.id}) < (${filters.cursorOccurredAt}, ${filters.cursorId})`,
-      );
-    } else {
-      conds.push(lt(transactions.occurredAt, filters.cursorOccurredAt));
-    }
-  }
+  if (filters.cursorOccurredAt) conds.push(beforeTransaction(filters.cursorOccurredAt, filters.cursorId));
 
   const rows = await db
     .select({
@@ -99,7 +97,7 @@ export async function listTransactionsWithCategory(
       categoryName: categories.name,
     })
     .from(transactions)
-    .leftJoin(categories, eq(transactions.categoryId, categories.id))
+    .leftJoin(categories, scopedCategory)
     .where(and(...conds))
     .orderBy(desc(transactions.occurredAt), desc(transactions.id))
     .limit(filters.limit ?? 100)
@@ -161,7 +159,7 @@ export async function getTopCategories(
       count: sql<number>`count(*)::int`,
     })
     .from(transactions)
-    .leftJoin(categories, eq(transactions.categoryId, categories.id))
+    .leftJoin(categories, scopedCategory)
     .where(and(...conds))
     .groupBy(transactions.categoryId, categories.name)
     .orderBy(sql`sum(${transactions.amount}) desc`)
@@ -242,7 +240,7 @@ export async function getCashflowKpi(opts: {
           count: sql<number>`count(*)::int`,
         })
         .from(transactions)
-        .leftJoin(categories, eq(transactions.categoryId, categories.id))
+        .leftJoin(categories, scopedCategory)
         .where(and(...conds, eq(categories.name, categoryName)))
         .groupBy(transactions.type);
       return rows;
@@ -289,7 +287,7 @@ export async function getCashflowKpi(opts: {
             : sql<number>`coalesce(sum(${transactions.amount}), 0)::bigint`,
       })
       .from(transactions)
-      .leftJoin(categories, eq(transactions.categoryId, categories.id))
+      .leftJoin(categories, scopedCategory)
       .where(and(...dayConds, eq(categories.name, categoryName)))
       .groupBy(sql`to_char(${transactions.occurredAt} at time zone 'Europe/Moscow', 'YYYY-MM-DD')`)
       .orderBy(sql`to_char(${transactions.occurredAt} at time zone 'Europe/Moscow', 'YYYY-MM-DD')`);
@@ -373,7 +371,7 @@ export async function getCashflowChart(opts: {
         total: sql<number>`coalesce(sum(${transactions.amount}), 0)::bigint`,
       })
       .from(transactions)
-      .leftJoin(categories, eq(transactions.categoryId, categories.id))
+      .leftJoin(categories, scopedCategory)
       .where(and(...conds, eq(categories.name, categoryName)))
       .groupBy(sql`${truncFn}`, transactions.type)
       .orderBy(sql`${truncFn}`);

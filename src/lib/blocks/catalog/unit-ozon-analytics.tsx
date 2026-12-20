@@ -1,6 +1,8 @@
 // PURPOSE: Ozon product sales, refunds, postings and advertising for one applied Moscow period.
 'use client';
 
+import { selectOzonShop } from '@/lib/marketplaces/ozon/shop-selection';
+
 import { useCallback, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useQuery } from '@tanstack/react-query';
@@ -21,7 +23,7 @@ import {
 import { OzonAnalyticsSettingsForm } from '@/components/unit-economics/ozon-analytics-settings-form';
 import { useMarketplaceAccounts } from '@/lib/marketplaces/use-accounts';
 import { validSalesRequest } from '@/lib/marketplaces/ozon/query-period';
-import { productFields } from './unit-ozon-analytics-queries';
+import { productCostSummary, productFields } from './unit-ozon-analytics-queries';
 import type { OzonAnalyticsResponse } from '@/lib/marketplaces/ozon/product-analytics';
 import { addDays } from '@/lib/metrics/period';
 import {
@@ -53,6 +55,7 @@ function productContext(data: OzonAnalyticsResponse, useOzonTurnover: boolean): 
     useOzonTurnover, periodDays: data.coverage.requested, totalRevenue: data.totals.revenueRub,
     salesComplete: data.coverage.salesComplete, matched: data.coverage.unmatched === 0,
     hasPaymentsData: data.coverage.days > 0, hasDrrData: data.coverage.comparable && data.coverage.productAdsComplete && !data.coverage.unmatched,
+    cpoAllocated: data.coverage.cpoAllocated,
     hasAdsData: !data.coverage.missingCpcDays && (data.adsSource === 'expense' || data.adsSource === 'performance'),
   };
 }
@@ -62,7 +65,7 @@ function details(report: OzonAnalyticsResponse) {
   const summary = [
     'Оплаты и возвраты учтены по дате начисления. После возвратов ещё предстоит вычесть услуги, закупки и налоги.',
     'Отправления считаются по дате заказа, включая товары в пути. Один заказ с разными SKU попадает в несколько строк.',
-    'Цена продавца, остатки и себестоимость показаны на дату последнего обновления. Расчёт прибыли пока недоступен.',
+    'Себестоимость продаж учитывает цены и состав на дату продажи. У проведённых FBS берём сумму списания. Возврат уменьшает затраты по исходной продаже. Текущая цена товара показана отдельно.',
   ];
   if (adsSource === 'none') summary.push('Нет данных о рекламе. Проверьте подключение Performance и синхронизацию рекламных отчётов.');
   if (adsSource !== 'none') summary.push(
@@ -81,7 +84,7 @@ function details(report: OzonAnalyticsResponse) {
   }
   if (c.rejected) summary.push('Исключено позиций с неподтверждённой ценой или валютой — ' + qty(c.rejected) + '.');
   if (c.unmatched) summary.push('SKU без однозначной привязки к товару — ' + qty(c.unmatched) + '. Они вошли только в сводку.');
-  if (c.missingCosts) summary.push('Продано товаров без текущей себестоимости — ' + qty(c.missingCosts) + ' SKU.');
+  if (c.missingCosts) summary.push('Не хватает данных о затратах на дату продажи у ' + qty(c.missingCosts) + ' SKU.');
   return summary;
 }
 
@@ -90,7 +93,7 @@ function Summary({ report }: { report: OzonAnalyticsResponse }) {
   const { coverage: c, totals: t } = report;
   const paid = c.days > 0;
   const ads = report.adsSource !== 'none';
-  const discrepancy = c.unmatched > 0 || c.unmatchedAdsRub !== 0 || Boolean(t.splitGapRub);
+  const discrepancy = c.unmatched > 0 || c.unmatchedAdsRub !== 0 || Boolean(t.splitGapRub) || Boolean(t.absoluteResidualRub);
   const cards = [
     { label: 'Оплаты до возвратов', value: paid ? rub(t.revenueRub) : '—',
       note: paid ? qty(t.soldUnits) + ' шт.' + (t.averagePriceRub != null ? ' · ' + rub(t.averagePriceRub) + ' за шт.' : '') : 'Нет начислений',
@@ -124,10 +127,24 @@ function Summary({ report }: { report: OzonAnalyticsResponse }) {
               'Для ДРР нужны начисления и расход за каждый день.'}
           </span>
         )}
+        {c.cpoAllocated === false && <span className="text-amber-800 dark:text-amber-300">
+          Не удалось распределить CPO по оплатам. По товарам доступен только прямой расход из отчёта SKU.
+        </span>}
+        {!!t.absoluteResidualRub && <span className="text-amber-800 dark:text-amber-300">
+          После корректировок остаются расхождения по дням и магазинам на {rub(t.absoluteResidualRub)}. ДРР по товарам недоступна.
+        </span>}
         {c.missingCpcDays > 0 && <span className="text-amber-800 dark:text-amber-300">
           Дней без детализации по рекламируемым SKU · {c.missingCpcDays}. ДРР по товарам недоступна.
         </span>}
-        {c.missingCosts > 0 && <span>Нет себестоимости у {c.missingCosts} SKU с продажами</span>}
+        <Link href="/app/warehouse?tab=costs" className="font-medium text-blue-700 hover:underline dark:text-blue-300">
+          {c.missingCosts > 0 ? 'Заполнить себестоимость · ' + qty(c.missingCosts) + ' SKU' :
+            c.costs?.mixed ? 'Проверить НДС на складе' :
+              c.salesComplete && c.costs?.netKopecks != null ? 'Себестоимость продаж ' + rub(c.costs.netKopecks / 100) : 'Цены и комплекты'}
+        </Link>
+        {!!c.costs?.estimated && <span>Оценка по средней стоимости · {qty(c.costs.estimated)} SKU</span>}
+        {!!c.costs?.unresolvedReturns && <Link href="/app/warehouse?tab=ozon" className="text-amber-800 hover:underline dark:text-amber-300">
+          Проверить возвраты FBS · {qty(c.costs.unresolvedReturns)} шт.
+        </Link>}
         <details className="min-w-0">
           <summary className="cursor-pointer rounded font-medium text-blue-700 hover:underline dark:text-blue-300">
             {discrepancy ? 'Почему итоги отличаются' : 'Как считаем'}
@@ -158,7 +175,7 @@ function publisher(report: OzonAnalyticsResponse | null) {
       'Активные отправления ' + qty(t.delivered) + ', в том числе в пути',
       hasAds ? 'Реклама магазина ' + rub(t.adsRub) + ', ДРР ' + pct(comparable ? t.drrPct : null) : 'Данные о рекламе за период неполные',
       bySku ? 'Полные дни' : 'Данные по товарам неполные',
-      'CPO по SKU — оценка. Себестоимость текущая. Прибыль не рассчитана.',
+      'CPO по SKU — оценка. Затраты рассчитаны по датам продаж при наличии цен. Для результата после услуг откройте сверку месяца.',
     ].join(' · ') : null,
   };
 }
@@ -173,6 +190,7 @@ async function downloadReport(
   utils.book_append_sheet(workbook, productWorksheet(utils, view), 'Товары');
   const payments = c.days > 0;
   const ads = report.adsSource !== 'none';
+  const costs = productCostSummary(report);
   const data = [
     ['Магазин Ozon', shop],
     ['Период включительно', interval(period)],
@@ -187,6 +205,11 @@ async function downloadReport(
     ['Возвраты, ₽', payments ? t.refundsRub : null],
     ['Возвращено по начислениям, шт.', payments ? t.returnedUnits : null],
     ['После возвратов, ₽', payments ? t.afterRefundsRub : null],
+    ['Себестоимость продаж после возвратов, ₽', costs.amountRub],
+    ['SKU с неполными затратами', costs.missing],
+    ['SKU с оценочной себестоимостью', costs.estimated],
+    ['Возвраты FBS без подтверждения на складе, шт.', costs.unresolvedReturns],
+    ['База НДС для себестоимости', costs.basis],
     ['Активные отправления', t.delivered],
     ['Отменённые отправления', t.cancelled],
     ['Возвращённые отправления', t.returned],
@@ -199,6 +222,8 @@ async function downloadReport(
     ['SKU и CPO минус расход кабинета, ₽', t.splitGapRub],
     ['Корректировки без привязки к товару, ₽', t.correctionRub],
     ['Разница после корректировок, ₽', t.residualRub],
+    ['Сумма абсолютных расхождений по магазинам и дням, ₽', t.absoluteResidualRub],
+    ['Распределение CPO по SKU', c.cpoAllocated ? 'Доступно' : 'Недостаточно подтверждённых оплат'],
     ['Дней без рекламной детализации по SKU', c.missingCpcDays],
     ['ДРР магазина, %', c.comparable && t.drrPct != null ? { t: 'n', v: t.drrPct / 100, z: '0.00%' } : null],
     ['Дней в периоде', c.requested],
@@ -230,7 +255,7 @@ function RenderOzonAnalytics({ instance, tenantId, onConfigChange }: BlockRender
     onConfigChange: savePeriod,
   });
   const { accounts, loading: shopsLoading, error: shopsError, reload } = useMarketplaceAccounts({ marketplace: 'ozon' });
-  const account = accounts.find((a) => a.id === config.accountId);
+  const account = selectOzonShop(accounts, config.accountId);
   const selection = parsePeriodValue(period.period, 400);
   const requested = selection && resolveOzonAnalyticsPeriod(selection.preset, selection.customFrom, selection.customTo);
   const range = validSalesRequest(requested, null) ? requested : null;

@@ -54,11 +54,12 @@ export function OzonSyncPreviewDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <CheckCircle2 className="h-4 w-4" />
-            Превью применения синхронизации
+            Изменения в расчёте
           </DialogTitle>
           <DialogDescription>
-            Ниже — все изменения, которые применятся к ячейкам блока. Ничего ещё
-            не сохранено. Нажмите «Применить», чтобы зафиксировать.
+            Цены и себестоимость из каталога используются для плана.
+            {diff?.periodLabel && ` Продажи и ДРР за ${diff.periodLabel} (МСК). Выкуп за 90 дней.`}
+            {diff?.limited && ' Показаны первые 500 товаров по дате обновления.'}
           </DialogDescription>
         </DialogHeader>
 
@@ -176,14 +177,14 @@ function SummaryCards({ diff }: { diff: SyncDiff }) {
         icon={<ArrowRight className="h-3.5 w-3.5" />}
         label="Обновлено"
         value={diff.totals.updatedRows}
-        secondary={`${diff.totals.cellsChanged} ячеек`}
+        secondary={`Ячеек изменено · ${diff.totals.cellsChanged}`}
       />
       <Card
         tone="muted"
         icon={<SkipForward className="h-3.5 w-3.5" />}
         label="Пропущено"
         value={diff.totals.skippedRows}
-        secondary={diff.totals.cellsSkipped > 0 ? `${diff.totals.cellsSkipped} ячеек` : undefined}
+        secondary={diff.totals.cellsSkipped > 0 ? `Ячеек пропущено · ${diff.totals.cellsSkipped}` : undefined}
       />
       <Card
         tone="muted"

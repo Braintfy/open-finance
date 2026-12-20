@@ -1,4 +1,6 @@
 // PURPOSE: Offline regression for the shared Ozon page period, legacy pins and narrow layouts.
+import { selectOzonShop } from '../src/lib/marketplaces/ozon/shop-selection';
+import { mapNodeFrame, mapPublisherSize, computeCompactLayout } from '../src/lib/blocks/mindmap-layout';
 import assert from 'node:assert/strict';
 import {
   blockPeriodKey,
@@ -15,9 +17,9 @@ import {
 } from '../src/lib/blocks/analytics-period';
 import { createLayoutWriter, type LayoutWriteStatus } from '../src/lib/blocks/layout-writer';
 import {
-  clearLayoutPins, inheritPagePeriod, layoutPeriodMode, narrowOzonLayout, OZON_DASHBOARD, readBlockPin,
+  clearLayoutPins, inheritPagePeriod, layoutPeriodMode, narrowGridLayout, needsNarrowLayout, OZON_DASHBOARD, readBlockPin,
 } from '../src/lib/blocks/analytics-layout';
-import { getDefaultLayout } from '../src/lib/blocks/default-layouts';
+import { dashboardGrid, getDefaultLayout } from '../src/lib/blocks/default-layouts';
 import { addDays } from '../src/lib/metrics/period';
 import type { BlockInstance } from '../src/lib/blocks/types';
 
@@ -133,10 +135,42 @@ assert.deepEqual(blocks, before);
 const cash = { ...blocks[0], type: 'stat.income', config: { periodOverride: june, sourceOverride: 'manual' } };
 assert.deepEqual(inheritPagePeriod([cash], usesPeriod)[0].config, { periodOverride: null, sourceOverride: 'manual' });
 
+for (const page of ['dashboard', 'board-custom', 'cashflow']) {
+  const mixed = [{ type: 'unit.ozon-kpi', id: 'revenue' }, { type: 'custom.data', id: 'demo' }];
+  assert.equal(needsNarrowLayout(page, mixed), true);
+  assert.equal(needsNarrowLayout(page, [{ type: 'cashflow.transactions' }]), true);
+  assert.equal(needsNarrowLayout(page, [mixed[1]]), false);
+  const [kpi] = narrowGridLayout(mixed, [{ i: 'revenue', x: 0, y: 0, w: 6, h: 4 }], 2);
+  assert.ok(kpi.h >= 13);
+}
+const dashboard = getDefaultLayout('dashboard').blocks;
+assert.equal(dashboard[0].h, 6);
+assert.equal(dashboard[1].y, dashboard[0].h);
+const oldGrid = dashboard.map((b, i) => i ? { ...b, y: b.y - 2 } : { ...b, h: 4, config: { periodMode: 'override' } });
+const adjusted = dashboardGrid('dashboard', oldGrid);
+assert.equal(adjusted[0].h, 6);
+assert.equal(adjusted[1].y, 6);
+assert.equal(adjusted[0].config, oldGrid[0].config);
+assert.equal(oldGrid[0].h, 4);
+assert.equal(dashboardGrid('board-demo', oldGrid), oldGrid);
+assert.equal(dashboardGrid('dashboard', adjusted), adjusted);
+const customized = oldGrid.map((b, i) => i === 3 ? { ...b, w: 8 } : b);
+assert.equal(dashboardGrid('dashboard', customized), customized);
+const shops = [{ id: 'old', status: 'disabled' }, { id: 'first', status: 'active' }];
+assert.equal(selectOzonShop(shops, null)?.id, 'first');
+assert.equal(selectOzonShop(shops, 'missing'), null);
+assert.equal(selectOzonShop(shops, ''), null);
+assert.equal(selectOzonShop(shops, 'old')?.id, 'old');
+assert.equal(selectOzonShop([{ id: 'test', status: 'error' }], null), null);
+assert.equal(selectOzonShop([...shops, { id: 'second', status: 'active' }], null), null);
+assert.deepEqual(mapPublisherSize({ w: 270, h: 240 }), { width: 300, height: 240 });
+const mapLayout = computeCompactLayout(blocks, () => mapNodeFrame({ w: 280, h: 150 }));
+const mapRows = [...new Set([...mapLayout.values()].map(p => p.y))].sort((a, b) => a - b);
+assert.ok(mapRows.length > 1 && mapRows.every((y, i) => !i || y - mapRows[i - 1] > 185));
 const desktop = blocks.map(({ id, x, y, w, h }) => ({ i: id, x, y, w, h, minW: 4 }));
 const original = structuredClone(desktop);
 for (const columns of [2, 4, 6]) {
-  const stacked = narrowOzonLayout(blocks, desktop, columns);
+  const stacked = narrowGridLayout(blocks, desktop, columns);
   assert.equal(stacked.length, blocks.length);
   for (const [i, item] of stacked.entries()) {
     assert.equal(item.x, 0);
@@ -147,6 +181,16 @@ for (const columns of [2, 4, 6]) {
   }
 }
 assert.deepEqual(desktop, original);
+for (const page of ['inbox', 'warehouse', 'unit-economics-ozon-multi', 'unit-economics-my-store']) {
+  const cards = getDefaultLayout(page).blocks;
+  const base = cards.map(({ id, x, y, w, h }) => ({ i: id, x, y, w, h, minW: 6 }));
+  const before = structuredClone(base);
+  const mobile = narrowGridLayout(cards, base, 2);
+  assert.ok(mobile.length > 0);
+  assert.ok(mobile.every((b) => b.w === 2 && b.minW === 2 && b.x === 0 && b.h >= 6));
+  assert.ok(mobile.every((b, i) => !i || b.y >= mobile[i - 1].y + mobile[i - 1].h));
+  assert.deepEqual(base, before);
+}
 async function checkLayoutWrites() {
   const events: string[] = [];
   const statuses: LayoutWriteStatus[] = [];

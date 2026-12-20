@@ -15,6 +15,8 @@ import {
   DEFAULT_UNIT_TABS,
   type UnitEconomicsTab,
 } from '@/lib/db/schema/unit-economics-tabs';
+import { getDefaultLayout } from '@/lib/blocks/default-layouts';
+import type { BlockInstance } from '@/lib/blocks/types';
 import { blockLayouts } from '@/lib/db/schema/block-layouts';
 import {
   getOrCreateDefaultWorkspace,
@@ -30,6 +32,7 @@ export type TabRecord = {
   order: number;
   kind: 'default' | 'custom';
   defaultKey: string | null;
+  hidden?: boolean;
 };
 
 function toRecord(row: UnitEconomicsTab): TabRecord {
@@ -41,6 +44,7 @@ function toRecord(row: UnitEconomicsTab): TabRecord {
     order: row.order,
     kind: row.kind === 'default' ? 'default' : 'custom',
     defaultKey: row.defaultKey,
+    hidden: row.hidden,
   };
 }
 
@@ -61,6 +65,7 @@ export async function listTabs(args: {
   tenantId: string;
   userId: string;
   workspace?: PageWorkspaceScope;
+  includeHidden?: boolean;
 }): Promise<TabRecord[]> {
   const scope = await resolveScope(args);
   const scoped = and(
@@ -89,16 +94,16 @@ export async function listTabs(args: {
         kind: 'default' as const,
         defaultKey: t.defaultKey,
       })),
-    );
+    ).onConflictDoNothing();
     const seeded = await db
       .select()
       .from(unitEconomicsTabs)
       .where(scoped)
       .orderBy(asc(unitEconomicsTabs.order));
-    return seeded.filter((r) => !r.hidden).map(toRecord);
+    return seeded.filter((r) => args.includeHidden || !r.hidden).map(toRecord);
   }
 
-  return rows.filter((r) => !r.hidden).map(toRecord);
+  return rows.filter((r) => args.includeHidden || !r.hidden).map(toRecord);
 }
 
 /** Создаёт custom-вкладку. cloneFromPageKey — если задан, копирует layout
@@ -110,76 +115,52 @@ export async function createTab(args: {
   icon?: string | null;
   cloneFromPageKey?: string;
   workspace?: PageWorkspaceScope;
-}): Promise<TabRecord> {
+}): Promise<(TabRecord & { blocks: BlockInstance[] }) | null> {
   const newPageKey = `unit-economics-custom-${nanoid8()}`;
   const scope = await resolveScope(args);
 
-  // Определяем порядок: после самой большой order в этом кабинете.
-  const existing = await db
-    .select({ order: unitEconomicsTabs.order })
-    .from(unitEconomicsTabs)
-    .where(
-      and(
-        eq(unitEconomicsTabs.tenantId, args.tenantId),
-        eq(unitEconomicsTabs.userId, args.userId),
+  const workspaceId = scope.workspaceId;
+  const { tenantId, userId } = args;
+  return db.transaction(async tx => {
+    const existing = await tx
+      .select({ order: unitEconomicsTabs.order, pageKey: unitEconomicsTabs.pageKey, hidden: unitEconomicsTabs.hidden })
+      .from(unitEconomicsTabs)
+      .where(and(
+        eq(unitEconomicsTabs.tenantId, tenantId), eq(unitEconomicsTabs.userId, userId),
         workspaceScopeCondition(unitEconomicsTabs.workspaceId, scope),
-      ),
-    );
-  const maxOrder = existing.reduce((m, r) => Math.max(m, r.order), -1);
-
-  const [row] = await db
-    .insert(unitEconomicsTabs)
-    .values({
-      tenantId: args.tenantId,
-      userId: args.userId,
-      workspaceId: scope.workspaceId,
-      pageKey: newPageKey,
-      label: args.label,
-      icon: args.icon ?? null,
-      order: maxOrder + 1,
-      kind: 'custom',
-      defaultKey: null,
-    })
-    .returning();
-
-  // Clone layout если попросили — источник и копия в ОДНОМ кабинете
-  // (cross-workspace клонирование вкладок запрещено, как и @-ссылки).
-  if (args.cloneFromPageKey) {
-    const wsId = scope.workspaceId;
-    const [src] = await db
-      .select()
-      .from(blockLayouts)
-      .where(
-        and(
-          eq(blockLayouts.tenantId, args.tenantId),
-          eq(blockLayouts.userId, args.userId),
-          eq(blockLayouts.workspaceId, wsId),
-          eq(blockLayouts.pageKey, args.cloneFromPageKey),
-        ),
-      )
-      .limit(1);
-    if (src) {
-      await db.insert(blockLayouts).values({
-        tenantId: args.tenantId,
-        userId: args.userId,
-        workspaceId: wsId,
-        pageKey: newPageKey,
-        blocks: src.blocks,
-        hiddenSections: src.hiddenSections,
+      )).for('share');
+    const source = args.cloneFromPageKey;
+    if (source && !existing.some(t => !t.hidden && t.pageKey === source)) return null;
+    const [row] = await tx.insert(unitEconomicsTabs).values({
+      tenantId, userId, workspaceId, pageKey: newPageKey, label: args.label,
+      icon: args.icon ?? null, order: existing.reduce((m, r) => Math.max(m, r.order), -1) + 1,
+      kind: 'custom', defaultKey: null,
+    }).returning();
+    let blocks: BlockInstance[] = [];
+    if (source) {
+      const [saved] = await tx.select().from(blockLayouts).where(and(
+        eq(blockLayouts.tenantId, tenantId), eq(blockLayouts.userId, userId),
+        eq(blockLayouts.workspaceId, workspaceId), eq(blockLayouts.pageKey, source),
+      )).limit(1);
+      const src = saved ?? getDefaultLayout(source, scope.template);
+      blocks = (src.blocks ?? []) as BlockInstance[];
+      await tx.insert(blockLayouts).values({
+        tenantId, userId, workspaceId, pageKey: newPageKey, blocks, hiddenSections: src.hiddenSections ?? [],
       });
     }
-  }
-
-  return toRecord(row);
+    return { ...toRecord(row), blocks };
+  });
 }
 
 export async function renameTab(args: {
   tenantId: string;
   userId: string;
   id: string;
+  workspace?: PageWorkspaceScope;
   label: string;
   icon?: string | null;
 }): Promise<TabRecord | null> {
+  const scope = await resolveScope(args);
   const [row] = await db
     .update(unitEconomicsTabs)
     .set({
@@ -192,9 +173,27 @@ export async function renameTab(args: {
         eq(unitEconomicsTabs.tenantId, args.tenantId),
         eq(unitEconomicsTabs.userId, args.userId),
         eq(unitEconomicsTabs.id, args.id),
+        workspaceScopeCondition(unitEconomicsTabs.workspaceId, scope),
+        eq(unitEconomicsTabs.hidden, false),
       ),
     )
     .returning();
+  return row ? toRecord(row) : null;
+}
+
+export async function restoreDefaultTab(args: {
+  tenantId: string;
+  userId: string;
+  workspace: PageWorkspaceScope;
+  id: string;
+}) {
+  const [row] = await db.update(unitEconomicsTabs)
+    .set({ hidden: false, updatedAt: new Date() })
+    .where(and(
+      eq(unitEconomicsTabs.tenantId, args.tenantId), eq(unitEconomicsTabs.userId, args.userId),
+      workspaceScopeCondition(unitEconomicsTabs.workspaceId, args.workspace),
+      eq(unitEconomicsTabs.id, args.id), eq(unitEconomicsTabs.kind, 'default'),
+    )).returning();
   return row ? toRecord(row) : null;
 }
 
@@ -202,7 +201,9 @@ export async function reorderTabs(args: {
   tenantId: string;
   userId: string;
   orderedIds: string[];
+  workspace?: PageWorkspaceScope;
 }): Promise<void> {
+  const scope = await resolveScope(args);
   for (let i = 0; i < args.orderedIds.length; i++) {
     await db
       .update(unitEconomicsTabs)
@@ -212,6 +213,7 @@ export async function reorderTabs(args: {
           eq(unitEconomicsTabs.tenantId, args.tenantId),
           eq(unitEconomicsTabs.userId, args.userId),
           eq(unitEconomicsTabs.id, args.orderedIds[i]),
+          workspaceScopeCondition(unitEconomicsTabs.workspaceId, scope),
         ),
       );
   }
@@ -224,64 +226,26 @@ export async function deleteTab(args: {
   id: string;
   workspace?: PageWorkspaceScope;
 }): Promise<{ deleted: boolean; kind: 'default' | 'custom' | null }> {
-  const [tab] = await db
-    .select()
-    .from(unitEconomicsTabs)
-    .where(
-      and(
-        eq(unitEconomicsTabs.tenantId, args.tenantId),
-        eq(unitEconomicsTabs.userId, args.userId),
-        eq(unitEconomicsTabs.id, args.id),
-      ),
-    )
-    .limit(1);
-  if (!tab) return { deleted: false, kind: null };
-
   const scope = await resolveScope(args);
-  // Изоляция кабинетов: вкладку чужого кабинета не удаляем (legacy NULL —
-  // считается принадлежащей default-кабинету, см. includeLegacy).
-  const tabWorkspaceId = tab.workspaceId ?? null;
-  const belongsToScope =
-    tabWorkspaceId === scope.workspaceId ||
-    (tabWorkspaceId === null && scope.includeLegacy);
-  if (!belongsToScope) return { deleted: false, kind: null };
-
-  if (tab.kind === 'default') {
-    await db
-      .update(unitEconomicsTabs)
-      .set({ hidden: true, updatedAt: new Date() })
-      .where(
-        and(
-          eq(unitEconomicsTabs.tenantId, args.tenantId),
-          eq(unitEconomicsTabs.userId, args.userId),
-          eq(unitEconomicsTabs.id, args.id),
-        ),
-      );
-    return { deleted: true, kind: 'default' };
-  }
-
-  // Custom: чистим layout (только в кабинете вкладки) + сам tab.
-  await db
-    .delete(blockLayouts)
-    .where(
-      and(
-        eq(blockLayouts.tenantId, args.tenantId),
-        eq(blockLayouts.userId, args.userId),
-        eq(blockLayouts.workspaceId, tabWorkspaceId ?? scope.workspaceId),
-        eq(blockLayouts.pageKey, tab.pageKey),
-      ),
-    );
-  // Defence-in-depth (H1): финальный delete тоже скоупим по tenant/user, а не только по id.
-  await db
-    .delete(unitEconomicsTabs)
-    .where(
-      and(
-        eq(unitEconomicsTabs.tenantId, args.tenantId),
-        eq(unitEconomicsTabs.userId, args.userId),
-        eq(unitEconomicsTabs.id, args.id),
-      ),
-    );
-  return { deleted: true, kind: 'custom' };
+  const target = and(
+    eq(unitEconomicsTabs.tenantId, args.tenantId), eq(unitEconomicsTabs.userId, args.userId),
+    eq(unitEconomicsTabs.id, args.id), workspaceScopeCondition(unitEconomicsTabs.workspaceId, scope),
+    eq(unitEconomicsTabs.hidden, false),
+  );
+  return db.transaction(async tx => {
+    const [tab] = await tx.select().from(unitEconomicsTabs).where(target).limit(1).for('update');
+    if (!tab) return { deleted: false, kind: null };
+    if (tab.kind === 'default') {
+      await tx.update(unitEconomicsTabs).set({ hidden: true, updatedAt: new Date() }).where(target);
+      return { deleted: true, kind: 'default' as const };
+    }
+    await tx.delete(blockLayouts).where(and(
+      eq(blockLayouts.tenantId, args.tenantId), eq(blockLayouts.userId, args.userId),
+      eq(blockLayouts.workspaceId, scope.workspaceId), eq(blockLayouts.pageKey, tab.pageKey),
+    ));
+    await tx.delete(unitEconomicsTabs).where(target);
+    return { deleted: true, kind: 'custom' as const };
+  });
 }
 
 /** nanoid из 8 символов (a-z0-9). Без внешней зависимости. */

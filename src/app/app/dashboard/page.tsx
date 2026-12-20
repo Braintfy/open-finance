@@ -6,11 +6,8 @@ import { auth } from '@/lib/auth';
 import { db } from '@/lib/db/client';
 import { tenants } from '@/lib/db/schema/tenants';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import {
-  getCashflowSummary,
-  getTopCategories,
-  listTransactions,
-} from '@/lib/cashflow/queries';
+import { getCashflowSummary } from '@/lib/cashflow/queries';
+import { resolvePeriod } from '@/lib/blocks/period-resolver';
 import { loadLayout } from '@/lib/blocks/queries';
 import { getPageWorkspaceScope } from '@/lib/workspaces/active';
 import { DashboardClient } from './dashboard-client';
@@ -34,9 +31,9 @@ export default async function DashboardPage() {
       <div className="mx-auto max-w-2xl">
         <Alert variant="warning">
           <AlertDescription>
-            Организация не найдена. Обратитесь к администратору или пройдите{' '}
+            Организация не найдена. Обратитесь к администратору или завершите{' '}
             <Link href="/app/onboarding" className="underline">
-              onboarding
+              настройку организации
             </Link>
             .
           </AlertDescription>
@@ -45,15 +42,11 @@ export default async function DashboardPage() {
     );
   }
 
-  const now = new Date();
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+  const { from, to } = resolvePeriod('mtd');
   // Раскладка дашборда — из АКТИВНОГО кабинета (кука/users.settings).
   const scope = await getPageWorkspaceScope(session.tenantId, session.userId, 'dashboard');
-  const [summary, topIncome, topExpense, recent, layout] = await Promise.all([
-    getCashflowSummary(session.tenantId, monthStart),
-    getTopCategories(session.tenantId, 'income', 5),
-    getTopCategories(session.tenantId, 'expense', 5),
-    listTransactions({ tenantId: session.tenantId, limit: 50 }),
+  const [summary, layout] = await Promise.all([
+    getCashflowSummary(session.tenantId, from, to),
     loadLayout({
       tenantId: session.tenantId,
       userId: session.userId,
@@ -73,18 +66,6 @@ export default async function DashboardPage() {
       greeting={greeting}
       hasData={hasData}
       initialBlocks={layout.blocks}
-      summary={summary}
-      topIncome={topIncome}
-      topExpense={topExpense}
-      initialTransactions={recent.map((t) => ({
-        id: t.id,
-        amount: t.amount,
-        type: t.type as 'income' | 'expense',
-        description: t.description,
-        counterparty: t.counterparty,
-        occurredAt: t.occurredAt.toISOString(),
-        source: t.source,
-      }))}
     />
   );
 }

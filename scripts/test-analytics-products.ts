@@ -13,20 +13,20 @@ import {
 import {
   applyAnalyticsFilter, filterAvailable, searchProducts,
 } from '../src/components/unit-economics/ozon-analytics-filters';
-import { productFields } from '../src/lib/blocks/catalog/unit-ozon-analytics-queries';
+import { productCostSummary, productFields } from '../src/lib/blocks/catalog/unit-ozon-analytics-queries';
 import type { OzonAnalyticsResponse } from '../src/lib/marketplaces/ozon/product-analytics';
 import { extractOzonValue, OZON_TO_MY_STORE_COLUMN_MAP } from '../src/lib/unit-economics/ozon-to-my-store';
 
 const row: OzonAnalyticsRow = {
   productId: 'a', article: 'Код-1', name: 'Товар 1', sku: '0007', primaryImage: null,
-  stockMarketplace: 11, stockOwn: 3, priceRub: 300, sellerPriceRub: 450, costRub: 250,
+  stockMarketplace: 11, stockOwn: 3, priceRub: 300, sellerPriceRub: 450, costRub: 285, soldCostRub: 500, costOfSalesRub: 250,
   soldUnits: 2, revenueRub: 600, refundsRub: 125.55, returnedUnits: 1, afterRefundsRub: 474.45,
   delivered: 4, deliveredFbo: 3, deliveredFbs: 1, qtyDelivered: 7, cancelled: 1, returned: 0,
   adsRub: 90, adsCpcRub: 60, adsCpoAllocRub: 30, adsHasCpo: true, drrPct: 15,
   buyoutPct: 80, daysOfStock: 20, daysOfStockOzon: 8, views: 200, clicks: 4, cartAdds: 1,
 };
 const correction: OzonAnalyticsRow = {
-  ...row, productId: 'b', article: 'Код-2', sku: '0008', name: '=1+2',
+  ...row, productId: 'b', article: 'Код-2', sku: '0008', name: '=1+2', costOfSalesRub: -750, soldCostRub: 0,
   soldUnits: 0, revenueRub: 0, priceRub: 0, refundsRub: 700.07, returnedUnits: 3, afterRefundsRub: -700.07,
   adsRub: -9.99, adsCpcRub: -9.99, adsCpoAllocRub: 0, adsHasCpo: false, drrPct: null,
   daysOfStockOzon: 33, daysOfStock: 5, clicks: 0, views: 0,
@@ -41,6 +41,12 @@ assert.equal(cell('adsRub'), 90);
 assert.equal(cell('cpc'), 15);
 assert.equal(cell('cpm'), 300);
 assert.equal(cell('marginRub'), 50);
+const noAllocation = { ...row, cpoAllocated: false };
+for (const column of ['adsRub', 'adsCpoAllocRub', 'drrPct'] as const) {
+  assert.equal(getCellValue(noAllocation, column, ctx), null);
+  assert.equal(getTotalValue(computeAnalyticsTotals([noAllocation]), column, ctx), null);
+}
+assert.equal(getCellValue(noAllocation, 'adsCpcRub', ctx), row.adsCpcRub);
 assert.equal(cell('salesPerDay'), 0.5);
 assert.equal(extractOzonValue(row, 'salesPerDay', ctx), 0.5);
 assert.equal(extractOzonValue(row, 'salesShare', ctx), 60);
@@ -60,7 +66,13 @@ assert.equal(cell('afterRefundsRub'), 474.45);
 assert.equal(getCellValue(correction, 'afterRefundsRub'), -700.07);
 assert.equal(getCellValue({ ...row, afterRefundsRub: undefined }, 'afterRefundsRub'), 474.45);
 assert.equal(getCellValue({ ...row, returnedUnits: undefined }, 'returnedUnits'), null);
-assert.equal(getCellValue({ ...row, costRub: 0 }, 'marginRub'), null);
+assert.equal(getCellValue({ ...row, costRub: 0 }, 'marginRub'), 50);
+assert.equal(getCellValue({ ...row, soldCostRub: null }, 'marginRub'), null);
+assert.equal(getCellValue({ ...row, soldCostRub: undefined }, 'marginRub'), null);
+assert.equal(cell('costOfSalesRub'), 250);
+assert.equal(total('costOfSalesRub'), -500);
+assert.equal(getCellValue({ ...row, salesComplete: false }, 'costOfSalesRub'), null);
+assert.equal(getTotalValue(computeAnalyticsTotals([row, { ...correction, costOfSalesRub: null }]), 'costOfSalesRub', ctx), null);
 assert.equal(getCellValue({ ...row, soldUnits: 0 }, 'priceRub'), null);
 assert.equal(getCellValue(row, 'salesPerDay', { periodDays: 0 }), null);
 assert.equal(getCellValue(correction, 'adsRub'), -9.99);
@@ -78,6 +90,13 @@ const report = {
 } as OzonAnalyticsResponse;
 const fields = (r: OzonAnalyticsResponse | null) => Object.fromEntries(productFields(r).map((x) => [x.name, x.value]));
 assert.ok(productFields(null).every(f => f.value === null));
+const withCosts: OzonAnalyticsResponse = { ...report, coverage: { ...report.coverage, costs: {
+  netKopecks: 12345, missing: 0, estimated: 1, unresolvedReturns: 2, products: 1, mixed: false, basis: 'gross',
+} } };
+assert.deepEqual(productCostSummary(withCosts), { amountRub: 123.45, missing: 0, estimated: 1, unresolvedReturns: 2, basis: 'С НДС' });
+assert.equal(fields(withCosts).totalCostRub, 12345);
+assert.equal(fields(report).totalCostRub, null);
+assert.equal(fields({ ...withCosts, coverage: { ...withCosts.coverage, salesComplete: false } }).totalCostRub, null);
 assert.equal(fields(report).revenuePrev, 50000);
 assert.equal(fields(report).deltaRevenuePct, 20);
 assert.equal(fields(report).adsPrev, 4000);

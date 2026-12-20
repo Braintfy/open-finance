@@ -57,6 +57,7 @@ export type SyncOzonProduct = {
   article: string | null;
   sku: string | null;
   name: string;
+  marketplaceAccountId?: string | null;
   priceKopecks: number;
   costKopecks: number;
   stockMarketplace: number;
@@ -106,6 +107,8 @@ export type SyncDiff = {
     cellsChanged: number;
     cellsSkipped: number;
   };
+  periodLabel?: string;
+  limited?: boolean;
   changes: CellChange[];
   /** Полностью готовые ряды для persist({ rows }) */
   resultRows: SyncRowSnapshot[];
@@ -196,6 +199,22 @@ export function resolveStock(
 }
 
 /** Целевое значение поля из продукта Ozon (в «human» юнитах, не в копейках). */
+/** A different offer starts a new calculation. Never borrow price, discount or cost from the previous offer. */
+export function pickedOzonInputs(
+  product: SyncOzonProduct,
+  mode: 'fbo' | 'fbs',
+  bindings: Record<string, unknown>,
+): Record<string, unknown> {
+  const patch: Record<string, unknown> = {};
+  for (const field of ['price', 'cost', 'discountPct', 'commissionPct', 'volumeL'] as const) {
+    if ((bindings[field] as { mode?: string } | undefined)?.mode === 'block_ref') continue;
+    const next = getProductValue(field, product, mode, 'mode-aware');
+    // Unavailable tariffs/volume revert to model defaults. Missing prices stay empty.
+    patch[field] = next ?? (field === 'discountPct' ? 0 : field === 'cost' || field === 'price' ? null : undefined);
+  }
+  return patch;
+}
+
 function getProductValue(
   field: DiffField,
   product: SyncOzonProduct,
@@ -204,15 +223,11 @@ function getProductValue(
 ): string | number | null {
   switch (field) {
     case 'article':
-      return product.article ?? '';
+      return product.article?.trim() || null;
     case 'name':
-      return product.name ?? '';
+      return product.name?.trim() || null;
     case 'price': {
-      // Приоритет: marketing_seller_price (актуальная цена с SPP/промо) → priceKopecks (базовая).
-      // priceKopecks=0 трактуем как «нет данных»: иначе diff предложит
-      // перезаписать пользовательский ввод (5990) нулём.
-      const marketingPriceRub = Number((product.metadata as Record<string, unknown> | null)?.priceWithSpp ?? 0);
-      if (marketingPriceRub > 0) return marketingPriceRub;
+      // The model applies discountPct once to this base catalog price.
       return product.priceKopecks > 0 ? product.priceKopecks / 100 : null;
     }
     case 'cost':
@@ -243,7 +258,7 @@ function getProductValue(
       const meta = product.metadata as Record<string, unknown> | null;
       const mktPrice = Number(meta?.priceWithSpp ?? 0);
       const basePrice = product.priceKopecks > 0 ? product.priceKopecks / 100 : 0;
-      if (basePrice > 0 && mktPrice > 0 && mktPrice < basePrice) {
+      if (basePrice > 0 && mktPrice > 0 && mktPrice <= basePrice) {
         return Math.round(((basePrice - mktPrice) / basePrice) * 100 * 10) / 10;
       }
       return null;
@@ -304,20 +319,21 @@ export function buildSyncDiff(opts: BuildDiffOptions): SyncDiff {
   const fields = enabledFields(sync.columnMap);
   const matchKey = sync.matchBy;
 
-  // Индекс currentRows по matchBy. Дубликаты — last-wins, добавляем warning?
-  // Для простоты — last-wins, считаем дубликат как ошибку модели данных.
-  const index = new Map<string, SyncRowSnapshot>();
-  const indexKeyForRow = (r: SyncRowSnapshot): string | null => {
-    if (matchKey === 'article') return r.article ? r.article.trim().toLowerCase() : null;
-    // matchBy=sku — у row есть productId (sku в нашей схеме), но fallback на article если sku нет
-    return r.productId ? String(r.productId) : null;
-  };
+  const index = new Map<string, SyncRowSnapshot | null>();
+  const products = new Set<string>();
+  const repeated = new Set<string>();
+  const keyOf = (article: string | null, id?: string | null) =>
+    (matchKey === 'article' ? article?.trim().toLowerCase() : id) ?? '';
   for (const r of currentRows) {
-    const k = indexKeyForRow(r);
-    if (k) index.set(k, r);
+    const key = keyOf(r.article, r.productId);
+    if (key) index.set(key, index.has(key) ? null : r);
+  }
+  for (const product of ozonProducts) {
+    const key = keyOf(product.article, product.id);
+    if (products.has(key)) repeated.add(key);
+    products.add(key);
   }
 
-  const matchedKeys = new Set<string>();
   const changes: CellChange[] = [];
   let newRows = 0;
   let updatedRows = 0;
@@ -329,13 +345,20 @@ export function buildSyncDiff(opts: BuildDiffOptions): SyncDiff {
   for (const r of currentRows) resultRowsById.set(r.id, r);
 
   for (const product of ozonProducts) {
-    const productKey =
-      matchKey === 'article'
-        ? (product.article ?? '').trim().toLowerCase()
-        : String(product.id ?? '');
-    if (!productKey) continue;
-
+    const productKey = keyOf(product.article, product.id);
+    if (!productKey || !fields.length) continue;
     const existing = index.get(productKey);
+    if (existing === null || repeated.has(productKey) ||
+        (existing?.productId && existing.productId !== product.id) ||
+        (sync.accountId && product.marketplaceAccountId !== undefined && sync.accountId !== product.marketplaceAccountId)) {
+      changes.push({
+        rowKey: product.article ?? '', rowName: product.name, field: 'article', fieldLabel: 'Строка',
+        before: existing?.article ?? null, after: null, action: 'skip',
+        reason: 'Неоднозначный товар или другой магазин. Проверьте артикул и привязку.',
+      });
+      skippedRows += 1;
+      continue;
+    }
 
     if (!existing) {
       // CREATE: новая строка со всеми включёнными полями.
@@ -363,12 +386,11 @@ export function buildSyncDiff(opts: BuildDiffOptions): SyncDiff {
         });
         cellsChanged += 1;
       }
+      if (newRow === baseRow) continue;
       newRows += 1;
       resultRowsById.set(newRow.id, newRow);
       continue;
     }
-
-    matchedKeys.add(productKey);
 
     // UPDATE: cell-by-cell. Сначала проверяем policy='skip'.
     if (sync.conflictPolicy === 'skip') {
@@ -407,6 +429,17 @@ export function buildSyncDiff(opts: BuildDiffOptions): SyncDiff {
       const stringAfter = after === null ? '' : String(after);
       if (stringBefore === stringAfter) continue;
 
+      const binding = existing.bindings[field] as { mode?: string } | undefined;
+      const formula = existing.inputs[field];
+      if (binding?.mode === 'block_ref' || (typeof formula === 'string' && formula.trim().startsWith('='))) {
+        changes.push({
+          rowKey: existing.article, rowName: existing.name, field, fieldLabel: FIELD_LABELS[field],
+          before, after, action: 'skip', reason: 'Сохранена привязка или формула.',
+        });
+        rowSkippedCells += 1;
+        continue;
+      }
+
       // policy === 'fill-empty' — обновляем только пустые ячейки.
       if (sync.conflictPolicy === 'fill-empty') {
         if (!isEmpty(before, sync.treatZeroAsEmpty)) {
@@ -441,7 +474,7 @@ export function buildSyncDiff(opts: BuildDiffOptions): SyncDiff {
     cellsSkipped += rowSkippedCells;
     if (rowHasChanges) {
       updatedRows += 1;
-      resultRowsById.set(modifiedRow.id, modifiedRow);
+      resultRowsById.set(modifiedRow.id, { ...modifiedRow, productId: product.id });
     }
   }
 
@@ -450,13 +483,12 @@ export function buildSyncDiff(opts: BuildDiffOptions): SyncDiff {
   // Финальный список — сначала исходный порядок текущих строк (с правками),
   // затем новые строки (в порядке их появления в ozonProducts).
   const resultRows: SyncRowSnapshot[] = [];
-  const newRowIds = new Set<string>();
+  const existingIds = new Set(currentRows.map(r => r.id));
   for (const r of currentRows) {
     resultRows.push(resultRowsById.get(r.id) ?? r);
   }
   for (const [id, row] of resultRowsById) {
-    if (!currentRows.some((r) => r.id === id) && !newRowIds.has(id)) {
-      newRowIds.add(id);
+    if (!existingIds.has(id)) {
       resultRows.push(row);
     }
   }

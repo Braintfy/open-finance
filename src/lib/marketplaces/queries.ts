@@ -5,7 +5,7 @@
 import { and, desc, eq, inArray, lt, or, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import {
-  MIN_STALE_MINUTES, ownedJob, requireJobRecord, STALE_RUNNING_MINUTES, type SyncJobScope,
+  lockSyncAccount, MIN_STALE_MINUTES, ownedJob, requireJobRecord, STALE_RUNNING_MINUTES, type SyncJobScope,
 } from './ozon/sync/job-scope';
 import {
   marketplaceAccounts,
@@ -392,8 +392,7 @@ export async function createSyncJob(input: {
 }): Promise<OzonSyncJob> {
   // Serialise only admission, never hold a transaction open during an API call.
   return db.transaction(async (tx) => {
-    const key = `ozon-sync:${input.tenantId}:${input.accountId}`.toLowerCase();
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+    await lockSyncAccount(tx, input);
     if (input.reclaimAfterMinutes !== false) {
       await expireInactiveJobs(tx, {
         tenantId: input.tenantId,

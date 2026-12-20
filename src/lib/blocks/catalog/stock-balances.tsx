@@ -14,7 +14,7 @@
 
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { z } from 'zod';
 import {
   AlertTriangle,
@@ -27,11 +27,11 @@ import {
 } from 'lucide-react';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
-import { useReportBlockLoading } from '@/components/blocks/use-block-loading';
-import {
-  emitStockChanged,
-  useStockChangedListener,
-} from '@/lib/blocks/use-stock-changed';
+import { useStockRead } from '@/lib/blocks/use-stock-read';
+import { useStockAccess } from '@/lib/blocks/use-stock-access';
+import { stockSource } from '@/lib/blocks/stock-sources';
+import Link from 'next/link';
+import { emitStockChanged } from '@/lib/blocks/use-stock-changed';
 import {
   KopecksRow,
   SettingsSection,
@@ -43,7 +43,7 @@ import { CostSourceDialog } from '@/components/stock/cost-source-dialog';
 import { MatchingDialog } from '@/components/stock/matching-dialog';
 import { OpeningDialog } from '@/components/stock/opening-dialog';
 import { OzonImportDialog } from '@/components/stock/ozon-import-dialog';
-import { formatMoney, stockFetch } from '@/components/stock/stock-api';
+import { formatMoney } from '@/components/stock/stock-api';
 import type { BlockDef, BlockRenderProps, BlockSettingsFormProps } from '../types';
 
 export const StockBalancesConfigSchema = z.object({
@@ -53,7 +53,7 @@ export const StockBalancesConfigSchema = z.object({
   onlyLow: z.boolean().default(false),
   /** Показывать колонки складов Ozon (FBO/FBS). */
   showExternal: z.boolean().default(true),
-  /** Показывать «Дней запаса» (считается по заказам Ozon за 30 дней). */
+  /** Показывать «Дней запаса» (считается по продажам Ozon за 30 дней). */
   showDaysOfSupply: z.boolean().default(true),
   /** tri-state: true/false — настройка блока, null — глобальная (blocks.mdc). */
   showKopecks: z.boolean().nullable().default(null),
@@ -90,13 +90,16 @@ type BalanceRow = {
   totalValueKopecks: number;
   ledgerValueKopecks: number;
   costBasis: string;
-  salesPerDay: number;
+  salesPerDay: number | null;
   daysOfSupply: number | null;
   isLow: boolean;
   noCost: boolean;
+  knownUnitCost: boolean;
 };
 
 type BalancesResponse = {
+  truncated?: boolean;
+  velocityKnown?: boolean;
   places: PlaceRow[];
   rows: BalanceRow[];
   unmatched: Array<{ externalId: string; externalSku: string | null; qty: number }>;
@@ -122,50 +125,21 @@ const STICKY_BODY: React.CSSProperties = {
 const STICKY_HEAD: React.CSSProperties = { ...STICKY_BODY, zIndex: 45 };
 const STICKY_TOTALS: React.CSSProperties = { ...STICKY_BODY, zIndex: 36 };
 
-function RenderStockBalances({ instance }: BlockRenderProps) {
+function RenderStockBalances({ instance, tenantId }: BlockRenderProps) {
+  const { canEdit, retryAccess } = useStockAccess(tenantId);
   const config = useMemo(() => parseConfig(instance.config), [instance.config]);
   const { settings: globalSettings } = useFormatSettings();
 
-  const [data, setData] = useState<BalancesResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  useReportBlockLoading(loading);
-  const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<'import' | 'match' | 'opening' | 'cost' | null>(
     null,
   );
-  const mountedRef = useRef(true);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const fetchData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    const params = new URLSearchParams();
-    if (config.onlyLow) params.set('onlyLow', '1');
-    if (config.hideZero) params.set('hideZero', '1');
-    const res = await stockFetch<BalancesResponse>(`/api/stock/balances?${params}`);
-    if (!mountedRef.current) return;
-    setLoading(false);
-    if (!res.ok) {
-      setError(res.error);
-      setData(null);
-      return;
-    }
-    setData(res.data);
-  }, [config.onlyLow, config.hideZero]);
-
-  useEffect(() => {
-    fetchData();
-  }, [fetchData]);
-
-  // Остатки и «деньги в товаре» меняет ЛЮБОЙ проведённый документ, откуда бы
-  // его ни завели: быстрый ввод, лента, списание просрочки, импорт продаж.
-  useStockChangedListener(fetchData, instance.id);
+  const params = new URLSearchParams();
+  if (config.onlyLow) params.set('onlyLow', '1');
+  if (config.hideZero) params.set('hideZero', '1');
+  const { data, loading, error, fetchData } = useStockRead<BalancesResponse>(
+    `/api/stock/balances?${params}`, instance.id,
+  );
 
   /** Свой рефреш + сигнал соседям: сопоставление и себестоимость двигают их цифры. */
   const onDataChanged = useCallback(() => {
@@ -198,32 +172,20 @@ function RenderStockBalances({ instance }: BlockRenderProps) {
   }, [data, config.showExternal]);
 
   const totals = data?.totals;
+  const source = stockSource('stock.balances', data);
+  const valuation = source.values.value;
+  const isIncomplete = data != null && valuation == null;
+  const cut = data?.truncated ?? ((data?.rows.length ?? 0) >= 1000);
 
-  // Publisher ВЫШЕ early-returns (rules-of-hooks): при загрузке/ошибке
-  // публикуем нули, а не пропускаем хук.
   useBlockValuePublisher(instance.id, {
-    value: totals?.totalValueKopecks ?? 0,
-    stockValueKopecks: totals?.totalValueKopecks ?? 0,
-    ledgerValueKopecks: totals?.ledgerValueKopecks ?? 0,
-    itemsCount: totals?.itemsCount ?? 0,
-    totalQty: totals?.totalQty ?? 0,
-    lowCount: totals?.lowCount ?? 0,
-    noCostCount: totals?.noCostCount ?? 0,
-    unmatchedCount: totals?.unmatchedCount ?? 0,
+    ...source.published,
     label: instance.appearance?.title ?? 'Склад · Остатки',
-    __money: 'value,stockValueKopecks,ledgerValueKopecks',
-    __labels:
-      'value=Деньги в товаре (всего),stockValueKopecks=Деньги в товаре (всего),' +
-      'ledgerValueKopecks=Деньги на своём складе,itemsCount=Позиций,' +
-      'totalQty=Штук всего,lowCount=Заканчивается,noCostCount=Без себестоимости,' +
-      'unmatchedCount=Не сопоставлено',
-    __aiContext: JSON.stringify({
+    __aiContext: !data ? null : JSON.stringify({
       module: 'stock',
       block: 'stock.balances',
-      itemsCount: totals?.itemsCount ?? 0,
-      lowCount: totals?.lowCount ?? 0,
-      noCostCount: totals?.noCostCount ?? 0,
-      unmatchedCount: totals?.unmatchedCount ?? 0,
+      ...source.values,
+      totalsIncomplete: isIncomplete,
+      rowsTruncated: cut,
       // Топ-5 «горит» — этого хватает ИИ, чтобы дать осмысленный совет по закупке.
       lowItems: (data?.rows ?? [])
         .filter((r) => r.isLow)
@@ -231,11 +193,12 @@ function RenderStockBalances({ instance }: BlockRenderProps) {
         .map((r) => ({ sku: r.sku, name: r.name, qty: r.totalQty, days: r.daysOfSupply })),
       // Неликвид: остаток есть, продаж нет. Без этих строк skill-промпт обещал
       // анализ, которого ИИ физически не мог сделать (см. block-skills/stock.ts).
-      deadStock: (data?.rows ?? [])
+      velocityKnown: data.velocityKnown === true,
+      deadStock: (data.velocityKnown ? data.rows : [])
         .filter((r) => r.totalQty > 0 && r.salesPerDay === 0)
         .sort((a, b) => b.totalValueKopecks - a.totalValueKopecks)
         .slice(0, 5)
-        .map((r) => ({ sku: r.sku, name: r.name, qty: r.totalQty, valueKopecks: r.totalValueKopecks })),
+        .map((r) => ({ sku: r.sku, name: r.name, qty: r.totalQty, valueKopecks: r.noCost ? null : r.totalValueKopecks })),
       // Что сопоставить первым — по остатку канала, который висит в карантине.
       unmatchedTop: (data?.unmatched ?? [])
         .slice()
@@ -255,11 +218,11 @@ function RenderStockBalances({ instance }: BlockRenderProps) {
   return (
     <Card className="flex h-full min-w-0 flex-col overflow-hidden p-0">
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/40 px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <Warehouse className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
           <span className="truncate text-[11px] font-medium text-muted-foreground">
             {totals
-              ? `${totals.itemsCount} позиций · ${formatMoney(totals.totalValueKopecks, showKopecks)} ₽ в товаре`
+              ? `Позиций: ${totals.itemsCount}${cut ? '+' : ''} · Оценка: ${valuation == null ? '—' : formatMoney(valuation, showKopecks) + ' ₽'}`
               : 'Остатки склада'}
           </span>
           {totals && totals.lowCount > 0 && (
@@ -268,7 +231,7 @@ function RenderStockBalances({ instance }: BlockRenderProps) {
               заканчивается: {totals.lowCount}
             </span>
           )}
-          {totals && totals.unmatchedCount > 0 && (
+          {totals && totals.unmatchedCount > 0 && (canEdit ? (
             <button
               type="button"
               onClick={() => setDialog('match')}
@@ -278,28 +241,41 @@ function RenderStockBalances({ instance }: BlockRenderProps) {
               <Link2 className="h-2.5 w-2.5" />
               не сопоставлено: {totals.unmatchedCount}
             </button>
-          )}
+          ) : <span className="text-[11px] text-rose-700 dark:text-rose-300">Не сопоставлено · {totals.unmatchedCount}</span>)}
         </div>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex min-w-0 flex-wrap items-center gap-1">
           <Button size="sm" variant="ghost" className="h-6 px-1.5" onClick={fetchData} title="Обновить">
             <RefreshCw className={'h-3 w-3' + (loading ? ' animate-spin' : '')} />
           </Button>
-          <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => setDialog('import')}>
-            <Download className="h-3 w-3" /> Из Ozon
-          </Button>
-          <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => setDialog('match')}>
-            <Link2 className="h-3 w-3" /> Сопоставить
-          </Button>
-          <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => setDialog('opening')}>
-            <ClipboardList className="h-3 w-3" /> Остатки
-          </Button>
-          <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => setDialog('cost')}>
-            <Scale className="h-3 w-3" /> Себестоимость
-          </Button>
+          {canEdit ? <>
+            <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => setDialog('import')}>
+              <Download className="h-3 w-3" /> Из Ozon
+            </Button>
+            <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => setDialog('match')}>
+              <Link2 className="h-3 w-3" /> Сопоставить
+            </Button>
+            <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => setDialog('opening')}>
+              <ClipboardList className="h-3 w-3" /> Остатки
+            </Button>
+            <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => setDialog('cost')}>
+              <Scale className="h-3 w-3" /> Цены для юнит-экономики
+            </Button>
+          </> : <Link href="/app/warehouse?tab=costs" className="text-xs text-primary underline">Себестоимость</Link>}
         </div>
       </div>
+      {retryAccess}
 
       <div className="min-h-0 min-w-0 flex-1 overflow-auto">
+        {data?.velocityKnown === false && config.showDaysOfSupply && <p className="px-3 py-1 text-[11px] text-muted-foreground">
+          Дни запаса недоступны. Проверьте начисления за 30 полных дней и привязки проданных SKU.
+        </p>}
+        {isIncomplete && (
+          <div className="px-3 py-1 text-[11px] text-amber-800 dark:text-amber-300">
+            {cut ? 'Показана часть позиций. Общая стоимость недоступна.' :
+              'Итоговая оценка недоступна. Проверьте цены закупок, сопоставление и отрицательные остатки.'}{' '}
+            {canEdit && <Link href="/app/warehouse?tab=costs" className="underline">Себестоимость</Link>}
+          </div>
+        )}
         {error ? (
           <div className="flex h-full items-center justify-center px-4 text-center text-[12px] text-muted-foreground">
             {error}
@@ -311,12 +287,15 @@ function RenderStockBalances({ instance }: BlockRenderProps) {
         ) : data.rows.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
             <p className="text-[12px] text-muted-foreground">
-              Номенклатуры пока нет. Начните с импорта товаров из Ozon — артикулы и
-              сшивка с каналом заведутся автоматически.
+              {config.onlyLow || config.hideZero
+                ? 'Нет товаров по выбранным фильтрам.'
+                : canEdit ? 'Добавьте товары или импортируйте их из Ozon.' : 'На складе пока нет товаров.'}
             </p>
-            <Button size="sm" onClick={() => setDialog('import')}>
-              <Download className="h-3.5 w-3.5" /> Импортировать из Ozon
-            </Button>
+            {canEdit && !config.onlyLow && !config.hideZero && (
+              <Button size="sm" onClick={() => setDialog('import')}>
+                <Download className="h-3.5 w-3.5" /> Импортировать из Ozon
+              </Button>
+            )}
           </div>
         ) : (
           <table className="w-full border-separate border-spacing-0 text-[12px]">
@@ -335,10 +314,10 @@ function RenderStockBalances({ instance }: BlockRenderProps) {
                 ))}
                 {externalSources.map((s) => (
                   <th key={s} className="whitespace-nowrap bg-card px-2 py-1.5 text-right font-medium">
-                    Ozon {s}
+                    Ozon {s}{/fbs/i.test(s) && ' (справочно)'}
                   </th>
                 ))}
-                <th className="bg-card px-2 py-1.5 text-right font-medium">Итого</th>
+                <th className="bg-card px-2 py-1.5 text-right font-medium" title="Остаток по журналу плюс FBO. FBS учитывается на своём складе.">Итого</th>
                 <th className="bg-card px-2 py-1.5 text-right font-medium">Себест.</th>
                 <th className="bg-card px-2 py-1.5 text-right font-medium">Стоимость</th>
                 {config.showDaysOfSupply && (
@@ -355,8 +334,8 @@ function RenderStockBalances({ instance }: BlockRenderProps) {
                   >
                     {/* flex + min-w-0 внутри ячейки, а не на самой <td>:
                         display:flex на ячейке ломает раскладку таблицы. */}
-                    <div className="flex min-w-0 flex-col">
-                      <span className="truncate">{row.name || row.sku}</span>
+                    <div className="flex min-w-0 max-w-[clamp(8rem,34vw,16rem)] flex-col">
+                      <span className="truncate" title={row.name || row.sku}>{row.name || row.sku}</span>
                       <span className="truncate font-mono text-[10px] text-muted-foreground">
                         {row.sku}
                         {row.noCost && ' · нет себестоимости'}
@@ -384,7 +363,7 @@ function RenderStockBalances({ instance }: BlockRenderProps) {
                     {row.totalQty.toLocaleString('ru-RU')}
                   </td>
                   <td className="border-t border-border/40 px-2 py-1.5 text-right tabular-nums">
-                    {row.unitCostKopecks > 0 ? formatMoney(row.unitCostKopecks, showKopecks) : '—'}
+                    {row.knownUnitCost ? formatMoney(row.unitCostKopecks, showKopecks) : '—'}
                     {row.isOverride && (
                       <span className="ml-1 text-[9px] text-muted-foreground" title="Ручной override себестоимости">
                         ✎
@@ -392,7 +371,7 @@ function RenderStockBalances({ instance }: BlockRenderProps) {
                     )}
                   </td>
                   <td className="border-t border-border/40 px-2 py-1.5 text-right tabular-nums">
-                    {formatMoney(row.totalValueKopecks, showKopecks)}
+                    {row.noCost || row.totalQty < 0 || row.ledgerQty < 0 ? '—' : formatMoney(row.totalValueKopecks, showKopecks)}
                   </td>
                   {config.showDaysOfSupply && (
                     <td
@@ -415,7 +394,7 @@ function RenderStockBalances({ instance }: BlockRenderProps) {
                   className="isolate overflow-hidden border-t border-border bg-card px-2 py-1.5"
                   style={STICKY_TOTALS}
                 >
-                  Итого
+                  {cut ? 'Показано' : 'Итого'}
                 </td>
                 {ledgerPlaces.map((p) => (
                   <td key={p.id} className="border-t border-border bg-card px-2 py-1.5 text-right tabular-nums">
@@ -436,7 +415,7 @@ function RenderStockBalances({ instance }: BlockRenderProps) {
                 </td>
                 <td className="border-t border-border bg-card px-2 py-1.5" />
                 <td className="border-t border-border bg-card px-2 py-1.5 text-right tabular-nums">
-                  {formatMoney(data.totals.totalValueKopecks, showKopecks)}
+                  {valuation == null ? '—' : formatMoney(valuation, showKopecks)}
                 </td>
                 {config.showDaysOfSupply && (
                   <td className="border-t border-border bg-card px-2 py-1.5" />
@@ -448,22 +427,22 @@ function RenderStockBalances({ instance }: BlockRenderProps) {
       </div>
 
       <OzonImportDialog
-        open={dialog === 'import'}
+        open={canEdit && dialog === 'import'}
         onClose={() => setDialog(null)}
         onDone={onDataChanged}
       />
       <MatchingDialog
-        open={dialog === 'match'}
+        open={canEdit && dialog === 'match'}
         onClose={() => setDialog(null)}
         onDone={onDataChanged}
       />
       <OpeningDialog
-        open={dialog === 'opening'}
+        open={canEdit && dialog === 'opening'}
         onClose={() => setDialog(null)}
         onSaved={onDataChanged}
       />
       <CostSourceDialog
-        open={dialog === 'cost'}
+        open={canEdit && dialog === 'cost'}
         onClose={() => setDialog(null)}
         onDone={onDataChanged}
       />
@@ -498,7 +477,7 @@ function SettingsForm({ config, onChange }: BlockSettingsFormProps) {
       <SettingsSection label="Колонки">
         <SettingsToggleRow
           label="Склады Ozon"
-          description="FBO и FBS — остаток отдаёт Ozon, журнал его не ведёт"
+          description="FBO входит в итог. FBS показан справочно и уже учтён на своём складе."
           checked={parsed.showExternal}
           onCheckedChange={(v) => set('showExternal', v)}
         />
@@ -523,7 +502,7 @@ export const StockBalancesBlock: BlockDef = {
   icon: Warehouse,
   defaultSize: { w: 12, h: 10 },
   minSize: { w: 6, h: 5 },
-  minContentSize: { w: 420, h: 200 },
+  minContentSize: { w: 280, h: 200 },
   pages: ['warehouse', '*'],
   configSchema: StockBalancesConfigSchema,
   defaultConfig: () => StockBalancesConfigSchema.parse({}),

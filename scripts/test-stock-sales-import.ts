@@ -1,4 +1,4 @@
-// PURPOSE: Smoke-тесты чистого разбора выгрузок продаж WB / Яндекс.Маркета
+// PURPOSE: Smoke-тесты разбора и применения выгрузок продаж WB / Яндекс.Маркета
 // (src/lib/stock/import-sales.ts). Канон — docs/STOCK_MODULE_DESIGN.md §12.3
 // (каналы учитываются с первого дня), §4.3 (возвраты), §4.8.9 (идемпотентность).
 //
@@ -20,6 +20,10 @@
 //
 // Запуск: pnpm tsx scripts/test-stock-sales-import.ts
 
+import { createRequire } from 'node:module';
+import { drizzle } from 'drizzle-orm/pg-proxy';
+import { StockError } from '../src/lib/stock/errors';
+import type { DocPayload } from '../src/lib/stock/posting';
 import {
   aggregateSales,
   buildSalesDocPlans,
@@ -300,6 +304,17 @@ function row(patch: Partial<ParsedSaleRow> & { qty: number }): ParsedSaleRow {
 }
 
 {
+  const sheet = parseSalesSheet([
+    ['Дата', 'Артикул', 'Количество', 'Сумма'],
+    ['01.08.2026', 'A', '1', '50,00'],
+    ['01.08.2026', 'A', '-1', '75,01'],
+  ], { channel: 'wb', mapping: { date: 0, externalId: 1, qty: 2, revenue: 3 } });
+  ok('при нулевом количестве видна разница в деньгах', sheet.ok &&
+    sheet.warnings.some((w) => w.includes('-25,01')));
+  if (sheet.ok) eq('денежная разница не создаёт движения', aggregateSales(sheet.rows), []);
+}
+
+{
   // Возвратов больше, чем продаж → отдельный приходный документ.
   const plans = buildSalesDocPlans(
     aggregateSales([
@@ -316,6 +331,10 @@ function row(patch: Partial<ParsedSaleRow> & { qty: number }): ParsedSaleRow {
   eq('в продаже 4 шт', sale?.qtyTotal, 4);
   eq('возврат — SPD-60', ret?.lines[0].externalId, 'SPD-60');
   eq('в возврате 2 шт (нетто)', ret?.qtyTotal, 2);
+  eq('выручка после возврата сохраняет знак', ret?.revenueKopecks, -120_000);
+  eq('знак суммы не зависит от знака нетто-количества', buildSalesDocPlans(aggregateSales([
+    row({ qty: 2, revenueKopecks: 100 }), row({ qty: -1, revenueKopecks: -180 }),
+  ]), 'wb')[0].revenueKopecks, -80);
   ok('количества в строках всегда положительные', (ret?.lines ?? []).every((l) => l.qty > 0));
   eq('цена продажи за штуку', sale?.lines[0].unitPriceKopecks, 50_000);
 }
@@ -378,5 +397,85 @@ console.log('\n=== Автоподбор колонок отдельно (для 
   );
 }
 
-console.log(`\n${failed === 0 ? '✅' : '❌'} passed: ${passed}, failed: ${failed}\n`);
-process.exit(failed === 0 ? 0 : 1);
+// Изолированный клиент и документы в памяти. Никаких обращений к сервисам или БД.
+async function testApply() {
+  const load = createRequire(__filename);
+  const undo: (() => void)[] = [];
+  function stub(path: string, exports: object) {
+    const filename = load.resolve('../src/lib/' + path + '.ts');
+    const old = load.cache[filename];
+    undo.push(() => { load.cache[filename] = old; });
+    load.cache[filename] = { ...module, filename, id: filename, loaded: true, exports };
+  }
+  const ctx = { tenantId: 'tenant', userId: 'user' };
+  const posted: DocPayload[] = [];
+  let draft = false;
+  let locked = true;
+  let concurrent = false;
+  const client = drizzle(async (sql, args) => {
+    if (!args.includes(ctx.tenantId)) throw new Error('Не указан продавец');
+    if (sql.includes('from "stock_item_links"')) return { rows: [['SPD-60', null, 'item', 2, 750, null]] };
+    if (sql.includes('from "stock_items"')) return { rows: [] };
+    if (sql.includes('from "stock_docs"')) {
+      return { rows: draft ? [['import:wb', 'wb:sales:2026-08-01', 'draft', '2026-08-01']] :
+        posted.filter((p) => args.includes(p.source)).map((p) => [p.source, p.sourceRef, 'posted', p.docDate]) };
+    }
+    throw new Error('Неожиданный запрос при импорте');
+  });
+  stub('db/client', { db: client });
+  stub('stock/posting', {
+    createAndPostDoc: async (_: unknown, doc: DocPayload) => {
+      if (locked) throw new StockError('period_locked', 'Период закрыт');
+      if (concurrent) throw new Error('conflict', { cause: { code: '23505', constraint_name: 'stock_docs_source_idx' } });
+      posted.push(doc);
+      return { docId: String(posted.length) };
+    },
+  });
+  try {
+    const { applySalesImport } = load('../src/lib/stock/import-sales-apply.ts') as typeof import('../src/lib/stock/import-sales-apply');
+    const lines = [
+      row({ qty: 2, revenueKopecks: 2000 }),
+      row({ date: '2026-08-02', qty: -1, revenueKopecks: -900 }),
+      row({ externalId: 'unknown', qty: -1, revenueKopecks: -700 }),
+    ];
+    const run = (dryRun = false, channel: 'wb' | 'yandex' = 'wb') => applySalesImport(ctx, lines, { channel, dryRun });
+    const preview = await run(true);
+    eq('в превью возврат уменьшает выручку', preview.totals.revenueKopecks, 1100);
+    eq('знак несопоставленного возврата', preview.totals.unmatchedRevenueKopecks, -700);
+    eq('превью не проводит документы', posted.length, 0);
+    const blocked = await run().catch((e: unknown) => e);
+    ok('закрытый день отклонён при атомарной проводке', blocked instanceof StockError && blocked.code === 'period_locked');
+    eq('отказ не занимает ключ импорта', posted.length, 0);
+    locked = false;
+    draft = true;
+    const conflict = await run().catch((e: unknown) => e);
+    ok('старый черновик требует проверки', conflict instanceof StockError &&
+      conflict.code === 'wrong_status' && /черновик/i.test(conflict.message));
+    eq('конфликт найден до записи любого дня', posted.length, 0);
+    draft = false;
+    concurrent = true;
+    const race = await run().catch((e: unknown) => e);
+    ok('параллельная загрузка требует обновить превью', race instanceof StockError &&
+      race.code === 'wrong_status' && race.message.includes('01.08.2026'));
+    concurrent = false;
+    const result = await run();
+    eq('выручка применения совпадает с превью', result.totals.revenueKopecks, 1100);
+    eq('продажа и возврат имеют разные ключи', posted.map((d) => d.sourceRef),
+      ['wb:sales:2026-08-01', 'wb:returns:2026-08-02']);
+    eq('возврат приходует комплект по оценке', posted[1]?.lines[0], {
+      itemId: 'item', direction: 'in', qty: 2, unitPriceKopecks: 750, isEstimated: true,
+    });
+    eq('повторная загрузка пропускает оба движения', (await run()).totals.docsSkipped, 2);
+    eq('у Яндекс Маркета свой набор ключей', (await run(false, 'yandex')).totals.docsCreated, 2);
+  } finally {
+    for (const restore of undo.reverse()) restore();
+  }
+}
+
+testApply().then(() => {
+  console.log(`\n${failed === 0 ? '✅' : '❌'} passed: ${passed}, failed: ${failed}\n`);
+  process.exitCode = failed === 0 ? 0 : 1;
+}).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

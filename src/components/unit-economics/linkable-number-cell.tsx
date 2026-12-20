@@ -9,8 +9,7 @@ import { cn } from '@/lib/utils';
 import { UnitCellBindingDialog } from './unit-cell-binding-dialog';
 import type { UnitCellBinding } from '@/lib/unit-economics/types';
 import { rublesToKopecks } from '@/lib/unit-economics/types';
-import { isBindingActive, resolveBindingValue } from '@/lib/unit-economics/bindings';
-import { useAllBlockValuesFlat } from '@/lib/unit-economics/use-live-block-values';
+import { isBindingActive } from '@/lib/unit-economics/bindings';
 import { useFormatSettings, formatRublesWithSettings } from '@/lib/format-settings';
 
 type Props = {
@@ -18,8 +17,11 @@ type Props = {
   fieldLabel: string;
   /** Текущее ручное значение */
   value: number;
+  empty?: boolean;
+  onClear?: () => void;
   onValueChange: (value: number) => void;
   binding: UnitCellBinding | undefined;
+  linkedValue: number | null;
   onBindingChange: (binding: UnitCellBinding | undefined) => void;
   /** Ширина и высота — таблица задаёт CSS извне */
   className?: string;
@@ -36,16 +38,18 @@ type Props = {
 
 function parseInput(text: string): number {
   const normalized = text.replace(/\s/g, '').replace(',', '.');
-  const parsed = Number.parseFloat(normalized);
-  return Number.isFinite(parsed) ? parsed : 0;
+  return Number(normalized);
 }
 
 export function LinkableNumberCell({
   selfBlockId,
   fieldLabel,
   value,
+  empty = false,
+  onClear,
   onValueChange,
   binding,
+  linkedValue,
   onBindingChange,
   className,
   style,
@@ -57,7 +61,7 @@ export function LinkableNumberCell({
   align = 'right',
 }: Props) {
   const [pickerOpen, setPickerOpen] = useState(false);
-  const liveValues = useAllBlockValuesFlat();
+  const [draft, setDraft] = useState<string | null>(null);
   const { settings } = useFormatSettings();
 
   /**
@@ -76,14 +80,13 @@ export function LinkableNumberCell({
   };
 
   const isLinked = isBindingActive(binding);
-  const linkedValue = isLinked ? resolveBindingValue(binding, liveValues) : null;
-  const displayValue = isLinked && linkedValue !== null ? linkedValue : value;
 
   const inputValue = isLinked
     ? linkedValue === null
       ? '—'
       : formatValue(linkedValue)
-    : formatValue(value);
+    : empty ? '' : formatValue(value);
+  const editValue = empty ? '' : String(value);
 
   return (
     <div
@@ -97,7 +100,7 @@ export function LinkableNumberCell({
       title={
         isLinked
           ? `Привязано: ${binding?.ref?.label ?? 'блок'}${
-              linkedValue === null ? ' (источник недоступен — fallback)' : ''
+              linkedValue === null ? ' (источник недоступен)' : ''
             }`
           : `Введите ${fieldLabel}${unit ? ', ' + unit : ''}`
       }
@@ -108,21 +111,31 @@ export function LinkableNumberCell({
         readOnly={isLinked}
         tabIndex={isLinked ? -1 : 0}
         onClick={isLinked ? () => setPickerOpen(true) : undefined}
-        value={inputValue}
-        onChange={
-          isLinked
-            ? undefined
-            : (e) => {
-                let next = parseInput(e.target.value);
-                if (typeof min === 'number') next = Math.max(min, next);
-                if (typeof max === 'number') next = Math.min(max, next);
-                void step;
-                onValueChange(next);
-              }
-        }
+        aria-label={fieldLabel}
+        aria-invalid={!isLinked && empty || undefined}
+        placeholder={!isLinked && empty ? 'Введите' : undefined}
+        value={draft ?? inputValue}
+        onFocus={isLinked ? undefined : () => setDraft(editValue)}
+        onChange={isLinked ? undefined : event => setDraft(event.target.value)}
+        onKeyDown={event => {
+          if (event.key === 'Enter') event.currentTarget.blur();
+          if (event.key === 'Escape') { event.currentTarget.value = editValue; event.currentTarget.blur(); }
+        }}
+        onBlur={isLinked ? undefined : event => {
+          setDraft(null);
+          if (event.target.value === editValue) return;
+          if (!event.target.value.trim()) { onClear?.(); return; }
+          let next = parseInput(event.target.value);
+          if (!Number.isFinite(next)) return;
+          if (typeof min === 'number') next = Math.max(min, next);
+          if (typeof max === 'number') next = Math.min(max, next);
+          void step;
+          onValueChange(next);
+        }}
         className={cn(
           'h-full flex-1 min-w-0 border-0 bg-transparent px-1.5 tabular-nums outline-none placeholder:text-muted-foreground/60',
           align === 'right' ? 'text-right' : 'text-left',
+          !isLinked && empty && 'bg-amber-50 placeholder:text-amber-700 dark:bg-amber-950/40 dark:placeholder:text-amber-300',
           isLinked && 'cursor-pointer select-none',
           isLinked && linkedValue === null && 'text-amber-700 dark:text-amber-400',
         )}
@@ -139,16 +152,16 @@ export function LinkableNumberCell({
       >
         {isLinked ? <Link2 className="h-3 w-3" /> : <Link2Off className="h-3 w-3" />}
       </button>
-      <UnitCellBindingDialog
+      {pickerOpen && <UnitCellBindingDialog
         open={pickerOpen}
         onOpenChange={setPickerOpen}
         selfBlockId={selfBlockId}
         fieldLabel={fieldLabel}
         binding={binding}
         money={money}
-        currentManualValue={value}
+        currentManualValue={empty ? undefined : value}
         onSave={onBindingChange}
-      />
+      />}
     </div>
   );
 }

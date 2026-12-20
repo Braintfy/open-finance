@@ -10,6 +10,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 import { requireTenantRoute } from '@/lib/auth/guards';
+import { requireStockWrite } from '@/lib/stock/access';
 import { getStockItemCard, listStockItems } from '@/lib/stock/queries';
 import { createStockItem, deleteStockItem, updateStockItem } from '@/lib/stock/items';
 import { stockErrorResponse } from '@/lib/stock/http';
@@ -24,9 +25,9 @@ const ItemSchema = z.object({
   expiryControl: z.boolean().optional(),
   shelfLifeDays: z.number().int().nullable().optional(),
   minQty: z.number().int().min(0).optional(),
-  costOverrideKopecks: z.number().int().min(0).nullable().optional(),
+  costOverrideKopecks: z.number().int().min(0).max(2_000_000_000).nullable().optional(),
   isActive: z.boolean().optional(),
-  note: z.string().nullable().optional(),
+  note: z.string().max(4000).nullable().optional(),
 });
 
 export async function GET(req: NextRequest) {
@@ -59,7 +60,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const t = await requireTenantRoute();
+    const t = await requireStockWrite();
     if (!t.ok) return t.response;
     const parsed = ItemSchema.safeParse(await req.json());
     if (!parsed.success) {
@@ -80,7 +81,7 @@ export async function POST(req: NextRequest) {
 
 export async function PATCH(req: NextRequest) {
   try {
-    const t = await requireTenantRoute();
+    const t = await requireStockWrite();
     if (!t.ok) return t.response;
     const id = new URL(req.url).searchParams.get('id');
     if (!id) {
@@ -106,7 +107,7 @@ export async function PATCH(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const t = await requireTenantRoute();
+    const t = await requireStockWrite();
     if (!t.ok) return t.response;
     const id = new URL(req.url).searchParams.get('id');
     if (!id) {

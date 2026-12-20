@@ -1,30 +1,4 @@
-// PURPOSE: Блок «Склад · Сроки годности» (stock.expiry) — партии с истекающим
-// сроком со светофором и списанием в один клик
-// (docs/STOCK_MODULE_DESIGN.md §7 блок 5). Для БАДов это главная окупаемость
-// модуля: просрочка видна ДО того, как превратится в убыток.
-//
-// ЧТО ЗДЕСЬ ПРИНЦИПИАЛЬНО (а не «так получилось»):
-//   • Строка = ПАРТИЯ, а не товар: срок годности живёт в stock_batches, и в
-//     режиме avg только партия знает, что именно протухает.
-//   • Списание идёт обычным документом /api/stock/docs
-//     ({kind:'writeoff', reason:'expired', post:true}) — отдельной «проводки
-//     партии» нет специально, иначе появился бы второй путь списания со своей
-//     арифметикой. Списывается КОЛИЧЕСТВО товара, а партию выбирает движок по
-//     lot_policy (§2.8). Поэтому AlertDialog показывает ИМЕННО ТУ партию,
-//     которую заберёт политика, а не ту, на строке которой нажали: при FEFO это
-//     самый ранний срок, при FIFO — самый ранний приход, и это разные партии.
-//   • Оценка партии — по ТЕКУЩЕЙ себестоимости товара (override, иначе средняя):
-//     именно она уйдёт в потери при списании (§4.4), и ровно так же считает
-//     «Деньги в товаре» блок остатков. `stock_batches.unit_cost_kopecks` —
-//     витринная цена прихода, схема помечает её «для оценки не используется».
-//   • Подтверждение — только AlertDialog: нативный confirm() в проекте запрещён.
-//   • docDate — moscowDateString(new Date()), а не локальные геттеры Date:
-//     иначе документ уезжает в чужой календарный день (грабля Релиза 1).
-//   • Горизонт персистится в config через onConfigChange — голый useState
-//     тихо сбрасывается на дефолт при ре-рендере грида (грабля compareMode).
-//   • Блок БЕЗ периода страницы: срок годности — свойство партии, а не окна
-//     дат, поэтому usesPeriod не ставится.
-//   • Деньги — копейки, публикуются с маркером __money (blocks.mdc).
+// PURPOSE: Preview a dated lot and confirm its physical quantity and exact loss before writing off.
 
 'use client';
 
@@ -51,7 +25,10 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { moscowDateString } from '@/lib/marketplaces/ozon/sync/perf-period';
-import { useReportBlockLoading } from '@/components/blocks/use-block-loading';
+import { useStockRead } from '@/lib/blocks/use-stock-read';
+import { useStockAccess } from '@/lib/blocks/use-stock-access';
+import { stockSource } from '@/lib/blocks/stock-sources';
+import Link from 'next/link';
 import {
   KopecksRow,
   SettingsSection,
@@ -60,7 +37,7 @@ import {
 } from '@/components/blocks/settings';
 import { useFormatSettings } from '@/lib/format-settings';
 import { useBlockValuePublisher } from '@/lib/blocks/values';
-import { emitStockChanged, useStockChangedListener } from '@/lib/blocks/use-stock-changed';
+import { emitStockChanged } from '@/lib/blocks/use-stock-changed';
 import { formatMoney, stockFetch } from '@/components/stock/stock-api';
 import type { StockExpiryResponse } from '@/app/api/stock/expiry/route';
 import type { BlockDef, BlockRenderProps, BlockSettingsFormProps } from '../types';
@@ -92,13 +69,6 @@ function parseConfig(raw: unknown): StockExpiryConfig {
 type ExpiryResponse = Omit<StockExpiryResponse, 'ok'>;
 type ExpiryRow = ExpiryResponse['rows'][number];
 
-/** Как назвать политику партий человеку: «FEFO» само по себе ничего не значит. */
-const LOT_POLICY_LABEL: Record<string, string> = {
-  fefo: 'FEFO (сначала самый ранний срок)',
-  fifo: 'FIFO (сначала самый ранний приход)',
-};
-
-/** Светофор: rose — уже просрочено, amber — горит, muted — просто на радаре. */
 const STATUS_STYLE: Record<string, string> = {
   expired: 'bg-rose-50 text-rose-700 dark:bg-rose-950 dark:text-rose-300',
   critical: 'bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300',
@@ -132,7 +102,8 @@ function formatDaysLeft(daysLeft: number): string {
   return `${daysLeft} дн.`;
 }
 
-function RenderStockExpiry({ instance, onConfigChange }: BlockRenderProps) {
+function RenderStockExpiry({ instance, tenantId, onConfigChange }: BlockRenderProps) {
+  const { canEdit, retryAccess } = useStockAccess(tenantId);
   const config = useMemo(() => parseConfig(instance.config), [instance.config]);
   const { settings: globalSettings } = useFormatSettings();
 
@@ -147,10 +118,6 @@ function RenderStockExpiry({ instance, onConfigChange }: BlockRenderProps) {
     } as unknown as Record<string, unknown>);
   }, []);
 
-  const [data, setData] = useState<ExpiryResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  useReportBlockLoading(loading);
-  const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ExpiryRow | null>(null);
   const mountedRef = useRef(true);
@@ -184,41 +151,17 @@ function RenderStockExpiry({ instance, onConfigChange }: BlockRenderProps) {
 
   const criticalDays = config.criticalDays;
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    // limit — потолок ВИТРИНЫ, а не расчёта: суммы и счётчики роут считает
-    // агрегатом по всем партиям под фильтр и отдельно сообщает totalCount, так
-    // что «Деньги под риском» от этой цифры больше не зависят.
-    const params = new URLSearchParams({
-      horizon: String(horizonDays),
-      critical: String(criticalDays),
-      limit: '300',
-    });
-    const res = await stockFetch<ExpiryResponse>(`/api/stock/expiry?${params}`);
-    if (!mountedRef.current) return;
-    setLoading(false);
-    if (!res.ok) {
-      setError(res.error);
-      setData(null);
-      return;
-    }
-    setData(res.data);
-  }, [horizonDays, criticalDays]);
-
-  useEffect(() => {
-    fetchData();
-  }, [fetchData]);
-
-  // Соседние блоки страницы «Склад» пишут в тот же журнал — после их документа
-  // сроки годности обязаны перечитаться, иначе список партий врёт достоверно.
-  useStockChangedListener(fetchData, instance.id);
+  const params = new URLSearchParams({ horizon: String(horizonDays), critical: String(criticalDays), limit: '300' });
+  const { data, loading, error, setError, fetchData } = useStockRead<ExpiryResponse>(
+    `/api/stock/expiry?${params}`, instance.id,
+  );
 
   // Списание партии: обычный документ writeoff/expired, проводится сразу.
   // Дата — календарный день Москвы: локальные геттеры Date у пользователя
   // западнее UTC отправили бы документ во вчера, то есть в чужой период.
   const writeOff = useCallback(
     async (row: ExpiryRow) => {
+      if (!canEdit || busyId) return;
       setBusyId(row.batchId);
       setError(null);
       const res = await stockFetch(`/api/stock/docs`, {
@@ -226,6 +169,7 @@ function RenderStockExpiry({ instance, onConfigChange }: BlockRenderProps) {
         body: JSON.stringify({
           kind: 'writeoff',
           reason: 'expired',
+          expiry: { batchId: row.batchId, valueKopecks: row.valueKopecks },
           docDate: moscowDateString(new Date()),
           lines: [{ itemId: row.itemId, qty: row.qtyLeft }],
           post: true,
@@ -242,47 +186,22 @@ function RenderStockExpiry({ instance, onConfigChange }: BlockRenderProps) {
       // блоки (остатки, документы, пробелы) обязаны это увидеть.
       emitStockChanged(instance.id);
     },
-    [fetchData, instance.id],
+    [canEdit, busyId, fetchData, instance.id, setError],
   );
 
   // useMemo, а не `data?.rows ?? []`: голое выражение даёт новый массив каждый
   // рендер и пересобирает __aiContext (JSON.stringify) на каждый тик.
   const rows = useMemo(() => data?.rows ?? [], [data]);
   const totals = data?.totals;
-
-  /**
-   * Партия, которую РЕАЛЬНО заберёт списание, — тот же порядок, что в
-   * allocateLots (costing.ts): FEFO сортирует по сроку, затем по дате прихода и
-   * id; FIFO — сразу по приходу. Раньше диалог утверждал, что спишется строка,
-   * на которой нажали, — при клике по второй партии того же товара это была
-   * прямая неправда, а при lot_policy='fifo' неправдой было и само «FEFO».
-   *
-   * Оговорка честная: партии без срока в блок не попадают, а движок их видит,
-   * поэтому реальным получателем может оказаться и та, которой здесь нет, — об
-   * этом сказано словами в самом диалоге.
-   */
-  const targetBatch = useMemo(() => {
-    if (!confirm) return null;
-    const policy = data?.lotPolicy ?? 'fefo';
-    const sameItem = rows.filter((r) => r.itemId === confirm.itemId);
-    if (sameItem.length === 0) return confirm;
-    return sameItem.reduce((best, r) => {
-      if (policy === 'fefo' && r.expiresAt !== best.expiresAt) {
-        return r.expiresAt < best.expiresAt ? r : best;
-      }
-      if (r.receivedAt !== best.receivedAt) {
-        return r.receivedAt < best.receivedAt ? r : best;
-      }
-      return r.batchId < best.batchId ? r : best;
-    }, sameItem[0]);
-  }, [confirm, rows, data?.lotPolicy]);
+  const source = stockSource('stock.expiry', data);
+  const { expiringValueKopecks, expiredValueKopecks } = source.values;
 
   // Снимок для ИИ: ровно то, что блок реально знает. Skill-промпт обещает
   // анализ только по этим полям — обещание без данных превращает ассистента
   // в генератор догадок.
   const aiContext = useMemo(
     () =>
-      JSON.stringify({
+      !data ? null : JSON.stringify({
         module: 'stock',
         block: 'stock.expiry',
         today: data?.today ?? null,
@@ -290,9 +209,9 @@ function RenderStockExpiry({ instance, onConfigChange }: BlockRenderProps) {
         criticalDays,
         // Суммы и счётчики — по ВСЕМ партиям под фильтр (агрегат в SQL),
         // независимо от того, сколько строк влезло в витрину.
-        valueKopecks: totals?.valueKopecks ?? 0,
+        valueKopecks: expiringValueKopecks,
         valueIncludesExpired: true,
-        expiredValueKopecks: totals?.expiredValueKopecks ?? 0,
+        expiredValueKopecks,
         expiredCount: totals?.expiredCount ?? 0,
         criticalCount: totals?.criticalCount ?? 0,
         soonCount: totals?.soonCount ?? 0,
@@ -317,33 +236,16 @@ function RenderStockExpiry({ instance, onConfigChange }: BlockRenderProps) {
             expiresAt: r.expiresAt,
             daysLeft: r.daysLeft,
             qtyLeft: r.qtyLeft,
-            valueKopecks: r.valueKopecks,
+            valueKopecks: !r.noCost ? r.valueKopecks : null,
             status: r.status,
           })),
       }),
-    [rows, totals, data, horizonDays, criticalDays],
+    [rows, totals, data, horizonDays, criticalDays, expiringValueKopecks, expiredValueKopecks],
   );
 
-  // Publisher ВЫШЕ early-returns (rules-of-hooks): при загрузке/ошибке
-  // публикуем нули, а не пропускаем хук.
   useBlockValuePublisher(instance.id, {
-    value: totals?.valueKopecks ?? 0,
-    expiringValueKopecks: totals?.valueKopecks ?? 0,
-    expiredValueKopecks: totals?.expiredValueKopecks ?? 0,
-    expiredCount: totals?.expiredCount ?? 0,
-    criticalCount: totals?.criticalCount ?? 0,
-    soonCount: totals?.soonCount ?? 0,
-    noCostCount: totals?.noCostCount ?? 0,
+    ...source.published,
     label: instance.appearance?.title ?? 'Склад · Сроки годности',
-    __money: 'value,expiringValueKopecks,expiredValueKopecks',
-    __labels:
-      // «Деньги под риском» ВКЛЮЧАЮТ просрочку — подпись обязана это сказать,
-      // иначе в kpi.grid рядом встанут две суммы, которые пользователь сложит.
-      'value=Деньги под риском (с просрочкой),' +
-      'expiringValueKopecks=Деньги под риском (с просрочкой),' +
-      'expiredValueKopecks=в том числе в просрочке,expiredCount=Просроченных партий,' +
-      'criticalCount=Партий горит,soonCount=Партий на радаре,' +
-      'noCostCount=Партий без себестоимости',
     __aiContext: aiContext,
   });
 
@@ -375,7 +277,7 @@ function RenderStockExpiry({ instance, onConfigChange }: BlockRenderProps) {
         {totals && totals.expiredCount > 0 && (
           <span className="inline-flex shrink-0 items-center gap-1 rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 ring-1 ring-rose-200 dark:bg-rose-950 dark:text-rose-300 dark:ring-rose-900">
             просрочено: {totals.expiredCount} ·{' '}
-            {formatMoney(totals.expiredValueKopecks, showKopecks)} ₽
+            {expiredValueKopecks == null ? '—' : `${formatMoney(expiredValueKopecks, showKopecks)} ₽`}
           </span>
         )}
         {totals && totals.criticalCount > 0 && (
@@ -384,17 +286,14 @@ function RenderStockExpiry({ instance, onConfigChange }: BlockRenderProps) {
           </span>
         )}
         {totals && totals.noCostCount > 0 && (
-          <span
-            className="inline-flex shrink-0 items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
-            title="У этих партий не известна себестоимость товара — в «деньгах под риском» они считаются нулём. Это не «бесплатно»: заполните цену закупки в блоке «Склад · Пробелы»."
-          >
-            без цены: {totals.noCostCount}
-          </span>
+          <Link href="/app/warehouse?tab=costs" className="text-[11px] text-primary underline" title="Посмотреть себестоимость">
+            Проверить партии · {totals.noCostCount}
+          </Link>
         )}
 
-        <div className="ml-auto flex shrink-0 items-center gap-1">
+        <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1">
           <span className="mr-1 text-[11px] tabular-nums text-muted-foreground">
-            Деньги под риском: {formatMoney(totals?.valueKopecks ?? 0, showKopecks)} ₽
+            Под риском с просрочкой: {expiringValueKopecks == null ? '—' : `${formatMoney(expiringValueKopecks, showKopecks)} ₽`}
           </span>
           <Button
             size="sm"
@@ -408,6 +307,7 @@ function RenderStockExpiry({ instance, onConfigChange }: BlockRenderProps) {
         </div>
       </div>
 
+      {retryAccess}
       {error && (
         <div className="shrink-0 border-b border-border/40 bg-rose-50 px-3 py-1.5 text-[11px] text-rose-700 dark:bg-rose-950 dark:text-rose-300">
           {error}
@@ -443,7 +343,7 @@ function RenderStockExpiry({ instance, onConfigChange }: BlockRenderProps) {
                 <th className="px-2 py-1.5 text-right font-medium">Осталось</th>
                 <th className="px-2 py-1.5 text-right font-medium">Штук</th>
                 <th className="px-2 py-1.5 text-right font-medium">Стоимость</th>
-                <th className="w-24 px-2 py-1.5" />
+                {canEdit && <th className="w-24 px-2 py-1.5" />}
               </tr>
             </thead>
             <tbody className="divide-y divide-border/40">
@@ -497,26 +397,27 @@ function RenderStockExpiry({ instance, onConfigChange }: BlockRenderProps) {
                   <td
                     className="px-2 py-1.5 text-right tabular-nums"
                     title={
-                      `Оценка по текущей себестоимости: ${formatMoney(row.unitCostKopecks, true)} ₽/шт. ` +
+                      (row.noCost ? 'Проверьте остаток и базу НДС. ' : `Текущая себестоимость · ${formatMoney(row.unitCostKopecks, true)} ₽/шт. `) +
                       `Цена прихода этой партии: ${formatMoney(row.batchUnitCostKopecks, true)} ₽/шт`
                     }
                   >
-                    {formatMoney(row.valueKopecks, showKopecks)}
+                    {!row.noCost ? formatMoney(row.valueKopecks, showKopecks) : '—'}
                   </td>
-                  <td className="px-2 py-1.5 text-right">
+                  {canEdit && <td className="px-2 py-1.5 text-right">
                     {busyId === row.batchId ? (
                       <Loader2 className="ml-auto h-3.5 w-3.5 animate-spin text-muted-foreground" />
                     ) : (
                       <button
                         type="button"
+                        disabled={busyId !== null || row.noCost}
                         className="inline-flex items-center gap-1 text-[11px] text-muted-foreground transition hover:text-destructive"
-                        title="Списать: создаст проведённый документ списания по причине «просрочка»"
+                        title={row.noCost ? 'Проверьте остаток и базу НДС на складе' : 'Списать выбранную партию по причине «просрочка»'}
                         onClick={() => setConfirm(row)}
                       >
                         <PackageMinus className="h-3.5 w-3.5" /> Списать
                       </button>
                     )}
-                  </td>
+                  </td>}
                 </tr>
               ))}
             </tbody>
@@ -533,38 +434,22 @@ function RenderStockExpiry({ instance, onConfigChange }: BlockRenderProps) {
         )}
       </div>
 
-      <AlertDialog open={confirm !== null} onOpenChange={(o) => !o && setConfirm(null)}>
-        <AlertDialogContent>
+      <AlertDialog open={canEdit && confirm !== null} onOpenChange={(o) => !o && setConfirm(null)}>
+        <AlertDialogContent className="max-h-[92dvh] w-[min(94vw,460px)] overflow-y-auto">
           <AlertDialogHeader>
-            <AlertDialogTitle>Списать партию по просрочке?</AlertDialogTitle>
-            <AlertDialogDescription>
+            <AlertDialogTitle>Списать выбранную партию?</AlertDialogTitle>
+            <AlertDialogDescription className="break-words">
               {confirm && (
                 <>
-                  Будет создан документ списания на {confirm.qtyLeft.toLocaleString('ru-RU')}{' '}
-                  шт. товара «{confirm.name || confirm.sku}» с причиной «просрочка» на{' '}
-                  {formatMoney(confirm.valueKopecks, showKopecks)} ₽ (по текущей
-                  себестоимости — именно она уйдёт в потери).{' '}
-                  {targetBatch && targetBatch.batchId !== confirm.batchId ? (
-                    <>
-                      <b>Списывается КОЛИЧЕСТВО, а не эта строка.</b> При политике партий{' '}
-                      {LOT_POLICY_LABEL[data?.lotPolicy ?? 'fefo']} движок заберёт штуки из
-                      партии «{targetBatch.batchNumber ?? targetBatch.lotNo ?? 'без номера'}»
-                      (годен до {formatDate(targetBatch.expiresAt)}, приход{' '}
-                      {formatDate(targetBatch.receivedAt)}) — это ДРУГАЯ партия, не та, на
-                      строке которой вы нажали.
-                    </>
-                  ) : (
-                    <>
-                      Списывается КОЛИЧЕСТВО, а не конкретная строка: при политике партий{' '}
-                      {LOT_POLICY_LABEL[data?.lotPolicy ?? 'fefo']} движок заберёт штуки
-                      именно из этой партии (годен до {formatDate(confirm.expiresAt)}).
-                    </>
-                  )}{' '}
-                  Если у товара есть партии без указанного срока — в этот список они не
-                  попадают, но движок их видит и при FIFO может взять их первыми.
-                  Документ проводится сразу, остатки и себестоимость пересчитываются. Если
-                  списали ошибочно — документ можно сторнировать в блоке «Склад ·
-                  Документы», удалить проведённое нельзя.
+                  {confirm.name || confirm.sku} · {confirm.batchNumber || confirm.lotNo || 'без номера'}.
+                  {' '}Годен до {formatDate(confirm.expiresAt)}.
+                  {confirm.daysLeft >= 0 && <strong className="my-2 block text-amber-700 dark:text-amber-300">
+                    Срок годности ещё не истёк. Проверьте дату и причину списания.
+                  </strong>}
+                  {' '}Со своего склада спишется {confirm.qtyLeft.toLocaleString('ru-RU')} шт.
+                  {' '}В потери по причине «просрочка» войдёт {formatMoney(confirm.valueKopecks, true)} ₽
+                  по средней стоимости на складе. Документ будет проведён сразу.
+                  {' '}Отменить его можно через «Сторно» в журнале документов.
                 </>
               )}
             </AlertDialogDescription>
@@ -623,12 +508,12 @@ export const StockExpiryBlock: BlockDef = {
   type: 'stock.expiry',
   displayName: 'Склад · Сроки годности',
   description:
-    'Партии с истекающим сроком годности: светофор «просрочено / горит / скоро», деньги под риском и списание в один клик документом с причиной «просрочка». Горизонт 30–180 дней, порог красной зоны настраивается. Публикует «Деньги под риском».',
+    'Партии с истекающим сроком годности: светофор «просрочено / горит / скоро», деньги под риском и списание выбранной партии после подтверждения с причиной «просрочка». Горизонт 30–180 дней, порог красной зоны настраивается. Публикует «Деньги под риском».',
   category: 'tables',
   icon: CalendarClock,
   defaultSize: { w: 6, h: 7 },
   minSize: { w: 4, h: 4 },
-  minContentSize: { w: 380, h: 180 },
+  minContentSize: { w: 280, h: 180 },
   pages: ['warehouse', '*'],
   configSchema: StockExpiryConfigSchema,
   defaultConfig: () => StockExpiryConfigSchema.parse({}),

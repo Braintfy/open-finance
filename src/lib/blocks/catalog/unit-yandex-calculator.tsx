@@ -8,10 +8,11 @@ import { z } from 'zod';
 import type { BlockDef, BlockRenderProps } from '../types';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { missingPlanPrices, planFieldEmpty } from '@/lib/unit-economics/plan-validation';
 import { LinkableNumberCell } from '@/components/unit-economics/linkable-number-cell';
 import { DropdownSelect } from '@/components/unit-economics/dropdown-select';
 import { useAllBlockValuesFlat } from '@/lib/unit-economics/use-live-block-values';
-import { resolveBindingValue } from '@/lib/unit-economics/bindings';
+import { resolveBindingValue, hasMissingBindings, hasRemoteBindings } from '@/lib/unit-economics/bindings';
 import type { UnitCellBinding, YandexInputs } from '@/lib/unit-economics/types';
 import { rublesToKopecks } from '@/lib/unit-economics/types';
 import { calculateYandex, YANDEX_DEFAULT_INPUTS } from '@/lib/unit-economics/yandex/calculate';
@@ -141,7 +142,8 @@ function specialTariffOptions(current: string): Array<{ value: string; label: st
 
 function RenderYandexCalculator({ instance, onConfigChange }: BlockRenderProps) {
   const config = parseConfig(instance.config);
-  const liveValues = useAllBlockValuesFlat();
+  const liveValues = useAllBlockValuesFlat(hasRemoteBindings(config.bindings));
+  const noPrice = missingPlanPrices(config.inputs, config.bindings, 'sellerPrice');
   const { settings } = useFormatSettings();
   const fmt = useCallback(
     (rubles: number) => formatRublesWithSettings(rublesToKopecks(rubles), settings.showKopecks),
@@ -165,17 +167,21 @@ function RenderYandexCalculator({ instance, onConfigChange }: BlockRenderProps) 
   const setBinding = useCallback(
     (key: keyof YandexInputs, binding: UnitCellBinding | undefined) => {
       const next = { ...config.bindings };
-      if (binding) next[key] = binding;
+      if (binding?.mode === 'block_ref') next[key] = binding;
       else delete next[key as string];
-      persist({ bindings: next });
+      const manual = binding?.mode === 'manual' ? binding.fallbackValue : null;
+      persist({
+        bindings: next,
+        ...(typeof manual === 'number' ? { inputs: { ...config.inputs, [key]: manual } } : {}),
+      });
     },
-    [config.bindings, persist],
+    [config.bindings, config.inputs, persist],
   );
 
   const inputs = useMemo<YandexInputs>(() => {
     const merged = { ...YANDEX_DEFAULT_INPUTS } as YandexInputs;
     for (const [key, value] of Object.entries(config.inputs)) {
-      (merged as Record<string, unknown>)[key] = value as unknown;
+      if (value != null) (merged as Record<string, unknown>)[key] = value;
     }
     for (const [key, raw] of Object.entries(config.bindings)) {
       const binding = raw as UnitCellBinding | undefined;
@@ -186,17 +192,18 @@ function RenderYandexCalculator({ instance, onConfigChange }: BlockRenderProps) 
     return merged;
   }, [config.bindings, config.inputs, liveValues]);
 
+  const missing = noPrice || hasMissingBindings(config.bindings, liveValues) || !(inputs.sellerPrice > 0 && inputs.cost >= 0);
   const results = useMemo(() => calculateYandex(inputs), [inputs]);
 
   useBlockValuePublisher(instance.id, {
-    profitPerUnit: rublesToKopecks(results.profitPerUnit),
-    profitPerMonth: rublesToKopecks(results.profitPerMonth),
-    margin: results.marginCustomerPct,
-    roi: results.roiPct,
+    profitPerUnit: missing ? null : rublesToKopecks(results.profitPerUnit),
+    profitPerMonth: missing ? null : rublesToKopecks(results.profitPerMonth),
+    margin: missing ? null : results.marginCustomerPct,
+    roi: missing ? null : results.roiPct,
     label: instance.appearance?.title ?? config.title,
     __money: 'profitPerUnit,profitPerMonth',
     __labels:
-      'profitPerUnit=Прибыль / ед,profitPerMonth=Прибыль / мес,margin=Маржа,roi=ROI',
+      'profitPerUnit=Плановая прибыль за единицу,profitPerMonth=Плановая прибыль за месяц,margin=Маржа,roi=ROI',
   });
 
   const positive = results.profitPerUnit > 0;
@@ -210,14 +217,14 @@ function RenderYandexCalculator({ instance, onConfigChange }: BlockRenderProps) 
     : null;
 
   return (
-    <Card className="flex h-full flex-col overflow-hidden">
+    <Card className="flex h-full flex-col overflow-auto">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3 py-2">
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <Calculator className="h-4 w-4 text-muted-foreground" />
           <Input
             value={config.title}
             onChange={(e) => persist({ title: e.target.value })}
-            className="h-7 w-72 border-0 bg-transparent px-0 text-sm font-semibold tracking-tight shadow-none focus-visible:ring-0"
+            className="h-7 w-48 max-w-full border-0 bg-transparent px-0 text-sm font-semibold tracking-tight shadow-none focus-visible:ring-0"
           />
           <span className="inline-flex items-center rounded border border-purple-500/40 bg-purple-500/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-purple-600 dark:text-purple-300">
             {inputs.mode}
@@ -308,14 +315,14 @@ function RenderYandexCalculator({ instance, onConfigChange }: BlockRenderProps) 
         </div>
       </div>
 
-      <div className="grid flex-1 overflow-auto" style={{ gridTemplateColumns: '1fr 1fr' }}>
+      <div className="grid min-h-44 flex-1 grid-cols-1 overflow-auto lg:grid-cols-2">
         <div className="space-y-3 border-r border-border/60 p-3">
           {SECTIONS.map((section) => (
             <section key={section.title}>
               <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                 {section.title}
               </div>
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,245px),1fr))] gap-1.5">
                 {section.fields.map((f) => {
                   const value = Number(
                     config.inputs[f.key] ?? YANDEX_DEFAULT_INPUTS[f.key as keyof YandexInputs] ?? 0,
@@ -324,7 +331,7 @@ function RenderYandexCalculator({ instance, onConfigChange }: BlockRenderProps) 
                   return (
                     <div key={String(f.key)} className="flex items-center justify-between gap-1.5 text-[11px]">
                       <label
-                        className="truncate text-muted-foreground"
+                        className="min-w-0 break-words leading-tight text-muted-foreground"
                         title={FIELD_HINTS[f.key] ?? f.label}
                       >
                         {f.label}
@@ -335,8 +342,11 @@ function RenderYandexCalculator({ instance, onConfigChange }: BlockRenderProps) 
                           selfBlockId={instance.id}
                           fieldLabel={f.label}
                           value={Number.isFinite(value) ? value : 0}
+                          empty={planFieldEmpty(config.inputs, f.key)}
+                          onClear={f.key === 'sellerPrice' || f.key === 'cost' ? () => setInput(f.key, null) : undefined}
                           onValueChange={(v) => setInput(f.key, v)}
                           binding={binding}
+                          linkedValue={resolveBindingValue(binding, liveValues)}
                           onBindingChange={(b) => setBinding(f.key, b)}
                           unit={f.unit}
                           money={f.money}
@@ -353,10 +363,16 @@ function RenderYandexCalculator({ instance, onConfigChange }: BlockRenderProps) 
           ))}
         </div>
 
+        {missing ? (
+          <p className="p-3 text-sm text-amber-700 dark:text-amber-400" role="status">
+            {noPrice ? 'Заполните цену продажи и себестоимость. Для бесплатного товара укажите себестоимость 0.'
+              : 'Для расчёта не хватает данных. Проверьте значения привязанных полей.'}
+          </p>
+        ) : (
         <div className="flex flex-col gap-3 p-3">
           <div className="grid grid-cols-2 gap-2">
             <Metric
-              label="Прибыль с единицы"
+              label="Плановая прибыль за единицу"
               value={fmt(results.profitPerUnit)}
               tone={positive ? 'positive' : 'negative'}
               big
@@ -370,7 +386,7 @@ function RenderYandexCalculator({ instance, onConfigChange }: BlockRenderProps) 
 
           <div>
             <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-              P&amp;L на одну продажу
+              План на одну продажу
             </div>
             <div className="overflow-hidden rounded border border-border/50 text-[11px]">
               {PNL_LINES.map((line) => {
@@ -430,6 +446,7 @@ function RenderYandexCalculator({ instance, onConfigChange }: BlockRenderProps) 
             )}
           </div>
         </div>
+        )}
       </div>
     </Card>
   );
@@ -477,7 +494,7 @@ export const UnitYandexCalculatorBlock: BlockDef = {
   icon: Calculator,
   defaultSize: { w: 12, h: 9 },
   minSize: { w: 4, h: 5 },
-  minContentSize: { w: 360, h: 240 },
+  minContentSize: { w: 280, h: 240 },
   pages: ['unit-economics-yandex'],
   configSchema: ConfigSchema,
   defaultConfig: () => ConfigSchema.parse({}),

@@ -7,7 +7,7 @@
 
 import {
   OZON_TO_MY_STORE_COLUMN_MAP,
-  extractOzonValue,
+  extractOzonValue, mergeStoreObservations,
   DEFAULT_IMPORT_COLUMNS,
 } from '../src/lib/unit-economics/ozon-to-my-store';
 import type { OzonAnalyticsRow } from '../src/lib/blocks/catalog/unit-ozon-analytics-types';
@@ -37,7 +37,7 @@ function row(overrides: Partial<OzonAnalyticsRow> = {}): OzonAnalyticsRow {
     stockMarketplace: 10,
     stockOwn: 5,
     priceRub: 1000,
-    costRub: 400,
+    costRub: 400, soldCostRub: 8000, costOfSalesRub: 7900,
     delivered: 20,
     deliveredFbo: 12,
     deliveredFbs: 8,
@@ -63,7 +63,7 @@ function row(overrides: Partial<OzonAnalyticsRow> = {}): OzonAnalyticsRow {
 
 console.log('\n=== OZON_TO_MY_STORE_COLUMN_MAP completeness ===');
 const ALL_KEYS: TableColumnKey[] = [
-  'article', 'name', 'sku', 'priceRub', 'sellerPriceRub', 'soldUnits', 'refundsRub', 'costRub', 'marginRub',
+  'article', 'name', 'sku', 'priceRub', 'sellerPriceRub', 'soldUnits', 'refundsRub', 'costRub', 'costOfSalesRub', 'marginRub',
   'delivered', 'deliveredFbo', 'deliveredFbs', 'qtyDelivered',
   'cancelled', 'returned', 'returnPct', 'revenueRub', 'adsRub', 'drrPct',
   'stock', 'stockFbo', 'stockFbs', 'daysOfStock', 'buyoutPct',
@@ -97,7 +97,7 @@ console.log('\n=== extractOzonValue ===');
   ok('missing costs stay blank', extractOzonValue(row({ costRub: 0 }), 'costRub') === null);
   ok('no DRR without sales', extractOzonValue(row({ revenueRub: 0 }), 'drrPct') === null);
   ok('no price on reversals', extractOzonValue(row({ soldUnits: -1 }), 'priceRub') === null);
-  ok('no costs, no margin', extractOzonValue(row({ costRub: 0 }), 'marginRub') === null);
+  ok('no costs, no margin', extractOzonValue(row({ soldCostRub: null }), 'marginRub') === null);
   ok('refunds stay separate', extractOzonValue(r, 'refundsRub') === 300);
   ok('priceRub = 1000', extractOzonValue(r, 'priceRub') === 1000);
   ok('marginRub = price - cost = 600', extractOzonValue(r, 'marginRub') === 600);
@@ -206,9 +206,33 @@ console.log('\n=== replace mode ===');
 }
 
 console.log('\n=== DEFAULT_IMPORT_COLUMNS ===');
-ok('default = 5 колонок', DEFAULT_IMPORT_COLUMNS.length === 5);
+ok('новый импорт показывает продажи, возвраты и себестоимость за период',
+  (['soldUnits', 'refundsRub', 'afterRefundsRub', 'costOfSalesRub'] as const)
+    .every(key => DEFAULT_IMPORT_COLUMNS.includes(key)));
 ok('default содержит priceRub', DEFAULT_IMPORT_COLUMNS.includes('priceRub'));
 ok('default содержит revenueRub', DEFAULT_IMPORT_COLUMNS.includes('revenueRub'));
+
+{
+  const source = {
+    current: [
+      { id: 'a', article: 'ART1', name: 'local', bindings: {}, values: { cost: 22, ozonRevenueRub: 110, ozonPriceRub: '=cost*2' } },
+      { id: 'b', article: 'ART2', name: 'gone', bindings: {}, values: { cost: 13, ozonRevenueRub: 90, ozonPriceRub: 9 } },
+    ],
+    products: [row({ costRub: 0 })], keys: ['priceRub', 'revenueRub', 'costRub'] as TableColumnKey[],
+    previousKeys: ['revenueRub'], matchBy: 'article' as const, mode: 'merge' as const,
+    measures: { hasPaymentsData: false }, makeId: () => 'c',
+  };
+  const result = mergeStoreObservations(source);
+  ok('manual price formula protected', result.rows[0].values.ozonPriceRub === '=cost*2');
+  ok('unknown inventory cost and partial payments', result.rows[0].values.ozonCostRub === '#N/A' && result.rows[0].values.ozonRevenueRub === '#N/A');
+  ok('unmatched old payments cleared, manual cost retained', result.rows[1].values.ozonRevenueRub === '#N/A' && result.rows[1].values.cost === 13);
+  let blocked = false;
+  try { mergeStoreObservations({ ...source, mode: 'replace' }); } catch { blocked = true; }
+  ok('partial replacement rejected', blocked);
+  blocked = false;
+  try { mergeStoreObservations({ ...source, products: [row(), row()] }); } catch { blocked = true; }
+  ok('duplicate keys rejected', blocked);
+}
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed > 0 ? 1 : 0);

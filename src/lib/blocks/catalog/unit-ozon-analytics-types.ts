@@ -21,6 +21,7 @@ export type OzonAnalyticsRow = {
   /** Explicit flags gate use in formulas and imports. A visible partial report is not a complete snapshot. */
   salesComplete?: boolean;
   adsComplete?: boolean;
+  cpoAllocated?: boolean;
   productId: string;
   article: string | null;
   sku: string | null;
@@ -42,6 +43,10 @@ export type OzonAnalyticsRow = {
   returnedUnits?: number;
   afterRefundsRub?: number;
   costRub: number;
+  currentCostKnown?: boolean;
+  costOfSalesRub?: number | null;
+  soldCostRub?: number | null;
+  costBasis?: string | null;
   delivered: number;
   /** Активные отправления FBO (со склада Ozon). */
   deliveredFbo: number;
@@ -103,7 +108,7 @@ export const OZON_ANALYTICS_PERIOD_PRESETS: Array<{
 
 export const PRODUCT_COLUMN_KEYS = [
   'article', 'name', 'sku', 'priceRub', 'soldUnits', 'revenueRub', 'refundsRub',
-  'returnedUnits', 'afterRefundsRub', 'sellerPriceRub', 'costRub', 'marginRub',
+  'returnedUnits', 'afterRefundsRub', 'sellerPriceRub', 'costRub', 'costOfSalesRub', 'marginRub',
   'delivered', 'deliveredFbo', 'deliveredFbs', 'qtyDelivered', 'cancelled', 'returned',
   'returnPct', 'buyoutPct', 'adsRub', 'adsCpcRub', 'adsCpoAllocRub', 'drrPct',
   'stock', 'stockFbo', 'stockFbs', 'daysOfStock', 'views', 'clicks', 'ctr',
@@ -113,7 +118,7 @@ export type TableColumnKey = typeof PRODUCT_COLUMN_KEYS[number];
 
 export const DEFAULT_VISIBLE_COLUMNS: TableColumnKey[] = [
   'name', 'article', 'revenueRub', 'soldUnits', 'priceRub', 'refundsRub',
-  'afterRefundsRub', 'adsRub', 'drrPct', 'stock', 'daysOfStock',
+  'afterRefundsRub', 'costOfSalesRub', 'adsRub', 'drrPct', 'stock', 'daysOfStock',
 ];
 
 const uniqueColumns = (columns: TableColumnKey[]) => [...new Set(columns)];

@@ -4,6 +4,7 @@
 'use client';
 
 import { useContext, useEffect, useMemo, useState } from 'react';
+import { usePagePeriod } from '@/lib/blocks/page-period-context';
 import { useBlockSources } from '@/lib/blocks/use-block-sources';
 import { BlockValuesContext } from '@/lib/blocks/values';
 
@@ -45,26 +46,41 @@ export type SourcePage = {
   blocks: SourceBlock[];
 };
 
-export function useAllBlockValuesFlat(): Record<string, number | string | null> {
+export function useAllBlockValuesFlat(remote = false): Record<string, number | string | null> {
   const api = useContext(BlockValuesContext);
+  const { pageKey } = usePagePeriod();
+  const { pages } = useBlockSources(remote);
   const [tick, setTick] = useState(0);
   useEffect(() => {
     if (!api) return;
     return api.subscribe(() => setTick((t) => t + 1));
   }, [api]);
   return useMemo(() => {
-    if (!api) return {};
     const result: Record<string, number | string | null> = {};
+    for (const page of pages) {
+      if (page.pageKey === pageKey) continue;
+      for (const block of page.blocks) {
+        const money = block.fields.filter(f => f.format === 'money').map(f => f.name);
+        if (money.length || block.fields.every(f => f.format)) {
+          result[`${page.pageKey}:${block.blockId}.__money`] = money.join(',');
+        }
+        for (const field of block.fields) {
+          result[`${page.pageKey}:${block.blockId}.${field.name}`] = field.value;
+        }
+      }
+    }
+    if (!api) return result;
     for (const [blockId, output] of api.get().values.entries()) {
       for (const [field, value] of Object.entries(output)) {
         const key = field === 'value' ? blockId : `${blockId}.${field}`;
         result[key] = value;
+        if (pageKey) result[`${pageKey}:${blockId}.${field}`] = value;
       }
     }
     return result;
     // tick — обязательная reactive trigger зависимость для пересборки на изменения store
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, tick]);
+  }, [api, tick, pageKey, pages]);
 }
 
 export function useRemoteBlockSources(open: boolean): {

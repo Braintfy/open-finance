@@ -96,6 +96,7 @@ function buildMetric(cfg: {
   money?: boolean;
   accent?: PreviewAccent;
   labelFallback: string;
+  preferFallback?: boolean;
   goodDirection?: 'up' | 'down';
   /** Поле с CSV-серией для мини-спарклайна (например `__spark`). */
   sparkField?: string;
@@ -104,9 +105,6 @@ function buildMetric(cfg: {
   needsLiveData?: boolean;
 }): MapPreviewEntry {
   const field = cfg.field ?? 'value';
-  const isMoney = cfg.money ?? false;
-  const effScale = cfg.scale ?? (isMoney ? KOPECK_SCALE : 1);
-  const effFormat: StatCardFormat = cfg.format ?? (isMoney ? 'rub' : 'int');
   return {
     previewSize: cfg.previewSize ?? DEFAULT_PREVIEW_SIZE,
     expandedSize: cfg.expandedSize,
@@ -114,10 +112,15 @@ function buildMetric(cfg: {
     Preview: ({ block }) => {
       const output = useBlockOutput(block.id);
       const def = getBlockDef(block.type);
+      const isMoney = cfg.money ?? isMoneyField(output, field);
+      const effScale = cfg.scale ?? (isMoney ? KOPECK_SCALE : 1);
+      const effFormat: StatCardFormat = cfg.format ?? (isMoney ? 'rub' : 'int');
       const raw = num(output, field);
       const value = raw === null ? null : raw * effScale;
       const label =
-        str(output, 'label') ?? block.appearance?.title ?? def?.displayName ?? cfg.labelFallback;
+        cfg.preferFallback
+          ? cfg.labelFallback
+          : str(output, 'label') ?? block.appearance?.title ?? def?.displayName ?? cfg.labelFallback;
       const deltaPct = num(output, 'deltaPct');
       const delta: StatCardDelta | null =
         deltaPct !== null && deltaPct !== 0
@@ -148,6 +151,7 @@ function buildChart(cfg: {
   sparkField?: string;
   accent?: PreviewAccent;
   labelFallback: string;
+  preferFallback?: boolean;
   goodDirection?: 'up' | 'down';
   previewSize?: Size;
 }): MapPreviewEntry {
@@ -241,7 +245,7 @@ export const MAP_PREVIEWS: Record<string, MapPreviewEntry> = {
   'stat.income': buildMetric({ money: true, accent: 'emerald', goodDirection: 'up', labelFallback: 'Доходы' }),
   'stat.expense': buildMetric({ money: true, accent: 'rose', goodDirection: 'down', labelFallback: 'Расходы' }),
   'stat.balance': buildMetric({ money: true, accent: 'sky', labelFallback: 'Баланс' }),
-  'stat.custom': buildMetric({ money: true, accent: 'violet', labelFallback: 'KPI' }),
+  'stat.custom': buildMetric({ accent: 'violet', labelFallback: 'KPI' }),
 
   'cashflow.top-categories': {
     previewSize: { w: 260, h: 150 },
@@ -469,12 +473,12 @@ export const MAP_PREVIEWS: Record<string, MapPreviewEntry> = {
   },
 
   // --- unit ozon analytics ---
-  'unit.ozon-kpi': buildChart({ money: true, accent: 'sky', labelFallback: 'Оплаты до возвратов' }),
+  'unit.ozon-kpi': buildChart({ money: true, accent: 'sky', preferFallback: true, labelFallback: 'Оплаты до возвратов' }),
   'unit.ozon-multi-table': buildMulti(
     [
       { field: 'rowsCount', label: 'Товаров', format: 'int' },
-      { field: 'avgMargin', label: 'Маржа', format: 'pct' },
-      { field: 'avgRoi', label: 'ROI', format: 'pct' },
+      { field: 'avgMargin', label: 'Плановая маржа', format: 'pct' },
+      { field: 'avgRoi', label: 'Плановый ROI', format: 'pct' },
     ],
     { previewSize: { w: 300, h: 130 } },
   ),
@@ -502,8 +506,8 @@ export const MAP_PREVIEWS: Record<string, MapPreviewEntry> = {
       return <MultiMetricPreview items={items} />;
     },
   },
-  'unit.ozon-analytics': buildMetric({ money: true, accent: 'sky', labelFallback: 'Оплаты до возвратов', previewSize: { w: 260, h: 120 } }),
-  'unit.ozon-chart': buildChart({ money: true, accent: 'sky', labelFallback: 'Оплаты до возвратов' }),
+  'unit.ozon-analytics': buildMetric({ money: true, accent: 'sky', preferFallback: true, labelFallback: 'Оплаты до возвратов', previewSize: { w: 260, h: 120 } }),
+  'unit.ozon-chart': buildChart({ money: true, accent: 'sky', preferFallback: true, labelFallback: 'Оплаты до возвратов' }),
   'unit.ozon-campaigns': buildGeneric({ previewSize: TABLE_SIZE }),
   'unit.ozon-stock-clusters': buildGeneric({ previewSize: TABLE_SIZE }),
   'unit.ozon-warehouse-clusters': buildGeneric({ previewSize: TABLE_SIZE }),
@@ -511,17 +515,17 @@ export const MAP_PREVIEWS: Record<string, MapPreviewEntry> = {
   // --- calculators / tables / misc ---
   'unit.ozon-calculator': buildMulti(
     [
-      { field: 'profitPerMonth', label: 'Прибыль / мес', money: true },
-      { field: 'margin', label: 'Маржа', format: 'pct' },
-      { field: 'roi', label: 'ROI', format: 'pct' },
+      { field: 'profitPerMonth', label: 'Плановая прибыль за месяц', money: true },
+      { field: 'margin', label: 'Плановая маржа', format: 'pct' },
+      { field: 'roi', label: 'Плановый ROI', format: 'pct' },
     ],
     { previewSize: { w: 300, h: 120 } },
   ),
   'unit.yandex-calculator': buildMulti(
     [
-      { field: 'profitPerMonth', label: 'Прибыль / мес', money: true },
-      { field: 'margin', label: 'Маржа', format: 'pct' },
-      { field: 'roi', label: 'ROI', format: 'pct' },
+      { field: 'profitPerMonth', label: 'Плановая прибыль за месяц', money: true },
+      { field: 'margin', label: 'Плановая маржа', format: 'pct' },
+      { field: 'roi', label: 'Плановый ROI', format: 'pct' },
     ],
     { previewSize: { w: 300, h: 120 } },
   ),

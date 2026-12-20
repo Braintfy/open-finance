@@ -19,7 +19,7 @@
 
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { z } from 'zod';
 import {
   ArrowRightLeft,
@@ -37,11 +37,11 @@ import { Button } from '@/components/ui/button';
 import { SettingsSection, SettingsToggleRow, KopecksRow } from '@/components/blocks/settings';
 import { useFormatSettings } from '@/lib/format-settings';
 import { useBlockValuePublisher } from '@/lib/blocks/values';
-import { useReportBlockLoading } from '@/components/blocks/use-block-loading';
-import {
-  emitStockChanged,
-  useStockChangedListener,
-} from '@/lib/blocks/use-stock-changed';
+import { useStockRead } from '@/lib/blocks/use-stock-read';
+import { useStockAccess } from '@/lib/blocks/use-stock-access';
+import Link from 'next/link';
+import { stockSource } from '@/lib/blocks/stock-sources';
+import { emitStockChanged } from '@/lib/blocks/use-stock-changed';
 import { moscowDateString } from '@/lib/marketplaces/ozon/sync/perf-period';
 import {
   StockDocDialog,
@@ -52,7 +52,7 @@ import {
   type StockMoveKind,
 } from '@/components/stock/stock-move-dialog';
 import { SalesImportDialog } from '@/components/stock/sales-import-dialog';
-import { formatMoney, stockFetch } from '@/components/stock/stock-api';
+import { formatMoney } from '@/components/stock/stock-api';
 import type { BlockDef, BlockRenderProps, BlockSettingsFormProps } from '../types';
 
 export const StockQuickEntryConfigSchema = z.object({
@@ -82,43 +82,19 @@ function todayIso(): string {
 
 // onConfigChange блоку не нужен: он ничего не персистит — все настройки живут в
 // SettingsForm. Не деструктурируем, чтобы не держать «мёртвый» аргумент.
-function RenderStockQuickEntry({ instance }: BlockRenderProps) {
+function RenderStockQuickEntry({ instance, tenantId }: BlockRenderProps) {
+  const { canEdit, checking, retryAccess } = useStockAccess(tenantId);
   const config = useMemo(() => parseConfig(instance.config), [instance.config]);
   const { settings: globalSettings } = useFormatSettings();
 
   const [docKind, setDocKind] = useState<StockDocKindUi | null>(null);
   const [moveKind, setMoveKind] = useState<StockMoveKind | null>(null);
   const [importOpen, setImportOpen] = useState(false);
-  const [data, setData] = useState<DocsResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  useReportBlockLoading(loading);
-  const mountedRef = useRef(true);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const fetchData = useCallback(async () => {
-    const day = todayIso();
-    setLoading(true);
-    const res = await stockFetch<DocsResponse>(
-      `/api/stock/docs?from=${day}&to=${day}&limit=200`,
-    );
-    if (!mountedRef.current) return;
-    setLoading(false);
-    if (res.ok) setData(res.data);
-  }, []);
-
-  useEffect(() => {
-    fetchData();
-  }, [fetchData]);
-
-  // Итог дня меняется и от чужих действий (сторно в ленте документов,
-  // списание из сроков годности) — слушаем общее событие журнала.
-  useStockChangedListener(fetchData, instance.id);
+  const day = todayIso();
+  const { data, error, fetchData } = useStockRead<DocsResponse>(
+    `/api/stock/docs?from=${day}&to=${day}&limit=200`, instance.id,
+  );
 
   /**
    * Документ заведён → обновляем СЕБЯ и сообщаем остальным блокам страницы.
@@ -131,28 +107,16 @@ function RenderStockQuickEntry({ instance }: BlockRenderProps) {
     emitStockChanged(instance.id);
   }, [fetchData, instance.id]);
 
-  const draftsCount = useMemo(
-    () => (data?.rows ?? []).filter((r) => r.status === 'draft').length,
-    [data],
-  );
-  const purchasedTodayKopecks = data?.totals.purchasesKopecks ?? 0;
-  const docsToday = data?.rows.length ?? 0;
+  const source = stockSource('stock.quick-entry', data);
+  const { purchasedTodayKopecks, docsToday, draftsCount } = source.values;
 
-  // Publisher ВЫШЕ early-returns (rules-of-hooks).
   useBlockValuePublisher(instance.id, {
-    value: purchasedTodayKopecks,
-    purchasedTodayKopecks,
-    docsToday,
-    draftsCount,
+    ...source.published,
     label: instance.appearance?.title ?? 'Склад · Быстрый ввод',
-    __money: 'value,purchasedTodayKopecks',
-    __labels:
-      'value=Закуплено сегодня,purchasedTodayKopecks=Закуплено сегодня,' +
-      'docsToday=Документов за сегодня,draftsCount=Черновиков',
-    __aiContext: JSON.stringify({
+    __aiContext: !data ? null : JSON.stringify({
       module: 'stock',
       block: 'stock.quick-entry',
-      date: todayIso(),
+      date: day,
       purchasedTodayKopecks,
       docsToday,
       draftsCount,
@@ -214,14 +178,14 @@ function RenderStockQuickEntry({ instance }: BlockRenderProps) {
       onClick: () => setMoveKind('regrade'),
     },
     {
-      label: 'Возврат',
-      hint: 'Товар вернулся на свой склад',
+      label: 'Ручной возврат',
+      hint: 'Для товаров вне автоматической сверки Ozon',
       icon: RotateCcw,
       onClick: () => setDocKind('return_in'),
     },
     {
       label: 'Продажи WB / ЯМ',
-      hint: 'Импорт файла выгрузки: без него остаток своего склада завышен',
+      hint: 'Для Ozon продажи загружаются автоматически',
       icon: FileSpreadsheet,
       onClick: () => setImportOpen(true),
     },
@@ -229,21 +193,32 @@ function RenderStockQuickEntry({ instance }: BlockRenderProps) {
 
   return (
     <Card className="flex h-full min-w-0 flex-col overflow-hidden p-0">
-      <div className="flex shrink-0 items-center gap-2 border-b border-border/40 px-3 py-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/40 px-3 py-2">
         <ArrowRightLeft className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
         <span className="truncate text-[12px] font-medium">
           {instance.appearance?.title ?? 'Быстрый ввод'}
         </span>
         {config.showTodayTotals && (
           <span className="ml-auto shrink-0 text-[11px] tabular-nums text-muted-foreground">
-            сегодня: {formatMoney(purchasedTodayKopecks, showKopecks)} ₽ · {docsToday} док.
-            {draftsCount > 0 && ` · ${draftsCount} черн.`}
+            Сегодня: {purchasedTodayKopecks == null ? '—' : `${formatMoney(purchasedTodayKopecks, showKopecks)} ₽`}
+            {data && ` · ${docsToday ?? '≥200'} док.`}
+            {draftsCount != null && draftsCount > 0 && ` · ${draftsCount} черн.`}
           </span>
         )}
       </div>
 
       <div className="min-h-0 min-w-0 flex-1 overflow-auto p-2">
-        <div className="grid min-w-0 grid-cols-2 gap-2">
+        {error && (
+          <button type="button" className="mb-1 text-left text-xs text-destructive underline" onClick={fetchData}>
+            Итоги недоступны. Повторить загрузку
+          </button>
+        )}
+        {!canEdit ? <div className="space-y-2 p-2 text-xs text-muted-foreground" role="status">
+          {checking ? 'Проверяем права…' : retryAccess ?? (
+            <p>Только просмотр. Добавлять документы может владелец или администратор.</p>
+          )}
+          <Link href="/app/warehouse?tab=costs" className="block text-primary underline">Посмотреть себестоимость</Link>
+        </div> : <div className="grid min-w-0 grid-cols-2 gap-2">
           {primary.map((action) => (
             <Button
               key={action.label}
@@ -265,9 +240,9 @@ function RenderStockQuickEntry({ instance }: BlockRenderProps) {
               </span>
             </Button>
           ))}
-        </div>
+        </div>}
 
-        {config.showSecondary && (
+        {canEdit && config.showSecondary && (
           <div className="mt-2 flex min-w-0 flex-wrap gap-1.5 border-t border-border/40 pt-2">
             {secondary.map((action) => (
               <Button
@@ -286,19 +261,19 @@ function RenderStockQuickEntry({ instance }: BlockRenderProps) {
       </div>
 
       <StockDocDialog
-        open={docKind !== null}
+        open={canEdit && docKind !== null}
         kind={docKind ?? 'purchase'}
         onClose={() => setDocKind(null)}
         onSaved={onDocSaved}
       />
       <StockMoveDialog
-        open={moveKind !== null}
+        open={canEdit && moveKind !== null}
         kind={moveKind ?? 'transfer'}
         onClose={() => setMoveKind(null)}
         onSaved={onDocSaved}
       />
       <SalesImportDialog
-        open={importOpen}
+        open={canEdit && importOpen}
         onClose={() => setImportOpen(false)}
         onDone={onDocSaved}
       />

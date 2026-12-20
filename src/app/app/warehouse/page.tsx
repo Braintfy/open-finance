@@ -7,13 +7,14 @@
 // на одни и те же остатки, а не разные склады.
 
 import { redirect } from 'next/navigation';
-import { auth } from '@/lib/auth';
+import { requireTenant } from '@/lib/auth/guards';
+import { canManageStock } from '@/lib/stock/access';
 import { loadLayout } from '@/lib/blocks/queries';
 import { getPageWorkspaceScope } from '@/lib/workspaces/active';
 import { WarehouseClient } from './warehouse-client';
 
 export default async function WarehousePage() {
-  const session = await auth();
+  const session = await requireTenant().catch(() => null);
   if (!session?.tenantId || !session.userId) redirect('/login');
 
   const scope = await getPageWorkspaceScope(session.tenantId, session.userId, 'warehouse');
@@ -27,6 +28,7 @@ export default async function WarehousePage() {
 
   return (
     <WarehouseClient
+      canEdit={await canManageStock(session)}
       tenantId={session.tenantId}
       workspaceId={scope.workspaceId}
       initialBlocks={layout.blocks}

@@ -20,7 +20,7 @@ const COLUMN_GROUPS: Array<{ title: string; keys: TableColumnKey[] }> = [
   { title: 'Оплаты и возвраты', keys: [
     'revenueRub', 'soldUnits', 'priceRub', 'refundsRub', 'returnedUnits', 'afterRefundsRub', 'salesPerDay', 'salesShare',
   ] },
-  { title: 'Цена и себестоимость', keys: ['sellerPriceRub', 'costRub', 'marginRub'] },
+  { title: 'Цена и себестоимость', keys: ['sellerPriceRub', 'costRub', 'costOfSalesRub', 'marginRub'] },
   { title: 'Отправления', keys: [
     'delivered', 'deliveredFbo', 'deliveredFbs', 'qtyDelivered', 'cancelled', 'returned', 'returnPct', 'buyoutPct',
   ] },

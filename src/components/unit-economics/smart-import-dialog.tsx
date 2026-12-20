@@ -236,7 +236,7 @@ export function SmartImportDialog({
         if (!o) onClose();
       }}
     >
-      <DialogContent className="max-w-3xl">
+      <DialogContent className="grid-cols-1 max-h-[94dvh] w-[min(95vw,768px)] max-w-none overflow-y-auto p-4 sm:p-6">
         <DialogHeader>
           <DialogTitle>Умный импорт данных</DialogTitle>
           <DialogDescription>
@@ -276,7 +276,7 @@ export function SmartImportDialog({
             <SourceCard
               icon={BarChart3}
               title="Из Ozon Аналитики"
-              desc="Подтянуть товары и метрики из блока «Ozon · Аналитика»."
+              desc="Загрузить товары, оплаты и себестоимость за период из аналитики Ozon."
               onClick={() => {
                 onClose();
                 onOpenOzon();
@@ -312,7 +312,7 @@ export function SmartImportDialog({
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-sm font-medium">{s.label}</div>
                         <div className="text-[10px] text-muted-foreground">
-                          {s.typeLabel} · {s.pageLabel} · {s.rowCount} строк · {s.columnCount} колонок
+                          {s.typeLabel} · {s.pageLabel} · строк {s.rowCount} · колонок {s.columnCount}
                         </div>
                       </div>
                       <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
@@ -330,7 +330,7 @@ export function SmartImportDialog({
             <div className="flex flex-wrap items-center gap-2 rounded-md border border-border/40 bg-muted/30 px-3 py-2 text-xs">
               <span className="text-muted-foreground">Источник:</span>
               <span className="font-medium">{table.source.label}</span>
-              <span className="text-muted-foreground">· {table.rows.length} строк</span>
+              <span className="text-muted-foreground">· строк {table.rows.length}</span>
               {identityInfo.name && (
                 <span className="ml-auto text-[11px] text-muted-foreground">
                   Название → <span className="font-medium text-foreground">{identityInfo.name}</span>
@@ -350,7 +350,7 @@ export function SmartImportDialog({
                   <div
                     key={m.column.key}
                     className={cn(
-                      'flex items-center gap-2 px-3 py-2 text-xs transition',
+                      'grid grid-cols-[auto_minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 px-3 py-2 text-xs transition sm:flex',
                       !m.include && 'opacity-50',
                     )}
                   >
@@ -361,7 +361,7 @@ export function SmartImportDialog({
                       className="h-3.5 w-3.5 shrink-0 rounded border-border accent-primary"
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="truncate font-medium">{m.column.label}</div>
+                      <div className="break-words font-medium">{m.column.label}</div>
                       {m.column.formula && (
                         <div className="truncate text-[10px] text-muted-foreground">
                           <code>{m.column.formula}</code>
@@ -369,18 +369,18 @@ export function SmartImportDialog({
                       )}
                     </div>
                     <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground" />
-                    <div className="flex w-40 shrink-0 items-center gap-1">
+                    <div className="flex min-w-0 items-center gap-1 sm:w-40 sm:shrink-0">
                       {m.isNew ? (
                         <span className="inline-flex items-center gap-1 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
                           <Plus className="h-2.5 w-2.5" /> новая
                         </span>
                       ) : (
-                        <span className="min-w-0 truncate rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">
+                        <span className="min-w-0 break-words rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">
                           {m.matchedLabel}
                         </span>
                       )}
                     </div>
-                    <div className="w-28 shrink-0 text-right">
+                    <div className="col-span-3 col-start-2 text-left sm:w-28 sm:shrink-0 sm:text-right">
                       {m.column.formula ? (
                         <button
                           type="button"
@@ -418,7 +418,7 @@ export function SmartImportDialog({
           <div className="min-w-0 space-y-3">
             <div className="space-y-1.5">
               <Label>Ключ объединения строк</Label>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 {(['name', 'article'] as const).map((m) => (
                   <button
                     key={m}
@@ -493,7 +493,7 @@ export function SmartImportDialog({
                 <div>
                   <div className="font-medium">Пропускать строки-категории</div>
                   <div className="text-[11px] text-muted-foreground">
-                    Найдено {categoryCount} строк без цены (вероятно заголовки разделов).
+                    Строк без цены · {categoryCount}. Проверьте, являются ли они заголовками.
                   </div>
                 </div>
               </label>
@@ -501,9 +501,9 @@ export function SmartImportDialog({
 
             {preview && (
               <div className="rounded-md border border-emerald-200 bg-emerald-50/60 px-3 py-2 text-[11px] text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300">
-                Будет добавлено {preview.stats.columnsAdded} колонок
-                {preview.stats.columnsMatched > 0 && `, обновлено ${preview.stats.columnsMatched} существующих`}
-                {' · '}+{preview.stats.rowsAdded} строк, обновлено {preview.stats.rowsUpdated}
+                Новых колонок · {preview.stats.columnsAdded}
+                {preview.stats.columnsMatched > 0 && `, совпадений · ${preview.stats.columnsMatched}`}
+                {' · '}Новых строк · {preview.stats.rowsAdded}, обновлений · {preview.stats.rowsUpdated}
                 {preview.stats.rowsSkipped > 0 && `, пропущено ${preview.stats.rowsSkipped}`}.
               </div>
             )}
@@ -520,7 +520,7 @@ export function SmartImportDialog({
           <Button variant="ghost" onClick={onClose} disabled={busy}>
             <X /> Отмена
           </Button>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             {step === 'source' && picker === 'block' && (
               <Button variant="outline" onClick={() => setPicker('none')} disabled={busy}>
                 Назад

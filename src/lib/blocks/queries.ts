@@ -19,7 +19,7 @@ import { db } from '@/lib/db/client';
 import { blockLayouts } from '@/lib/db/schema/block-layouts';
 import { getOrCreateDefaultWorkspace } from '@/lib/workspaces/queries';
 import type { BlockInstance } from './types';
-import { getDefaultLayout } from './default-layouts';
+import { dashboardGrid, getDefaultLayout } from './default-layouts';
 
 /** Резолвит workspaceId: явный аргумент или DEFAULT-кабинет пары (tenant,user). */
 async function resolveWorkspaceId(args: {
@@ -63,7 +63,7 @@ export async function loadLayout(args: {
   }
 
   return {
-    blocks: (row.blocks ?? []) as BlockInstance[],
+    blocks: dashboardGrid(args.pageKey, (row.blocks ?? []) as BlockInstance[]),
     hiddenSections: row.hiddenSections ?? [],
   };
 }

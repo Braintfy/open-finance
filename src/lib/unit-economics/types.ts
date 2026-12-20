@@ -70,7 +70,7 @@ export type YandexMode = 'fby' | 'fbs' | 'dbs' | 'express';
 export type TaxMode =
   | 'usn_income' // УСН Доходы (6%)
   | 'usn_income_minus' // УСН Доходы минус расходы (15%)
-  | 'osno' // ОСНО (НДС 20% + налог на прибыль)
+  | 'osno' // ОСНО (НДС по выбранной ставке и налог на прибыль)
   | 'none'; // Без налога
 
 /**

@@ -20,6 +20,12 @@ Read [marketplace rules](../../.cursor/rules/marketplaces.mdc). For catalog migr
 4. Update stage labels, hints, groups, date and Performance flags once in `src/components/marketplaces/ozon-sync-stages.ts`. Verify the dialog, settings, progress, daily CLI and `test-ozon-sync-presets` against `OZON_FULL_STAGES`. Keep manual choices separate from daily settings.
 5. Use Moscow calendar boundaries. Continue through a full last page or cursor, fail on repeated cursors or exhausted limits. Replace verified windows atomically. Reject empty account or tenant selectors. Check article ownership on conflict. Preserve earlier-stage fields and manual costs. A partial sync must not advance successful coverage. Test full, partial, empty, interrupted and repeated runs.
 
+## Physical FBS receipts
+
+1. Check the [stock procedure](finance.md) before changing the accrual hook. Keep receipt requests outside transactions. `receipt-plan.ts` reads `/v1/returns/list` in bounded 28-day windows and validates identities, quantities, cursors and timestamps. `ozon-evidence.ts` marks coverage stale before refresh. Incomplete refresh must disable automatic receipts even after a previous success today.
+2. Start with 35 days or earlier own stock, capped at 400 days. Re-read the overlap. Keep one current status per tenant, account and return. Distinguish `ReceivedBySeller` from money refunds, cancellations, transit and return to Ozon. Reconcile again after a stock change and verify the review queue, pagination and automatic document protection.
+3. Do not send stock updates to Ozon. Test the hook with `stock-ozon` and the disposable DB before release.
+
 ## Monthly documents and Performance
 
 1. Verify the number list and both CSV exports against the current Seller API. Check file origins, queue identity, paging, status, date coverage, currency, SKU, posting and month totals. Never log links or report contents. Check download UUID and size after decoding. A bad cached CSV or balance conflict gets one new export pair. A timeout preserves the queue. Validate the balance independently. A permission failure cannot downgrade prior evidence.

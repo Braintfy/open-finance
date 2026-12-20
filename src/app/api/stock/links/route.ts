@@ -12,6 +12,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 import { requireTenantRoute } from '@/lib/auth/guards';
+import { requireStockWrite } from '@/lib/stock/access';
 import { listStockLinks } from '@/lib/stock/queries';
 import {
   createItemFromOffer,
@@ -19,11 +20,13 @@ import {
   getMatchingScreen,
   saveLinks,
 } from '@/lib/stock/import-ozon';
+import { reconcileAfterStockChange } from '@/lib/stock/ozon-sync';
 import { stockErrorResponse } from '@/lib/stock/http';
 
 const ChannelSchema = z.enum(['ozon', 'wb', 'yandex', 'site']);
 
 const LinkSchema = z.object({
+  revision: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   itemId: z.string().uuid(),
   channel: ChannelSchema.optional(),
   scopeKey: z.string().max(64).nullable().optional(),
@@ -80,7 +83,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const t = await requireTenantRoute();
+    const t = await requireStockWrite();
     if (!t.ok) return t.response;
     const ctx = { tenantId: t.ctx.tenantId, userId: t.ctx.userId };
 
@@ -94,11 +97,13 @@ export async function POST(req: NextRequest) {
 
     if (parsed.data.createItem) {
       const created = await createItemFromOffer(ctx, parsed.data.createItem);
-      return NextResponse.json({ ok: true, ...created });
+      const warehouse = parsed.data.createItem.link ? await reconcileAfterStockChange(ctx) : null;
+      return NextResponse.json({ ok: true, ...created, warehouse });
     }
 
     const saved = await saveLinks(ctx, parsed.data.links ?? []);
-    return NextResponse.json({ ok: true, ...saved });
+    const warehouse = saved.saved ? await reconcileAfterStockChange(ctx) : null;
+    return NextResponse.json({ ok: true, ...saved, warehouse });
   } catch (error) {
     return stockErrorResponse('links', error);
   }
@@ -106,7 +111,7 @@ export async function POST(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const t = await requireTenantRoute();
+    const t = await requireStockWrite();
     if (!t.ok) return t.response;
     const id = new URL(req.url).searchParams.get('id');
     if (!id) {

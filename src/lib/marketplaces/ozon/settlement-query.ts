@@ -8,6 +8,8 @@ import { getOzonAdsTotals } from './ads-totals';
 import { checkPostingLedger, reconcileServices, type AccrualSale, type PostingCheck } from './settlement';
 import { isRealizationStale, REPORT_SOURCE } from './realization-batch';
 import { existingRealization } from './upsert';
+import { getCostOfSales } from '@/lib/stock/cost-of-sales';
+import { getOzonSales } from '@/lib/metrics/ozon-sales-query';
 import { sumMoney } from './finance-balance';
 
 type Control = { events: number; uniqueIds: number; days: number; net: string; failed: number; deliveryGaps: number };
@@ -135,7 +137,12 @@ async function readSettlement(
     report.postingCount === postings.length &&
     check.ok && detail.every((r) => r.checked) && !delta && !verify.failed && !verify.deliveryGaps &&
     verify.days === diffDays(from, to);
+  const source = await getOzonSales(period, tx);
+  const { summary: costs } = await getCostOfSales(tenantId, source, tx);
+  const resultAfterGoods = status && !refreshFailed && costs.netKopecks != null && !costs.unresolvedReturns &&
+    costs.basis === 'gross' && !costs.estimated ? sumMoney([net, -costs.netKopecks]) : null;
   return {
+    costs, resultAfterGoods,
     verified: status, checkedAt, stale, refreshFailed, from, to: lastDayOfMonth(from), reportThrough: report?.to ?? null,
     expectedRows: report?.summaryCount ?? null, expectedPostings: report?.postingCount ?? null,
     documents: report?.documents ?? 0, rows: snapshot.count, postings: postings.length,

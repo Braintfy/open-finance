@@ -98,3 +98,10 @@ Defense-in-depth поверх ревью-гейта. Потребует: tenant-
 `SET LOCAL app.current_tenant_id` в транзакции на каждый запрос, `FORCE ROW LEVEL
 SECURITY` + политики на всех таблицах выше, и bypass-путь для системных операций.
 Это многосессионный рефактор data-слоя — выносится отдельной задачей.
+
+## Warehouse and Ozon · 0019
+
+- Authorize the tenant via `requireTenant` or `requireTenantRoute` and require owner/admin for stock changes. Derive the tenant from the session. A shared board or calculator never grants ledger write access.
+- Apply `tenant_id` on both sides of item, recipe, component, return and document joins. Reduce SKU matches inside the selected tenant and active account, never across stores. Recheck all referenced ids and revisions inside the write transaction.
+- Lock the account and ledger consistently. Keys for sales include account, posting and SKU. Receipts also require their own upstream identity. Neither a guessed id nor a submitted cost authorizes a return.
+- Run `scripts/check-stock-ozon-db.ts --local-test` only on a disposable local fixture. Include foreign-tenant keys, protected auto documents, colliding SKU and role checks from the [finance runbook](../kb/runbooks/finance.md).

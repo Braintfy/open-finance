@@ -12,37 +12,46 @@ updated: 2026-12-20
 
 | Incident | Ask | Rule |
 | --- | --- | --- |
-| Transfer store synced | All callers? | Guard timer, manual, forced stages and selectors. |
-| Truncated windows | Full last page? | Require an end signal, detect cursor loops, reconcile totals, stage first. |
-| Lost WB reply | Committed? | Reserve, read back before retry, test a second tab. |
-| Mixed permit dates | One fact? | Keep manual permits whole, recheck marking. |
-| Unit vs line | Which unit? | Trace kopecks, qty and returns from source through KPI and graph. |
-| Stale smoke test | Baseline? | Compare failure IDs. Inherit global precision. Empty custom dates follow the page. |
-| Live wildcard test | Data fallback? | Use offline list, --unit for cluster and calculator. |
-| HTTPS login host | Redirect owner? | Limit query, headers, hashes, ports and next. Check signed-out LAN redirect. |
-| Global throttle | One actor blocks others? | Scope limits, bound workers and queue, test expiry. |
-| CPU and disk | Refresh or error growth? | Bound work, logs, spool, scans, caches, backups and files. Alert above caps. |
-| Stale service config | Live file? | Diff, back up, validate, apply, check jobs and client. |
-| Windows or mDNS | Encoding, path, trust? | UTF-8 LF shell, verified host alias per release. |
-| Concurrent trees | Other owners? | Isolate commits, check worktrees, deploy and sync. |
-| pg_restore stops at TOC | Full decode? | Check hashes, decode without DB. Drain after --list to avoid tar SIGPIPE. |
-| FBO batch drift | Full retry? | Pace pages, retry transient once, compare successful scan and warnings. |
-| Bad ZIP | Complete? | Verify CRC, JSON index, media, links, permissions, expiry. Keep drafts free of private metadata. |
-| Edge Node imports | Removable? | Gate node:fs with positive NEXT_RUNTIME nodejs. Build. |
-| Next bundles | Missing ZIP 404 after restart? | Share timers only, local error types, test two loads and interruption. |
-| Review conflicts | Safe draft? | Hide seller-only and disputed records, require clear reply approval, test file order. |
-| Mirror duplicates | Same bytes? | Deduplicate within each privacy boundary, retain URLs, test shared photos. |
-| Card missed | Owner wording? | Test phrases, paths and keywords. |
-| Stale plans | Real route? | Check status, hooks and UI at all breakpoints. |
-| Refund drift | Delivery reversed? | Separate cancellations and returns across dates and at zero cash. |
-| Empty KPI | Store, dates, coverage? | Preserve explicit dates, reject bad defaults and order prices. Test page and block reset at 375/768/1400. |
-| Stale digest | Rows unchanged? | Verify content and amounts under revision lock. Preserve old rows and mark refresh failure. |
-| Ad drift | Adjustment without SKU? | Reconcile daily, verify correction, show residuals. Never double charge. |
-| Sync race | Write owner? | Lock tenant/shop, renew heartbeat, check in transaction, cap retries. |
-| Delayed Ozon retry | Which clock wrote the row? | Set both initial timestamps in UTC and check updated_at for stale jobs. |
-| DRR ×100 | Ratio or cash? | Kopecks for cash, preserve unknowns, compare UI, server, sheets and exports. |
-| Wide SKU | Status anchor? | Position scrollport, test all columns with keyboard and mobile. |
-| Divergent files | Correct export? | Bind UUID, cap decoded bytes, retry cached conflicts once. |
-| Missed daily job | Real success? | Check the due stamp, attempts and deploy gate. Bound retries by deadline. |
-| Article conflict | Same account? | Check scope on insert and update. Reject blank filters, hide API and SQL payloads. |
-| Cross-page formulas | Source period? | Keep page and block scope. Reject missing inputs, clip exports to visible cells. |
+| Transfer shop synced | All callers? | Guard timers, dialogs, forced stages and selectors. |
+| Truncation | Last page full? | Require end signal, detect loops, reconcile before replace. |
+| Lost WB reply | Committed? | Reserve, read back, test another tab. |
+| Permit dates | Same document? | Keep manual records whole, recheck marks. |
+| Unit vs line | Scale? | Trace kopecks, units and refunds to KPI and graph. |
+| Stale smoke | Baseline? | Compare failures, inherit precision and missing dates. |
+| Live wildcard | Fallback? | Use offline list and --unit for cluster and calculator. |
+| HTTPS login | Host? | Bound query, headers, hashes, ports and next. Test LAN redirect. |
+| Throttling | One user? | Scope limits and workers, test queue expiry. |
+| CPU/disk | Growth? | Cap work, logs, spool, scans, caches, files and backups. Alert above caps. |
+| Config drift | Live file? | Diff, back up, validate, deploy, test jobs and client. |
+| Windows | Path or trust? | UTF-8 LF scripts, verified SSH alias. |
+| Worktrees | Other owners? | Isolate commits, check jobs and deployments. |
+| pg_restore | Full decode? | Verify hashes, drain --list, decode without DB. |
+| FBO drift | Full retry? | Pace reads, retry transient once. Compare scan and warnings. |
+| ZIP | Complete? | Verify CRC, index, media, links, expiry and privacy. |
+| Edge | Node imports? | Gate fs by NEXT_RUNTIME nodejs. Build. |
+| Missing export | Restart? | Share timers only, local errors, test two loads and interruption. |
+| Reviews | Safe draft? | Hide private and disputed rows, require approval, test file order. |
+| Mirror | Same bytes? | Deduplicate in scope, retain URLs, test shared photos. |
+| Missed card | Wording? | Test phrases, paths and keywords. |
+| Stale plan | Live route? | Check status, hooks and all widths. |
+| Refund | Reversal? | Separate cancellations across dates, even at zero cash. |
+| Empty KPI | Shop and dates? | Keep explicit dates, reject order prices, test both resets at 375/768/1400. |
+| Digest | Same rows? | Lock revision, verify amounts and contents. Keep old data on failure. |
+| Ads | No SKU? | Check daily corrections and residuals. Charge once. |
+| Sync race | Owner? | Lock shop in tenant, renew heartbeat, recheck, cap retries. |
+| Ozon retry | Clock? | Set both times in UTC, check updated_at. |
+| DRR ×100 | Ratio or cash? | Keep nulls, compare UI, server, sheets and exports. |
+| Wide SKU | Anchor? | Position scrollport. Test all columns on mobile and keyboard. |
+| Wrong file | Export? | Bind UUID, cap bytes, retry cached conflict once. |
+| Daily job | Success? | Check due stamp, attempts, deadline and deploy gate. |
+| Article | Account? | Scope insert and update. Reject blank filters, hide raw errors. |
+| Formulas | Period? | Keep page and block scope, nulls and visible export cells. |
+| Double FBS | Shelf? | Exclude mirror. Start each component once. |
+| Receipt | Refund only? | Match original, cap units and invalidate stale evidence. |
+| Wrong lot | Confirmed? | Recheck id, quantity and pool loss in transaction. |
+| Kit | Free? | Keep dated zero, reject gaps, mixed VAT and stale edits. |
+| Old margin | Store and SKU? | Protect manual costs, clear stale prices on rebind. |
+| Layout | Custom? | Keep geometry, refresh pinned names, test mobile. |
+| Cursor | Equal dates? | Type dates, scope categories, test over 100 rows. |
+| Inbox | Kopecks? | Confirm RUB, positive amount and separate sign. |
+| No sales | Receipt today? | Refresh physical returns after verified empty days too. |

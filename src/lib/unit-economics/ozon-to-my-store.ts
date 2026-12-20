@@ -6,7 +6,8 @@
 
 import type { OzonAnalyticsRow } from '@/lib/blocks/catalog/unit-ozon-analytics-types';
 import type { TableColumnKey } from '@/lib/blocks/catalog/unit-ozon-analytics-types';
-import { getCellValue, type AnalyticsContext } from '@/lib/marketplaces/ozon/product-measures';
+import { isCellFormulaValue, UNKNOWN_VALUE } from './my-store-compute';
+import { getCellValue, present, type AnalyticsContext } from '@/lib/marketplaces/ozon/product-measures';
 
 /** Описание целевой колонки в config.columns my-store-table. */
 export type MyStoreColumnDef = {
@@ -31,7 +32,8 @@ export const OZON_TO_MY_STORE_COLUMN_MAP: Record<TableColumnKey, MyStoreColumnDe
   refundsRub: { id: 'ozonRefundsRub', label: 'Сумма возвратов Ozon', type: 'money', unit: '₽', width: 132 },
   priceRub: { id: 'ozonPriceRub', label: 'Цена покупки Ozon', type: 'money', unit: '₽', width: 100 },
   costRub: { id: 'ozonCostRub', label: 'Текущая себестоимость', type: 'money', unit: '₽', width: 100 },
-  marginRub: { id: 'ozonMarginRub', label: 'Цена минус текущая себестоимость', type: 'money', unit: '₽', width: 100 },
+  costOfSalesRub: { id: 'ozonCostOfSalesRub', label: 'Себестоимость продаж после возвратов', type: 'money', unit: '₽', width: 146 },
+  marginRub: { id: 'ozonMarginRub', label: 'После себестоимости за штуку до возвратов', type: 'money', unit: '₽', width: 100 },
   delivered: { id: 'ozonDelivered', label: 'Активные отправления Ozon', type: 'number', unit: 'шт', width: 80 },
   deliveredFbo: { id: 'ozonDeliveredFbo', label: 'FBO', type: 'number', unit: 'шт', width: 70 },
   deliveredFbs: { id: 'ozonDeliveredFbs', label: 'FBS', type: 'number', unit: 'шт', width: 70 },
@@ -78,11 +80,8 @@ export function extractOzonValue(
 
 /** Default набор колонок при первом импорте. */
 export const DEFAULT_IMPORT_COLUMNS: TableColumnKey[] = [
-  'priceRub',
-  'costRub',
-  'delivered',
-  'revenueRub',
-  'stock',
+  'revenueRub', 'soldUnits', 'refundsRub', 'afterRefundsRub',
+  'priceRub', 'costRub', 'costOfSalesRub', 'stock',
 ];
 
 export type ImportMode = 'replace' | 'merge';
@@ -98,3 +97,97 @@ export type OzonAnalyticsSourceConfig = {
   customFrom: string | null;
   customTo: string | null;
 };
+
+export type StoreImportRow = {
+  id: string;
+  article: string;
+  name: string;
+  values: Record<string, number | string>;
+  bindings: Record<string, unknown>;
+  ozonProductId?: string;
+};
+
+export type StoreImportSnapshot = {
+  accountId: string;
+  accountName: string;
+  fromDate: string;
+  toDate: string;
+};
+
+/** Keep model fields, formulas and linked cells independent of dated Ozon observations. */
+export function mergeStoreObservations(args: {
+  current: StoreImportRow[];
+  products: OzonAnalyticsRow[];
+  keys: TableColumnKey[];
+  previousKeys: string[];
+  matchBy: MatchBy;
+  mode: ImportMode;
+  measures: AnalyticsContext;
+  makeId: () => string;
+}) {
+  const { products, keys, previousKeys, matchBy, mode, measures } = args;
+  const rows = mode === 'replace' ? [] : args.current.slice();
+  if (mode === 'replace' && (measures.hasPaymentsData === false || keys.some(k => !present(k, measures)))) {
+    throw new Error('За выбранные даты данные неполные. Выберите другой период или обновите только совпадения.');
+  }
+  const keyOf = (article: string | null, sku: string | number | null | undefined) =>
+    String((matchBy === 'sku' ? sku : article) ?? '').toLowerCase().trim();
+  const ambiguous = () => new Error('Найдены повторы. Для сопоставления выберите уникальный артикул или SKU.');
+  const byKey = new Map<string, number>();
+  const byId = new Map<string, number>();
+  const seen = new Set<string>();
+  const updated = new Set<number>();
+  const previous = previousKeys.filter(k => Object.hasOwn(OZON_TO_MY_STORE_COLUMN_MAP, k)) as TableColumnKey[];
+  const imported = [...new Set([...previous, ...keys])].map(k => OZON_TO_MY_STORE_COLUMN_MAP[k]);
+  function resetObservations(row: StoreImportRow) {
+    const values = { ...row.values };
+    for (const col of imported) {
+      if (row.bindings[col.id] || isCellFormulaValue(values[col.id])) continue;
+      if (col.type !== 'text') values[col.id] = UNKNOWN_VALUE;
+    }
+    return values;
+  }
+
+  for (const [i, row] of rows.entries()) {
+    const key = keyOf(row.article, row.values.ozonSku);
+    if (key && byKey.has(key)) throw ambiguous();
+    if (key) byKey.set(key, i);
+    if (row.ozonProductId) {
+      if (byId.has(row.ozonProductId)) throw ambiguous();
+      byId.set(row.ozonProductId, i);
+    }
+  }
+  for (const product of products) {
+    const key = keyOf(product.article, product.sku);
+    if (!key) {
+      if (mode === 'replace') throw new Error('Часть товаров без ключа. Проверьте артикулы или SKU.');
+      continue;
+    }
+    if (seen.has(key)) throw ambiguous();
+    seen.add(key);
+    const i = byId.get(product.productId) ?? byKey.get(key) ?? rows.length;
+    const existing = rows[i];
+    if (updated.has(i) || (existing?.ozonProductId && existing.ozonProductId !== product.productId)
+        || (byKey.has(key) && byKey.get(key) !== i)) throw ambiguous();
+    updated.add(i);
+    const row: StoreImportRow = existing ?? {
+      id: args.makeId(), article: product.article ?? '', name: product.name ?? '', values: {}, bindings: {},
+    };
+    const values = resetObservations(row);
+    for (const k of keys) {
+      const col = OZON_TO_MY_STORE_COLUMN_MAP[k];
+      if (row.bindings[col.id] || isCellFormulaValue(values[col.id])) continue;
+      const value = extractOzonValue(product, k, measures);
+      values[col.id] = value ?? (col.type === 'text' ? '' : UNKNOWN_VALUE);
+    }
+    rows[i] = { ...row, values, ozonProductId: product.productId };
+  }
+  if (!updated.size) throw new Error('Нет товаров с выбранным ключом. Проверьте артикулы или SKU.');
+  for (const [i, row] of rows.entries()) {
+    if (updated.has(i)) continue;
+    if (row.ozonProductId || previous.some(k => row.values[OZON_TO_MY_STORE_COLUMN_MAP[k].id] !== undefined)) {
+      rows[i] = { ...row, values: resetObservations(row) };
+    }
+  }
+  return { rows, updated: updated.size };
+}

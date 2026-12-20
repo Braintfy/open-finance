@@ -511,12 +511,12 @@ function useBlockSkill(blockType: string): string {
     'excel.cell': 'Одна ячейка с формулой или значением. Проверяет формульные цепочки.',
     'custom.data': 'Многоколоночная таблица данных (Notion-style). Формулы и привязки.',
     'computed.sum': 'Агрегирует данные из других блоков (sum/avg/min/max/formula).',
-    'unit.ozon-kpi': 'KPI Ozon: выручка, заказы, ДРР, AOV, CPO. Сравнивает периоды.',
+    'unit.ozon-kpi': 'Оплаты покупателей Ozon до возвратов, заказы и рекламные показатели. Сравнение периодов.',
     'unit.ozon-analytics': 'Per-SKU аналитика Ozon. Находит лучшие и худшие товары.',
     'unit.ozon-campaigns': 'Рекламные кампании Ozon. ROI, расходы, эффективность.',
     'unit.ozon-chart': 'Временные ряды Ozon. Выявляет тренды и аномалии.',
-    'unit.ozon-calculator': 'Калькулятор юнит-экономики SKU. Маржа, ROI, точка безубыточности.',
-    'unit.ozon-abc': 'ABC-анализ SKU по выручке. Приоритизация ассортимента.',
+    'unit.ozon-calculator': 'Плановая маржа, ROI и точка безубыточности товара.',
+    'unit.ozon-abc': 'ABC-анализ товаров по положительным оплатам покупателей до возвратов.',
     'unit.yandex-calculator': 'Юнит-экономика Яндекс Маркет. Сравнивает с Ozon.',
     'inbox.channel-feed': 'Лента входящих писем. Категоризация и распознавание документов.',
     'currency.rates': 'Курсы ЦБ. Конвертации, влияние на бизнес-показатели.',
@@ -862,11 +862,12 @@ export function SizeForm({
     <div className="space-y-5">
       <div className="space-y-2">
         <div className="flex items-center justify-between">
-          <Label>Ширина (колонок из 12)</Label>
+          <Label>Ширина в колонках</Label>
           <span className="text-sm font-medium tabular-nums">{w}</span>
         </div>
         <input
           type="range"
+          aria-label="Ширина блока"
           min={minW}
           max={12}
           value={w}
@@ -874,18 +875,19 @@ export function SizeForm({
           className="w-full accent-primary"
         />
         <div className="flex justify-between text-xs text-muted-foreground">
-          <span>min: {minW}</span>
-          <span>max: 12</span>
+          <span>От {minW}</span>
+          <span>До 12</span>
         </div>
       </div>
 
       <div className="space-y-2">
         <div className="flex items-center justify-between">
-          <Label>Высота (строк grid'а)</Label>
+          <Label>Высота в строках</Label>
           <span className="text-sm font-medium tabular-nums">{h}</span>
         </div>
         <input
           type="range"
+          aria-label="Высота блока"
           min={minH}
           max={20}
           value={h}
@@ -893,14 +895,13 @@ export function SizeForm({
           className="w-full accent-primary"
         />
         <div className="flex justify-between text-xs text-muted-foreground">
-          <span>min: {minH}</span>
-          <span>max: 20</span>
+          <span>От {minH}</span>
+          <span>До 20</span>
         </div>
       </div>
 
       <div className="rounded-md bg-muted p-3 text-xs text-muted-foreground">
-        Минимальные размеры — это нижний предел при ресайзе мышью. Через слайдеры можно поставить
-        любое значение в пределах диапазона.
+        На компьютере блок можно растянуть за угол. На телефоне блоки выстроятся в одну колонку.
       </div>
     </div>
   );

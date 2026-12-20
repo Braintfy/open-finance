@@ -23,14 +23,14 @@ import type { BlockInstance, PageLayout } from './types';
  * → ABC + здоровье данных → примеры «своих» блоков (custom.data + excel.cell).
  */
 const SELLER_OZON_DASHBOARD_BLOCKS: BlockInstance[] = [
-  { id: 'dash-ozon-kpi', type: 'unit.ozon-kpi', x: 0, y: 0, w: 12, h: 4, config: { periodMode: 'global' } },
-  { id: 'dash-ozon-chart', type: 'unit.ozon-chart', x: 0, y: 4, w: 12, h: 6, config: { periodMode: 'global' } },
+  { id: 'dash-ozon-kpi', type: 'unit.ozon-kpi', x: 0, y: 0, w: 12, h: 6, config: { periodMode: 'global' } },
+  { id: 'dash-ozon-chart', type: 'unit.ozon-chart', x: 0, y: 6, w: 12, h: 6, config: { periodMode: 'global' } },
   {
     id: 'dash-ozon-analytics',
     type: 'unit.ozon-analytics',
     config: { periodMode: 'global' },
     x: 0,
-    y: 10,
+    y: 12,
     w: 12,
     h: 10,
   },
@@ -38,19 +38,19 @@ const SELLER_OZON_DASHBOARD_BLOCKS: BlockInstance[] = [
     id: 'dash-ozon-warehouses',
     type: 'unit.ozon-warehouse-clusters',
     x: 0,
-    y: 20,
+    y: 22,
     w: 12,
     h: 6,
     // Разрез «по складам» (а не по кластерам) — основной сценарий селлера:
     // видно каждый склад, включая выбитые в ноль (см. Этап 2a).
     config: { groupBy: 'warehouse', periodMode: 'global' },
   },
-  { id: 'dash-ozon-abc', type: 'unit.ozon-abc', x: 0, y: 26, w: 6, h: 7, config: { periodMode: 'global' } },
+  { id: 'dash-ozon-abc', type: 'unit.ozon-abc', x: 0, y: 28, w: 6, h: 7, config: { periodMode: 'global' } },
   {
     id: 'dash-ozon-data-health',
     type: 'unit.ozon-data-health',
     x: 6,
-    y: 26,
+    y: 28,
     w: 6,
     h: 7,
   },
@@ -59,7 +59,7 @@ const SELLER_OZON_DASHBOARD_BLOCKS: BlockInstance[] = [
     id: 'dash-custom-data',
     type: 'custom.data',
     x: 0,
-    y: 33,
+    y: 35,
     w: 6,
     h: 4,
     appearance: { title: 'Свои данные' },
@@ -68,7 +68,7 @@ const SELLER_OZON_DASHBOARD_BLOCKS: BlockInstance[] = [
     id: 'dash-excel-cell',
     type: 'excel.cell',
     x: 6,
-    y: 33,
+    y: 35,
     w: 3,
     h: 2,
     appearance: { title: 'Своя формула' },
@@ -335,4 +335,19 @@ export function getDefaultLayout(pageKey: string, template?: string): PageLayout
     if (!tpl.inheritDefaults) return emptyLayout(pageKey);
   }
   return DEFAULT_LAYOUTS[pageKey] ?? emptyLayout(pageKey);
+}
+
+/** Only the original eight-block seller grid had a four-row KPI. Preserve custom geometry and configuration. */
+export function dashboardGrid(pageKey: string, blocks: BlockInstance[]) {
+  if (pageKey !== 'dashboard' || blocks.length !== SELLER_OZON_DASHBOARD_BLOCKS.length) return blocks;
+  const old = blocks.every((b, index) => {
+    const current = SELLER_OZON_DASHBOARD_BLOCKS[index];
+    return b.id === current.id && b.type === current.type && b.x === current.x && b.w === current.w &&
+      (index ? b.y === current.y - 2 && b.h === current.h : b.y === 0 && b.h === 4);
+  });
+  if (!old) return blocks;
+  return blocks.map((b, index) => {
+    const { y, h } = SELLER_OZON_DASHBOARD_BLOCKS[index];
+    return { ...b, y, h };
+  });
 }

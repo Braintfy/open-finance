@@ -2,37 +2,34 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { and, eq } from 'drizzle-orm';
-import { auth } from '@/lib/auth';
+import { requireTenantRoute } from '@/lib/auth/guards';
+import { validCashCategory } from '@/lib/cashflow/queries';
+import { transactionUpdate } from '@/lib/cashflow/transaction-input';
 import { db } from '@/lib/db/client';
 import { transactions } from '@/lib/db/schema/transactions';
-
-const UpdateBody = z.object({
-  amount: z.number().int().positive().optional(),
-  type: z.enum(['income', 'expense']).optional(),
-  description: z.string().max(2000).nullable().optional(),
-  counterparty: z.string().max(200).nullable().optional(),
-  categoryId: z.string().uuid().nullable().optional(),
-  occurredAt: z.string().optional(),
-});
 
 export async function PATCH(
   req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const session = await auth();
-  if (!session?.tenantId) {
-    return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-  }
-
+  const auth = await requireTenantRoute();
+  if (!auth.ok) return auth.response;
+  const session = auth.ctx;
   const { id } = await params;
-  let body: z.infer<typeof UpdateBody>;
+  if (!z.string().uuid().safeParse(id).success) {
+    return NextResponse.json({ ok: false, error: 'Некорректный номер операции.' }, { status: 400 });
+  }
+  let body: z.infer<typeof transactionUpdate>;
   try {
-    body = UpdateBody.parse(await req.json());
+    body = transactionUpdate.parse(await req.json());
   } catch (e) {
     const msg = e instanceof z.ZodError ? e.issues[0]?.message : 'Invalid body';
     return NextResponse.json({ ok: false, error: msg }, { status: 400 });
   }
 
+  if (body.categoryId && !await validCashCategory(session.tenantId, body.categoryId, body.type)) {
+    return NextResponse.json({ ok: false, error: 'Проверьте категорию операции.' }, { status: 400 });
+  }
   const updates: Record<string, unknown> = { updatedAt: new Date() };
   if (body.amount !== undefined) updates.amount = body.amount;
   if (body.type !== undefined) updates.type = body.type;
@@ -57,11 +54,13 @@ export async function DELETE(
   _req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const session = await auth();
-  if (!session?.tenantId) {
-    return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = await requireTenantRoute();
+  if (!auth.ok) return auth.response;
+  const session = auth.ctx;
   const { id } = await params;
+  if (!z.string().uuid().safeParse(id).success) {
+    return NextResponse.json({ ok: false, error: 'Некорректный номер операции.' }, { status: 400 });
+  }
   const result = await db
     .delete(transactions)
     .where(and(eq(transactions.id, id), eq(transactions.tenantId, session.tenantId)))

@@ -64,6 +64,7 @@ export async function GET(req: NextRequest) {
           {
             id: r.id,
             createdAt: r.createdAt.toISOString(),
+            blockType: r.blockType,
             blockTitle: r.blockTitle,
             summary: r.summary,
             insights: r.insights,

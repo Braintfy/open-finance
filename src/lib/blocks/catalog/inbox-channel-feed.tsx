@@ -35,7 +35,10 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { cn, formatDate } from '@/lib/utils';
-import { useBlockDensity } from '@/components/blocks/block-size';
+import { useBlockDensity, useBlockSize } from '@/components/blocks/block-size';
+import { receiptDraft } from '@/lib/cashflow/transaction-input';
+import { emitCashflowChanged } from '../use-cashflow-revision';
+import { TransactionDialog } from './transaction-dialog';
 import { useReportBlockLoading } from '@/components/blocks/use-block-loading';
 import { useBlockValuePublisher } from '@/lib/blocks/values';
 import { sanitizeEmailHtml, buildEmailSrcDoc } from '@/lib/inbox/sanitize-html';
@@ -65,11 +68,13 @@ function avatarColor(seed: string): string {
 
 function RenderInboxChannelFeed({ instance }: BlockRenderProps) {
   const density = useBlockDensity();
+  const narrow = useBlockSize().width < 620;
   const [channels, setChannels] = useState<InboxChannelDto[]>([]);
   const [messages, setMessages] = useState<InboxMessageDto[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   useReportBlockLoading(loading);
+  const [feedError, setFeedError] = useState('');
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const cfg = Config.parse(instance.config ?? {});
   const title = instance.appearance?.title ?? cfg.title;
@@ -84,11 +89,16 @@ function RenderInboxChannelFeed({ instance }: BlockRenderProps) {
       ]);
       const channelsJson = await channelsRes.json();
       const messagesJson = await messagesRes.json();
-      const nextChannels = channelsJson.ok ? channelsJson.channels : [];
-      const nextMessages = messagesJson.ok ? messagesJson.messages : [];
+      if (!channelsRes.ok || !messagesRes.ok || !channelsJson.ok || !messagesJson.ok ||
+          !Array.isArray(channelsJson.channels) || !Array.isArray(messagesJson.messages)) throw new Error();
+      setFeedError('');
+      const nextChannels: InboxChannelDto[] = channelsJson.channels;
+      const nextMessages: InboxMessageDto[] = messagesJson.messages;
       setChannels(nextChannels);
       setMessages(nextMessages);
-      setSelectedId((current) => current ?? nextMessages[0]?.id ?? null);
+      setSelectedId((current) => nextMessages.some(m => m.id === current) ? current : nextMessages[0]?.id ?? null);
+    } catch {
+      setFeedError('Не удалось обновить входящие. Проверьте подключение канала.');
     } finally {
       setLoading(false);
     }
@@ -117,8 +127,11 @@ function RenderInboxChannelFeed({ instance }: BlockRenderProps) {
   async function sync(channelId: string) {
     setSyncingId(channelId);
     try {
-      await fetch(`/api/inbox/channels/${channelId}/sync`, { method: 'POST' });
+      const response = await fetch(`/api/inbox/channels/${channelId}/sync`, { method: 'POST' });
+      if (!response.ok || !(await response.json()).ok) throw new Error();
       await load();
+    } catch {
+      setFeedError('Не удалось синхронизировать канал. Проверьте настройки.');
     } finally {
       setSyncingId(null);
     }
@@ -129,7 +142,7 @@ function RenderInboxChannelFeed({ instance }: BlockRenderProps) {
       <Card className="flex h-full items-center justify-between gap-2 p-3">
         <div className="min-w-0">
           <div className="truncate text-sm font-semibold">{title}</div>
-          <div className="text-[11px] text-muted-foreground">{counts.total} сообщений</div>
+          <div className="text-[11px] text-muted-foreground">Сообщений · {counts.total}</div>
         </div>
         <Inbox className="h-4 w-4 shrink-0 text-muted-foreground" />
       </Card>
@@ -142,7 +155,7 @@ function RenderInboxChannelFeed({ instance }: BlockRenderProps) {
         <div className="min-w-0">
           <div className="truncate text-sm font-semibold tracking-tight">{title}</div>
           <div className="text-[11px] text-muted-foreground">
-            {loading ? 'Загрузка каналов…' : `${counts.total} сообщений из подключенных каналов`}
+            {loading ? 'Загрузка каналов…' : `Сообщений из подключённых каналов · ${counts.total}`}
           </div>
         </div>
       </div>
@@ -173,7 +186,11 @@ function RenderInboxChannelFeed({ instance }: BlockRenderProps) {
         </div>
       )}
 
-      {messages.length === 0 ? (
+      {feedError && <div className="flex flex-wrap items-center gap-2 p-2 text-xs text-destructive" role="alert">
+        {feedError}
+        <Button size="sm" variant="outline" disabled={loading} onClick={load}>Повторить загрузку</Button>
+      </div>}
+      {messages.length === 0 && (loading || feedError) ? null : messages.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
           <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-muted">
             <Inbox className="h-4 w-4 text-muted-foreground" />
@@ -184,8 +201,10 @@ function RenderInboxChannelFeed({ instance }: BlockRenderProps) {
           </p>
         </div>
       ) : (
-        <div className="grid min-h-0 flex-1 grid-cols-[minmax(220px,34%)_1fr]">
-          <div className="min-h-0 overflow-y-auto border-r border-border/60">
+        <div className={cn('grid min-h-0 flex-1', narrow
+          ? 'grid-cols-[minmax(0,1fr)] grid-rows-[24%_minmax(0,1fr)]'
+          : 'grid-cols-[minmax(220px,34%)_minmax(0,1fr)]')}>
+          <div className="min-h-0 min-w-0 overflow-y-auto border-b border-r border-border/60">
             {messages.map((message) => (
               <button
                 key={message.id}
@@ -214,7 +233,7 @@ function RenderInboxChannelFeed({ instance }: BlockRenderProps) {
             ))}
           </div>
 
-          <div className="flex min-h-0 flex-col bg-background">
+          <div className="flex min-h-0 min-w-0 flex-col overflow-y-auto bg-background">
             {selected && (
               <>
                 {/* Шапка письма в стиле почтовых сервисов */}
@@ -244,7 +263,7 @@ function RenderInboxChannelFeed({ instance }: BlockRenderProps) {
                 </div>
 
                 {/* Тело письма */}
-                <div className="min-h-0 flex-1">
+                <div className="min-h-24 flex-1">
                   {selected.bodyHtml ? (
                     <EmailHtmlBody html={selected.bodyHtml} />
                   ) : (
@@ -255,8 +274,8 @@ function RenderInboxChannelFeed({ instance }: BlockRenderProps) {
                 </div>
 
                 {/* AI-распознавание (внизу, ограничено по высоте) */}
-                <div className="max-h-[45%] shrink-0 overflow-y-auto border-t border-border/60 p-3">
-                  <AiRecognizePanel messageId={selected.id} />
+                <div className="max-h-[48%] min-h-28 shrink-0 overflow-y-auto border-t border-border/60 p-3">
+                  <AiRecognizePanel key={selected.id} messageId={selected.id} />
                 </div>
               </>
             )}
@@ -337,13 +356,15 @@ function AiRecognizePanel({ messageId }: { messageId: string }) {
   const [loading, setLoading] = useState(false);
   const [extracted, setExtracted] = useState<ExtractedSnap | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
-  const [created, setCreated] = useState<string | null>(null);
+  const [review, setReview] = useState(false);
+  const [created, setCreated] = useState(false);
+  const draft = extracted && extracted.provider !== 'mock' ? receiptDraft(extracted) : null;
 
   async function recognize(file?: File) {
     setLoading(true);
     setError(null);
     setExtracted(null);
+    setCreated(false);
     try {
       const params = new URLSearchParams({ hint });
       if (provider) params.set('provider', provider);
@@ -373,38 +394,6 @@ function AiRecognizePanel({ messageId }: { messageId: string }) {
     }
   }
 
-  async function createTransaction() {
-    if (!extracted) return;
-    setCreating(true);
-    setCreated(null);
-    try {
-      const resp = await fetch('/api/cashflow/transactions', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          occurredAt: extracted.date
-            ? new Date(extracted.date).toISOString()
-            : new Date().toISOString(),
-          amount: extracted.amount ? -Math.abs(extracted.amount) : 0,
-          counterparty: extracted.vendor ?? null,
-          description: `Из AI-распознавания (${extracted.provider})`,
-          currency: extracted.currency ?? 'RUB',
-          source: 'ai_vision',
-        }),
-      });
-      const json = await resp.json();
-      if (json.ok) {
-        setCreated(json.id ?? 'created');
-      } else {
-        setError(`Не удалось создать транзакцию: ${json.error}`);
-      }
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setCreating(false);
-    }
-  }
-
   return (
     <div className="rounded-md border border-border/60 bg-muted/15 p-3">
       <div className="mb-2 flex items-center gap-1.5">
@@ -431,6 +420,7 @@ function AiRecognizePanel({ messageId }: { messageId: string }) {
           </button>
         ))}
         <select
+          aria-label="Сервис распознавания"
           value={provider}
           onChange={(e) => setProvider(e.target.value)}
           className="ml-auto h-5 rounded border border-border/60 bg-background px-1 text-[10px]"
@@ -440,11 +430,11 @@ function AiRecognizePanel({ messageId }: { messageId: string }) {
           <option value="openai">OpenAI</option>
           <option value="yandex">Yandex Vision</option>
           <option value="tesseract">Tesseract</option>
-          <option value="mock">Mock</option>
+          <option value="mock">Учебный пример</option>
         </select>
       </div>
 
-      <div className="flex gap-1.5">
+      <div className="flex flex-wrap gap-1.5">
         <Button size="sm" variant="default" className="h-7 text-xs" onClick={() => recognize()} disabled={loading}>
           <Sparkles className="mr-1 h-3 w-3" />
           {loading ? 'Распознаю…' : 'Распознать из письма'}
@@ -481,7 +471,7 @@ function AiRecognizePanel({ messageId }: { messageId: string }) {
             </span>
             <CheckCircle className="h-3 w-3 text-green-500" />
           </div>
-          <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
+          <div className="grid grid-cols-2 gap-x-3 gap-y-1 break-words text-[11px]">
             {extracted.vendor && (
               <div>
                 <span className="text-muted-foreground">Поставщик:</span>{' '}
@@ -514,7 +504,8 @@ function AiRecognizePanel({ messageId }: { messageId: string }) {
             {extracted.type && (
               <div>
                 <span className="text-muted-foreground">Тип:</span>{' '}
-                <span>{extracted.type}</span>
+                <span>{extracted.type === 'receipt' ? 'Чек' : extracted.type === 'invoice' ? 'Счёт'
+                  : extracted.type === 'contract' ? 'Договор' : 'Другой документ'}</span>
               </div>
             )}
           </div>
@@ -537,17 +528,18 @@ function AiRecognizePanel({ messageId }: { messageId: string }) {
               </ul>
             </details>
           )}
-          <div className="flex gap-1.5 pt-1">
-            <Button
-              size="sm"
-              variant="default"
-              className="h-6 text-[11px]"
-              onClick={createTransaction}
-              disabled={creating || !!created || !extracted.amount}
-            >
-              {created ? '✓ Создана' : creating ? 'Создаю…' : 'Создать транзакцию'}
-            </Button>
-          </div>
+          {draft ? (
+            <div className="pt-1">
+              <Button size="sm" variant="default" className="h-7 text-xs" onClick={() => setReview(true)}
+                disabled={created || loading}>
+                {created ? 'Операция создана' : 'Проверить и создать операцию'}
+              </Button>
+              <TransactionDialog open={review} initial={null} draft={draft} onClose={() => setReview(false)}
+                onSaved={() => { setReview(false); setCreated(true); emitCashflowChanged(); }} />
+            </div>
+          ) : <p className="text-xs text-muted-foreground">{extracted.provider === 'mock'
+            ? 'Учебный пример не попадёт в денежный поток.'
+            : 'Для операции нужна подтверждённая сумма в рублях. Проверьте валюту и итог документа.'}</p>}
         </div>
       )}
     </div>
@@ -753,7 +745,7 @@ function InboxChannelSettings({ config, onChange, instance }: BlockSettingsFormP
             {emailChannel && (
               <span className="inline-flex h-6 items-center gap-1 rounded-full bg-emerald-50 px-2 text-[10px] font-medium text-emerald-700 ring-1 ring-inset ring-emerald-200 dark:bg-emerald-950 dark:text-emerald-400 dark:ring-emerald-800">
                 <PlugZap className="h-3 w-3" />
-                {emailChannel.totalCount} сообщений
+                Сообщений · {emailChannel.totalCount}
               </span>
             )}
             <Button size="sm" variant="outline" onClick={() => setInstructionsOpen(true)}>

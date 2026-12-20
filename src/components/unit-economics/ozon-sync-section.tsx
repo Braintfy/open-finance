@@ -7,6 +7,7 @@ import { AlertCircle, AlertTriangle, CheckCircle2, CloudDownload } from 'lucide-
 import { Button } from '@/components/ui/button';
 import { OzonSyncDialog } from '@/components/marketplaces/ozon-sync-dialog';
 import { stageLabel } from '@/components/marketplaces/ozon-sync-stages';
+import { selectOzonShop } from '@/lib/marketplaces/ozon/shop-selection';
 import { useMarketplaceAccounts } from '@/lib/marketplaces/use-accounts';
 import type { AccountPublic } from '@/lib/marketplaces/types';
 
@@ -15,7 +16,7 @@ export function OzonSyncSection({ accountId, title = 'Синхронизация
   title?: string;
 }) {
   const { accounts, reload } = useMarketplaceAccounts({ marketplace: 'ozon' });
-  const account = accounts.find((a) => a.id === accountId);
+  const account = selectOzonShop(accounts, accountId);
   const [open, setOpen] = useState(false);
   const onCompleted = useCallback(async () => {
     window.dispatchEvent(new Event('ozon-sync-completed'));

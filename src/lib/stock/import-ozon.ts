@@ -12,8 +12,10 @@
 // scripts/test-stock-matching.ts). Здесь только доступ к БД и запись.
 
 import { and, eq, inArray, sql } from 'drizzle-orm';
+import { createHash } from 'node:crypto';
 import { db } from '@/lib/db/client';
 import { stockItemLinks, stockItems } from '@/lib/db/schema/stock';
+import { analyticsAccountIds } from '@/lib/marketplaces/ozon/analytics-scope';
 import { marketplaceAccounts } from '@/lib/db/schema/marketplaces';
 import { stockAccountRef, stockLinkMatches, type StockLinkRefs } from '@/lib/marketplaces/stock-link';
 import { isTransferOnly, type MarketplaceKind } from '@/lib/marketplaces/types';
@@ -26,13 +28,23 @@ import {
   type MatchRow,
 } from './links';
 import type { StockCtx, StockDb } from './queries';
-import { StockError } from './posting';
+import { StockError } from './errors';
+import { loadCostCatalog, itemPrice } from './cost-catalog';
+import { readOzonBalances } from './external-balances';
+import { guardShop } from './ozon-evidence';
+import { lockSyncAccount } from '@/lib/marketplaces/ozon/sync/job-scope';
+import { lockStockLedger } from './ledger-lock';
+import { applyCostWriteback } from './writeback';
+import { moscowDateString } from '@/lib/marketplaces/ozon/sync/perf-period';
 
 // ---------------------------------------------------------------------------
 // Шаг 1 — номенклатура из Ozon
 // ---------------------------------------------------------------------------
 
 export interface OzonImportCandidate {
+  shop: string;
+  revision: string;
+  unavailable: string | null;
   unitProductId: string;
   /** Артикул продавца (offer_id) — станет sku нашего товара. */
   article: string | null;
@@ -62,8 +74,9 @@ export interface OzonImportCandidate {
  */
 export async function previewOzonImport(
   ctx: StockCtx,
-  client: StockDb = db,
+  client: StockDb = db, selected?: string[],
 ): Promise<{
+  truncated: boolean;
   candidates: OzonImportCandidate[];
   totals: { total: number; willCreate: number; willLinkOnly: number; alreadyLinked: number };
 }> {
@@ -74,6 +87,8 @@ export async function previewOzonImport(
     name: string;
     barcode: string | null;
     account_id: string | null;
+    shop: string;
+    active: boolean | null;
     cost_kopecks: number | string;
     stock_marketplace: number | string;
     stock_own: number | string;
@@ -82,7 +97,7 @@ export async function previewOzonImport(
     existing_item_id: string | null;
   }>(sql`
     SELECT
-      up.id,
+      up.id, a.name AS shop, ei.is_active AS active,
       up.article,
       up.sku,
       up.name,
@@ -95,42 +110,59 @@ export async function previewOzonImport(
       li.sku           AS linked_item_sku,
       ei.id::text      AS existing_item_id
     FROM unit_products up
-    LEFT JOIN stock_item_links l
-      ON l.tenant_id = ${ctx.tenantId} AND l.unit_product_id = up.id
+    JOIN marketplace_accounts a ON a.tenant_id=up.tenant_id AND a.id=up.marketplace_account_id
+    LEFT JOIN LATERAL (
+      SELECT sl.item_id FROM stock_item_links sl
+      WHERE sl.tenant_id=up.tenant_id AND sl.channel='ozon' AND sl.account_id=up.marketplace_account_id
+        AND sl.scope_key=up.marketplace_account_id::text
+        AND (sl.unit_product_id=up.id OR sl.external_id=COALESCE(NULLIF(up.article,''),up.sku))
+      ORDER BY sl.id LIMIT 1
+    ) l ON TRUE
     LEFT JOIN stock_items li
       ON li.id = l.item_id AND li.tenant_id = ${ctx.tenantId}
     LEFT JOIN stock_items ei
       ON ei.tenant_id = ${ctx.tenantId}
      AND ei.sku = COALESCE(NULLIF(up.article, ''), NULLIF(up.sku, ''))
     WHERE up.tenant_id = ${ctx.tenantId}
-      AND up.marketplace = 'ozon'
-    ORDER BY up.name
-    LIMIT 2000
+      AND up.marketplace = 'ozon' AND up.marketplace_account_id IN (${analyticsAccountIds(ctx.tenantId, null)})
+      ${selected ? sql`AND up.id IN (SELECT value::uuid FROM jsonb_array_elements_text(${JSON.stringify(selected)}::jsonb))` : sql``}
+    ORDER BY (l.item_id IS NULL) DESC, up.name, up.id
+    LIMIT 2001
+    ${selected ? sql`FOR UPDATE OF up` : sql``}
   `);
 
-  const candidates = Array.from(rows).map<OzonImportCandidate>((r) => ({
-    unitProductId: r.id,
-    article: r.article,
-    sku: r.sku,
-    name: r.name,
-    barcode: r.barcode,
-    accountId: r.account_id,
-    costKopecks: Number(r.cost_kopecks) || 0,
-    stockMarketplace: Number(r.stock_marketplace) || 0,
-    stockOwn: Number(r.stock_own) || 0,
-    linkedItemId: r.linked_item_id,
-    linkedItemSku: r.linked_item_sku,
-    existingItemId: r.existing_item_id,
-    suggestedQtyPerUnit: extractPackQty(r.name),
-  }));
-
+  const truncated = rows.length > 2000;
+  const candidates = Array.from(rows).slice(0, 2000).map<OzonImportCandidate>((r) => {
+    const offer = r.article || r.sku || '';
+    const unavailable = !offer || offer !== offer.trim() || offer.length > 80 ? 'Выберите складской товар в сопоставлении'
+      : r.active === false ? 'Артикул в архиве' : null;
+    return {
+      unavailable, shop: r.shop,
+      revision: createHash('sha256').update(JSON.stringify([
+        r.id, r.account_id, r.article, r.sku, r.name, r.barcode, r.linked_item_id, r.existing_item_id, r.active,
+      ])).digest('hex'),
+      unitProductId: r.id,
+      article: r.article,
+      sku: r.sku,
+      name: r.name,
+      barcode: r.barcode,
+      accountId: r.account_id,
+      costKopecks: Number(r.cost_kopecks) || 0,
+      stockMarketplace: Number(r.stock_marketplace) || 0,
+      stockOwn: Number(r.stock_own) || 0,
+      linkedItemId: r.linked_item_id,
+      linkedItemSku: r.linked_item_sku,
+      existingItemId: r.existing_item_id,
+      suggestedQtyPerUnit: extractPackQty(r.name),
+    };
+  });
   return {
-    candidates,
+    truncated, candidates,
     totals: {
       total: candidates.length,
       alreadyLinked: candidates.filter((c) => c.linkedItemId).length,
-      willLinkOnly: candidates.filter((c) => !c.linkedItemId && c.existingItemId).length,
-      willCreate: candidates.filter((c) => !c.linkedItemId && !c.existingItemId).length,
+      willLinkOnly: candidates.filter((c) => !c.linkedItemId && !c.unavailable && c.existingItemId).length,
+      willCreate: candidates.filter((c) => !c.linkedItemId && !c.unavailable && !c.existingItemId).length,
     },
   };
 }
@@ -159,7 +191,8 @@ export async function runOzonImport(
     /** Явный список карточек. Пустой список = ничего не делаем (не «всё»). */
     unitProductIds: string[];
     /** qty_per_unit, подтверждённый человеком: unitProductId → множитель. */
-    qtyPerUnit?: Record<string, number>;
+    qtyPerUnit: Record<string, number>;
+    revisions: Record<string, string>;
   },
 ): Promise<OzonImportResult> {
   const ids = Array.from(new Set(args.unitProductIds)).filter(Boolean);
@@ -168,50 +201,27 @@ export async function runOzonImport(
   }
 
   return db.transaction(async (tx) => {
-    const products = await tx
-      .select({
-        id: unitProducts.id,
-        article: unitProducts.article,
-        sku: unitProducts.sku,
-        name: unitProducts.name,
-        barcode: unitProducts.barcode,
-        accountId: unitProducts.marketplaceAccountId,
-      })
-      .from(unitProducts)
-      .where(
-        and(
-          eq(unitProducts.tenantId, ctx.tenantId),
-          eq(unitProducts.marketplace, 'ozon'),
-          inArray(unitProducts.id, ids),
-        ),
-      );
-
-    await assertLinkRefsBelongToTenant(tx, ctx, products.map(({ accountId }) => ({ accountId })));
+    await lockStockLedger(ctx, tx);
+    if (ids.length > 2000 || ids.length !== args.unitProductIds.length) throw new StockError('bad_request', 'Проверьте список карточек Ozon.');
+    const { candidates: products } = await previewOzonImport(ctx, tx, ids);
+    if (products.length !== ids.length) throw new StockError('bad_request', 'Проверьте выбранные карточки и подключение магазинов Ozon.');
+    for (const p of products) {
+      if (p.linkedItemId || p.unavailable || args.revisions[p.unitProductId] !== p.revision) {
+        throw new StockError('wrong_status', 'Карточка или привязка изменилась. Откройте список заново.');
+      }
+      const qty = args.qtyPerUnit[p.unitProductId];
+      if (!Number.isSafeInteger(qty) || qty < 1 || qty > 999) throw new StockError('bad_request', 'Укажите от 1 до 999 единиц на продажу.');
+    }
     const problems: OzonImportResult['problems'] = [];
     let itemsCreated = 0;
     let linksCreated = 0;
-    let skipped = 0;
+    const skipped = 0;
 
-    // Существующая номенклатура по sku — чтобы не плодить дубли и не падать
-    // на уник-индексе stock_items_tenant_sku_idx.
-    const existing = await tx
-      .select({ id: stockItems.id, sku: stockItems.sku })
-      .from(stockItems)
-      .where(eq(stockItems.tenantId, ctx.tenantId));
-    const itemIdBySku = new Map(existing.map((e) => [e.sku, e.id]));
-
+    // Resolve an exact seller article once, including cards from different shops.
+    const itemIdBySku = new Map<string, string>();
     for (const p of products) {
-      const sku = (p.article?.trim() || p.sku?.trim() || '').slice(0, 80);
-      if (!sku) {
-        problems.push({
-          unitProductId: p.id,
-          name: p.name,
-          reason: 'у карточки нет ни артикула, ни sku — нечего сделать внутренним артикулом',
-        });
-        continue;
-      }
-
-      let itemId = itemIdBySku.get(sku);
+      const sku = p.article || p.sku!;
+      let itemId = p.existingItemId || itemIdBySku.get(sku);
       if (!itemId) {
         const [created] = await tx
           .insert(stockItems)
@@ -228,7 +238,7 @@ export async function runOzonImport(
         itemsCreated += 1;
       }
 
-      const qtyPerUnit = Math.max(1, Math.trunc(args.qtyPerUnit?.[p.id] ?? 1));
+      const qtyPerUnit = args.qtyPerUnit[p.unitProductId];
       const inserted = await tx
         .insert(stockItemLinks)
         .values({
@@ -238,10 +248,10 @@ export async function runOzonImport(
           // scope_key NOT NULL сознательно (§2.3): nullable-колонка в уникальном
           // индексе Postgres пропускает дубли.
           scopeKey: p.accountId ?? '-',
-          externalId: (p.article?.trim() || p.sku?.trim() || sku).slice(0, 200),
+          externalId: sku,
           externalSku: p.sku?.slice(0, 200) ?? null,
           qtyPerUnit,
-          unitProductId: p.id,
+          unitProductId: p.unitProductId,
           accountId: p.accountId,
           matchSource: 'sku',
           matchConfidence: 100,
@@ -255,10 +265,11 @@ export async function runOzonImport(
           ],
         })
         .returning({ id: stockItemLinks.id });
-      if (inserted.length > 0) linksCreated += 1;
-      else skipped += 1;
+      if (!inserted.length) throw new StockError('wrong_status', 'Этот артикул уже привязан. Проверьте выбор карточек.');
+      linksCreated += 1;
     }
 
+    if (linksCreated) await applyCostWriteback(ctx, tx);
     return { itemsCreated, linksCreated, skipped, problems };
   });
 }
@@ -268,20 +279,82 @@ export async function runOzonImport(
 // ---------------------------------------------------------------------------
 
 export interface MatchingScreenRow {
+  revision: string;
   /** Позиция канала. */
   externalId: string;
   externalSku: string | null;
   name: string | null;
   barcode: string | null;
-  accountId: string | null;
+  accountId: string;
+  shop: string;
+  unitProductId: string | null;
+  linkedQty: number;
+  needsRepair: boolean;
   /** Остаток по данным канала (подсказка «это живой товар, не архив»). */
-  channelQty: number;
+  fbo: number | null;
+  fbs: number | null;
   /** Уже сшито — строка показывается только при includeLinked. */
   linkedItemId: string | null;
   /** Однозначный автоподбор; null — решает человек (§8 шаг 3). */
   suggestion: (MatchCandidate & { ambiguous: boolean }) | null;
   /** Все правдоподобные кандидаты для выпадающего списка. */
   candidates: MatchCandidate[];
+}
+
+async function channelOffers(
+  ctx: StockCtx, client: StockDb, limit: number, includeLinked: boolean,
+  selected?: Array<{ store: string; offer: string }>,
+) {
+  const accounts = analyticsAccountIds(ctx.tenantId, null);
+  return client.execute<{
+    link_id: string | null; stamp: string | null;
+    external_id: string; external_sku: string | null; name: string | null; barcode: string | null;
+    account_id: string; unit_id: string | null; shop: string; fbo: string | null; fbs: string | null; linked_item_id: string | null; linked_qty: number; repair: boolean;
+  }>(sql`
+    WITH cards AS (
+      SELECT up.marketplace_account_id AS account_id,coalesce(nullif(up.article,''),up.sku) AS offer,
+        up.sku,up.id,up.name,up.barcode
+      FROM unit_products up WHERE up.tenant_id=${ctx.tenantId}
+        AND up.marketplace='ozon' AND up.marketplace_account_id IN (${accounts})
+    ), skus AS (
+      SELECT account_id,sku,CASE WHEN count(*)=1 THEN min(offer) END offer FROM cards GROUP BY 1,2
+    ), positions AS (
+      SELECT ws.account_id, coalesce(nullif(ws.offer_id,''),s.offer,ws.sku) AS offer,ws.sku,
+        SUM(ws.free_to_sell_amount::bigint + ws.reserved_amount) FILTER (WHERE ws.source='FBO') AS fbo,
+        SUM(ws.free_to_sell_amount::bigint + ws.reserved_amount) FILTER (WHERE ws.source='FBS') AS fbs
+      FROM ozon_warehouse_stocks ws LEFT JOIN skus s ON s.account_id=ws.account_id AND s.sku=ws.sku
+      WHERE ws.tenant_id=${ctx.tenantId} AND ws.account_id IN (${accounts})
+        AND (nullif(ws.offer_id,'') IS NOT NULL OR s.sku IS NULL OR s.offer IS NOT NULL)
+      GROUP BY 1,2,3
+    ), channel AS (
+      SELECT coalesce(c.account_id,p.account_id) AS account_id,coalesce(c.offer,p.offer) AS offer,
+        coalesce(c.sku,p.sku) AS sku,c.id,c.name,c.barcode,sum(p.fbo) fbo,sum(p.fbs) fbs
+      FROM positions p FULL JOIN cards c ON c.account_id=p.account_id AND c.offer=p.offer
+      GROUP BY 1,2,3,4,5,6
+    )
+    SELECT l.id AS link_id,l.updated_at::text AS stamp,c.offer external_id,c.sku external_sku,c.name,c.barcode,c.account_id,c.id unit_id,
+      a.name shop,c.fbo,c.fbs,l.item_id linked_item_id,coalesce(l.qty_per_unit,1) linked_qty,
+      l.id IS NOT NULL AND (l.external_sku IS DISTINCT FROM c.sku OR l.unit_product_id IS DISTINCT FROM c.id OR NOT EXISTS (
+        SELECT 1 FROM stock_items i WHERE i.tenant_id=l.tenant_id AND i.id=l.item_id AND i.is_active
+      )) AS repair
+    FROM channel c
+    JOIN marketplace_accounts a ON a.tenant_id=${ctx.tenantId} AND a.id=c.account_id
+    LEFT JOIN stock_item_links l ON l.tenant_id=a.tenant_id AND l.account_id=a.id AND l.scope_key=a.id::text
+      AND l.channel='ozon' AND l.external_id=c.offer
+    WHERE c.offer IS NOT NULL AND c.offer<>'' AND c.offer IS NOT DISTINCT FROM trim(c.offer)
+      ${includeLinked ? sql`` : sql`AND (l.id IS NULL OR l.external_sku IS DISTINCT FROM c.sku)`}
+      ${selected ? sql`AND (c.account_id,c.offer) IN (SELECT store,offer FROM
+        jsonb_to_recordset(${JSON.stringify(selected)}::jsonb) k(store uuid,offer text))` : sql``}
+    ORDER BY (l.id IS NULL) DESC,repair DESC,c.fbo DESC NULLS LAST,c.offer,c.account_id,c.sku LIMIT ${limit + 1}
+  `);
+
+}
+
+function offerRevision(row: Awaited<ReturnType<typeof channelOffers>>[number]) {
+  return createHash('sha256').update(JSON.stringify([
+    row.account_id, row.external_id, row.external_sku, row.unit_id, row.link_id,
+    row.linked_item_id, row.linked_qty, row.stamp, row.repair,
+  ])).digest('hex');
 }
 
 /**
@@ -294,8 +367,8 @@ export async function getMatchingScreen(
   ctx: StockCtx,
   opts: { includeLinked?: boolean; limit?: number } = {},
   client: StockDb = db,
-): Promise<{ rows: MatchingScreenRow[]; items: MatchItem[] }> {
-  const limit = Math.min(1000, Math.max(1, opts.limit ?? 300));
+): Promise<{ rows: MatchingScreenRow[]; items: MatchItem[]; truncated: boolean }> {
+  const limit = Math.min(1000, Math.max(1, Number.isInteger(opts.limit) ? opts.limit! : 300));
 
   const itemRows = await client
     .select({
@@ -310,66 +383,9 @@ export async function getMatchingScreen(
     .limit(2000);
   const items: MatchItem[] = itemRows;
 
-  const channelRows = await client.execute<{
-    external_id: string;
-    external_sku: string | null;
-    name: string | null;
-    barcode: string | null;
-    account_id: string | null;
-    qty: string;
-    linked_item_id: string | null;
-  }>(sql`
-    WITH channel AS (
-      SELECT
-        COALESCE(NULLIF(ws.offer_id, ''), ws.sku) AS external_id,
-        ws.sku                                    AS external_sku,
-        NULL::text                                AS name,
-        NULL::text                                AS barcode,
-        ws.account_id::text                       AS account_id,
-        SUM(ws.free_to_sell_amount + ws.reserved_amount)::numeric AS qty
-      FROM ozon_warehouse_stocks ws
-      WHERE ws.tenant_id = ${ctx.tenantId}
-      GROUP BY 1, 2, 5
-      UNION
-      SELECT
-        COALESCE(NULLIF(up.article, ''), up.sku) AS external_id,
-        up.sku                                   AS external_sku,
-        up.name                                  AS name,
-        up.barcode                               AS barcode,
-        up.marketplace_account_id::text          AS account_id,
-        0::numeric                               AS qty
-      FROM unit_products up
-      WHERE up.tenant_id = ${ctx.tenantId}
-        AND up.marketplace = 'ozon'
-        AND COALESCE(NULLIF(up.article, ''), up.sku) IS NOT NULL
-    )
-    SELECT
-      c.external_id,
-      max(c.external_sku)  AS external_sku,
-      max(c.name)          AS name,
-      max(c.barcode)       AS barcode,
-      max(c.account_id)    AS account_id,
-      SUM(c.qty)           AS qty,
-      max(l.item_id::text) AS linked_item_id
-    FROM channel c
-    LEFT JOIN LATERAL (
-      SELECT sl.item_id
-      FROM stock_item_links sl
-      WHERE sl.tenant_id = ${ctx.tenantId}
-        AND sl.channel = 'ozon'
-        AND (sl.external_id = c.external_id OR sl.external_sku = c.external_sku)
-      ORDER BY (sl.external_id = c.external_id) DESC, sl.id
-      LIMIT 1
-    ) l ON TRUE
-    WHERE c.external_id IS NOT NULL
-    GROUP BY c.external_id
-    ORDER BY SUM(c.qty) DESC, c.external_id
-    LIMIT ${limit}
-  `);
-
-  const source = Array.from(channelRows).filter(
-    (r) => opts.includeLinked || !r.linked_item_id,
-  );
+  const source = await channelOffers(ctx, client, limit, opts.includeLinked ?? false);
+  const truncated = source.length > limit;
+  if (truncated) source.pop();
   const matchRows: MatchRow[] = source.map((r) => ({
     externalId: r.external_id,
     externalSku: r.external_sku,
@@ -380,21 +396,24 @@ export async function getMatchingScreen(
   const suggestions = suggestLinks(matchRows, items);
 
   const rows: MatchingScreenRow[] = source.map((r, i) => ({
+    revision: offerRevision(r),
     externalId: r.external_id,
     externalSku: r.external_sku,
     name: r.name,
     barcode: r.barcode,
     accountId: r.account_id,
-    channelQty: Number(r.qty) || 0,
+    shop: r.shop, unitProductId: r.unit_id, linkedQty: r.linked_qty, needsRepair: r.repair,
+    fbo: r.fbo == null ? null : Number(r.fbo), fbs: r.fbs == null ? null : Number(r.fbs),
     linkedItemId: r.linked_item_id,
-    suggestion: suggestions[i].suggestion,
+    suggestion: r.linked_item_id ? null : suggestions[i].suggestion,
     candidates: suggestions[i].candidates,
   }));
 
-  return { rows, items };
+  return { rows, items, truncated };
 }
 
 export interface SaveLinkInput extends StockLinkRefs {
+  revision?: string;
   itemId: string;
   externalId: string;
   externalSku?: string | null;
@@ -418,7 +437,7 @@ type StockTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 async function assertLinkRefsBelongToTenant(
   tx: StockTx,
   ctx: StockCtx,
-  links: ReadonlyArray<StockLinkRefs>,
+  links: ReadonlyArray<Omit<SaveLinkInput, 'itemId'>>,
 ): Promise<void> {
   const products = new Map<string, { marketplace: MarketplaceKind; accountId: string | null }>();
   const accounts = new Map<string, MarketplaceKind>();
@@ -435,7 +454,7 @@ async function assertLinkRefsBelongToTenant(
       .from(unitProducts)
       .where(
         and(eq(unitProducts.tenantId, ctx.tenantId), inArray(unitProducts.id, productIds)),
-      );
+      ).orderBy(unitProducts.id).for('share');
     if (known.length !== productIds.length) {
       throw new StockError(
         'bad_request',
@@ -454,6 +473,7 @@ async function assertLinkRefsBelongToTenant(
         id: marketplaceAccounts.id,
         marketplace: marketplaceAccounts.marketplace,
         syncSettings: marketplaceAccounts.syncSettings,
+        status: marketplaceAccounts.status,
       })
       .from(marketplaceAccounts)
       .where(
@@ -466,7 +486,9 @@ async function assertLinkRefsBelongToTenant(
       throw new StockError('bad_request', 'В сшивке указан магазин из другого аккаунта');
     }
     for (const store of known) {
-      if (!isTransferOnly(store.syncSettings)) accounts.set(store.id, store.marketplace);
+      if (!isTransferOnly(store.syncSettings) && (store.marketplace !== 'ozon' || store.status === 'active')) {
+        accounts.set(store.id, store.marketplace);
+      }
     }
   }
   if (!links.every((link) => stockLinkMatches(link, accounts, products))) {
@@ -475,6 +497,35 @@ async function assertLinkRefsBelongToTenant(
       'Проверьте площадку, магазин и карточку товара. Магазин только для переноса привязать к складу нельзя.',
     );
   }
+  const ozon = links.filter((l) => (l.channel ?? 'ozon') === 'ozon');
+  if (!ozon.length) return;
+  if (ozon.some((l) => !l.revision || !l.accountId || l.externalId !== l.externalId.trim())) {
+    throw new StockError('bad_request', 'Обновите список карточек и проверьте магазин Ozon.');
+  }
+  const selection = ozon.map((l) => ({ store: l.accountId!, offer: l.externalId }));
+  const rows = await channelOffers(ctx, tx, ozon.length, true, selection);
+  const key = (account: string, offer: string) => JSON.stringify([account, offer]);
+  const current = new Map(rows.map((row) => [key(row.account_id, row.external_id), row]));
+  if (rows.length !== ozon.length || current.size !== ozon.length || ozon.some((l) => {
+    const row = current.get(key(l.accountId!, l.externalId));
+    return !row || offerRevision(row) !== l.revision || row.unit_id !== (l.unitProductId ?? null) ||
+      row.external_sku !== (l.externalSku ?? null);
+  })) throw new StockError('wrong_status', 'Карточка или привязка изменилась. Обновите список и повторите выбор.');
+  if (rows.some((row) => row.linked_item_id && !row.repair)) {
+    throw new StockError('wrong_status', 'Для уже привязанного товара измените состав с нужной даты в разделе «Себестоимость и комплекты».');
+  }
+}
+
+async function lockLinkShops(ctx: StockCtx, tx: StockTx, links: ReadonlyArray<StockLinkRefs>) {
+  const stores = new Set(links.filter((l) => (l.channel ?? 'ozon') === 'ozon').map(stockAccountRef));
+  const sorted = [...stores].sort();
+  if (stores.size > 1) for (const accountId of sorted) {
+    if (accountId) await lockSyncAccount(tx, { ...ctx, accountId });
+  }
+  for (const accountId of sorted) {
+    if (accountId) await guardShop({ ...ctx, accountId }, tx, true);
+  }
+  if (!stores.size || stores.has(null)) await lockStockLedger(ctx, tx);
 }
 
 /**
@@ -489,21 +540,28 @@ export async function saveLinks(
   if (!Array.isArray(links) || links.length === 0) return { saved: 0 };
 
   return db.transaction(async (tx) => {
+    await lockLinkShops(ctx, tx, links);
     const itemIds = Array.from(new Set(links.map((l) => l.itemId)));
     const known = await tx
       .select({ id: stockItems.id })
       .from(stockItems)
-      .where(and(eq(stockItems.tenantId, ctx.tenantId), inArray(stockItems.id, itemIds)));
+      .where(and(eq(stockItems.tenantId, ctx.tenantId), eq(stockItems.isActive, true), inArray(stockItems.id, itemIds)));
     if (known.length !== itemIds.length) {
       throw new StockError('bad_request', 'В сшивке указан товар из другого аккаунта');
     }
     await assertLinkRefsBelongToTenant(tx, ctx, links);
 
     let saved = 0;
+    const offers = new Set<string>();
     for (const link of links) {
       const externalId = link.externalId?.trim();
-      if (!externalId) continue;
+      const key = JSON.stringify([link.channel ?? 'ozon', link.scopeKey || link.accountId || '-', externalId]);
+      if (!externalId || offers.has(key)) throw new StockError('bad_request', 'Проверьте артикулы. В одном магазине они не должны повторяться.');
+      offers.add(key);
       const qtyPerUnit = Math.max(1, Math.trunc(link.qtyPerUnit ?? 1));
+      if ((link.channel ?? 'ozon') === 'ozon') {
+        await assertEditableLink(ctx, tx, { scope: link.scopeKey?.trim() || link.accountId || '-', offer: externalId });
+      }
       await tx
         .insert(stockItemLinks)
         .values({
@@ -549,20 +607,35 @@ export async function saveLinks(
         });
       saved += 1;
     }
+    await applyCostWriteback(ctx, tx);
     return { saved };
   });
 }
 
-export async function deleteLink(ctx: StockCtx, linkId: string): Promise<void> {
-  await db
-    .delete(stockItemLinks)
-    .where(and(eq(stockItemLinks.tenantId, ctx.tenantId), eq(stockItemLinks.id, linkId)));
+async function assertEditableLink(ctx: StockCtx, tx: StockDb, key: { id: string } | { scope: string; offer: string }) {
+  const target = 'id' in key ? sql`l.id=${key.id}::uuid` : sql`l.channel='ozon' AND l.scope_key=${key.scope} AND l.external_id=${key.offer}`;
+  const rows = await tx.execute(sql`SELECT 1 FROM stock_item_links l WHERE l.tenant_id=${ctx.tenantId} AND ${target}
+    AND (l.match_source='primary' OR EXISTS (SELECT 1 FROM stock_recipes r WHERE r.tenant_id=l.tenant_id AND r.link_id=l.id)
+      OR EXISTS (SELECT 1 FROM stock_ozon_postings p WHERE p.tenant_id=l.tenant_id AND p.account_id=l.account_id AND p.sku=l.external_sku)
+      OR (l.channel='ozon' AND l.external_sku IS NOT NULL AND EXISTS (
+        SELECT 1 FROM ozon_accruals a WHERE a.tenant_id=l.tenant_id AND a.account_id=l.account_id
+          AND a.accrued_category='POSTING' AND a.line_kind='total' AND (a.sku=l.external_sku OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(a.raw#>'{posting,products}')='array'
+              THEN a.raw#>'{posting,products}' ELSE '[]'::jsonb END) part WHERE part->>'sku'=l.external_sku
+          )))))
+    LIMIT 1`);
+  if (rows.length) throw new StockError('wrong_status', 'У привязки есть история. Измените состав с нужной даты в разделе «Себестоимость и комплекты».');
 }
 
-/**
- * Создание товара с экрана сопоставления — единственный разрешённый путь
- * «из канала в номенклатуру», и только по явному нажатию (§10 риск 6).
- */
+export async function deleteLink(ctx: StockCtx, linkId: string): Promise<void> {
+  await db.transaction(async (tx) => {
+    await lockStockLedger(ctx, tx);
+    await assertEditableLink(ctx, tx, { id: linkId });
+    await tx.delete(stockItemLinks).where(and(eq(stockItemLinks.tenantId, ctx.tenantId), eq(stockItemLinks.id, linkId)));
+    await applyCostWriteback(ctx, tx);
+  });
+}
+
 export async function createItemFromOffer(
   ctx: StockCtx,
   args: {
@@ -580,7 +653,7 @@ export async function createItemFromOffer(
   if (!sku) throw new StockError('bad_request', 'Не задан внутренний артикул товара');
 
   return db.transaction(async (tx) => {
-    // Те же id из body, что и в saveLinks, — та же проверка принадлежности.
+    await lockLinkShops(ctx, tx, args.link ? [args.link] : []);
     if (args.link) await assertLinkRefsBelongToTenant(tx, ctx, [args.link]);
 
     const [existing] = await tx
@@ -589,6 +662,7 @@ export async function createItemFromOffer(
       .where(and(eq(stockItems.tenantId, ctx.tenantId), eq(stockItems.sku, sku)))
       .limit(1);
 
+    if (existing && args.link) throw new StockError('wrong_status', 'Артикул уже есть на складе. Выберите этот товар вручную или создайте другой артикул.');
     let itemId = existing?.id;
     if (!itemId) {
       const [created] = await tx
@@ -609,7 +683,7 @@ export async function createItemFromOffer(
 
     if (args.link?.externalId) {
       const qtyPerUnit = Math.max(1, Math.trunc(args.link.qtyPerUnit ?? 1));
-      await tx
+      const inserted = await tx
         .insert(stockItemLinks)
         .values({
           tenantId: ctx.tenantId,
@@ -631,9 +705,10 @@ export async function createItemFromOffer(
             stockItemLinks.scopeKey,
             stockItemLinks.externalId,
           ],
-        });
+        }).returning({ id: stockItemLinks.id });
+      if (!inserted.length) throw new StockError('wrong_status', 'Привязка уже существует. Обновите список товаров.');
+      await applyCostWriteback(ctx, tx, [itemId]);
     }
-
     return { itemId };
   });
 }
@@ -651,7 +726,9 @@ export interface OpeningTemplateRow {
   ledgerQty: number;
   /** Факт по данным Ozon — справочно, в ledger-остаток НЕ попадает (§3). */
   ozonQty: number;
-  /** Подсказка цены: ручная себестоимость из карточки Ozon, если она была. */
+  start: string | null;
+  unit: string;
+  suggestedCostKopecks: number | null;
   suggestedUnitPriceKopecks: number;
   /** Цена неизвестна — строку придётся пометить «оценочно» (§8 шаг 4). */
   priceUnknown: boolean;
@@ -668,63 +745,18 @@ export async function getOpeningTemplate(
   ctx: StockCtx,
   client: StockDb = db,
 ): Promise<{ rows: OpeningTemplateRow[] }> {
-  const rows = await client.execute<{
-    item_id: string;
-    sku: string;
-    name: string;
-    brand: string | null;
-    ledger_qty: string;
-    ozon_qty: string;
-    suggested_price: string;
-  }>(sql`
-    SELECT
-      si.id::text AS item_id,
-      si.sku,
-      si.name,
-      si.brand,
-      si.qty_pool::text AS ledger_qty,
-      COALESCE((
-        SELECT SUM((ws.free_to_sell_amount + ws.reserved_amount) * l.qty_per_unit)
-        FROM stock_item_links l
-        JOIN ozon_warehouse_stocks ws
-          ON ws.tenant_id = ${ctx.tenantId}
-         AND (l.external_id = ws.offer_id OR l.external_sku = ws.sku)
-        WHERE l.tenant_id = ${ctx.tenantId}
-          AND l.channel = 'ozon'
-          AND l.item_id = si.id
-      ), 0) AS ozon_qty,
-      -- cost_kopecks и qty_per_unit — integer, и деление БЕЗ ::numeric в
-      -- Postgres целочисленное: «3 банки по 119,90» дали бы подсказку 39,96 ₽
-      -- вместо 39,97 ₽, а из неё вырастает вся себестоимость стартовых остатков.
-      COALESCE((
-        SELECT MAX(ROUND(up.cost_kopecks::numeric / GREATEST(l2.qty_per_unit, 1)))
-        FROM stock_item_links l2
-        JOIN unit_products up
-          ON up.id = l2.unit_product_id AND up.tenant_id = ${ctx.tenantId}
-        WHERE l2.tenant_id = ${ctx.tenantId}
-          AND l2.item_id = si.id
-          AND up.cost_kopecks > 0
-      ), 0) AS suggested_price
-    FROM stock_items si
-    WHERE si.tenant_id = ${ctx.tenantId}
-      AND si.is_active = true
-    ORDER BY si.name
-    LIMIT 2000
-  `);
-
-  return {
-    rows: Array.from(rows).map((r) => {
-      const suggested = Number(r.suggested_price) || 0;
-      return {
-        itemId: r.item_id,
-        sku: r.sku,
-        name: r.name,
-        brand: r.brand,
-        ledgerQty: Number(r.ledger_qty) || 0,
-        ozonQty: Number(r.ozon_qty) || 0,
-        suggestedUnitPriceKopecks: suggested,
-        priceUnknown: suggested <= 0,
-      };
-    }),
-  };
+  const catalog = await loadCostCatalog(ctx.tenantId, client);
+  const snapshot = await readOzonBalances(ctx.tenantId, client, catalog);
+  const fbo = new Map(snapshot.balances.filter((r) => r.source === 'FBO').map((r) => [r.itemId, r.qty]));
+  const today = moscowDateString(new Date());
+  return { rows: [...catalog.items.values()].filter((i) => i.active).map((item) => {
+    const price = itemPrice(item, today);
+    const suggested = price?.estimated ? null : price?.kopecks ?? null;
+    return {
+      itemId: item.id, sku: item.sku, name: item.name, brand: item.brand, unit: item.unit,
+      ledgerQty: item.own, ozonQty: fbo.get(item.id) ?? 0, start: item.start,
+      suggestedCostKopecks: suggested, suggestedUnitPriceKopecks: suggested ?? 0,
+      priceUnknown: suggested === null,
+    };
+  }) };
 }

@@ -6,6 +6,8 @@
 // показывало 0 ₽, а документ проводился на 1200 ₽.
 // Запуск: pnpm tsx scripts/test-stock-money.ts
 
+import { stockPrice, stockQuantity, validateStockDraft } from '../src/components/stock/document-input';
+import { stockCount, validateMove } from '../src/components/stock/move-input';
 import {
   formatMoney,
   kopecksToRublesInput,
@@ -156,6 +158,65 @@ eq(
   123456,
   'round-trip kopecksToRublesInput → rublesToKopecks',
 );
+
+for (const invalid of ['', '-1', '1e3', '1.9', '0', '2,6', '1 20', '9999999999999']) {
+  eq(stockQuantity(invalid), null, 'invalid quantity ' + invalid);
+}
+eq(stockQuantity(`3${NBSP}456`), 3456, 'grouped quantity');
+for (const invalid of ['', '-', '-0.01', '2,009', '0,01.2', '1e5', '3 1', '€15']) {
+  eq(stockPrice(invalid), null, 'invalid price ' + invalid);
+}
+eq(stockPrice(`3${NBSP}456,20 ₽`), 345620, 'invoice price');
+eq(stockPrice('0,00'), 0, 'intentional zero');
+const line = { itemId: 'synthetic', start: null, qty: '2', priceRub: '11,50', isEstimated: false };
+const draft = { kind: 'opening' as const, today: '2026-11-30', docDate: '2026-11-25', lines: [line] };
+eq(validateStockDraft({ ...draft, docDate: '2026-12-01' }).ok, false, 'no future opening');
+eq(validateStockDraft({ ...draft, docDate: '2026-02-29' }).ok, false, 'invalid date');
+eq(validateStockDraft({ ...draft, lines: [{ ...line, start: '2026-11-01' }] }).ok, false, 'posted opening cannot be repeated');
+eq(validateStockDraft({ ...draft, lines: [line, line] }).ok, false, 'one opening per item');
+eq(validateStockDraft({ ...draft, lines: [line, { ...line, itemId: 'b', priceRub: '' }] }).ok, false, 'incomplete rows cannot be silently omitted');
+const opened = validateStockDraft({ ...draft, lines: [line, { ...line, itemId: 'b', qty: '0', priceRub: '' }] });
+eq(opened.ok && opened.lines.length, 1, 'empty rows skipped');
+eq(opened.ok && opened.totalKopecks, 2300, 'opening total matches payload');
+const free = validateStockDraft({ ...draft, lines: [{ ...line, priceRub: '0' }] });
+eq(free.ok && free.lines[0].isEstimated, false, 'intentional zero has independent estimate flag');
+const purchase = validateStockDraft({ ...draft, kind: 'purchase', lines: [{ ...line, start: '2026-10-15' }],
+  priceIncludesVat: false, vatRateBp: 1000, extraRub: '1,09' });
+eq(purchase.ok && purchase.totalKopecks, 2639, 'purchase after opening includes VAT and delivery');
+const noAllocation = validateStockDraft({ ...draft, kind: 'purchase', extraAlloc: 'none', extraRub: '1,09' });
+eq(noAllocation.ok && noAllocation.totalKopecks, 2300, 'unallocated delivery excluded');
+eq(validateStockDraft({ ...draft, kind: 'purchase', extraRub: 'n/a' }).ok, false, 'malformed delivery blocked');
+const writeoff = validateStockDraft({ ...draft, kind: 'writeoff', lines: [{ ...line, priceRub: '' }] });
+eq(writeoff.ok && writeoff.lines[0].direction, 'out', 'writeoff uses server value');
+
+const move = { itemId: 'a', qty: '2', toItemId: 'b', acceptedQty: '', factQty: '0', priceRub: '' };
+const known = { itemId: 'a', qty: 3, unitPriceKopecks: 123, basis: 'net' as const, estimated: true };
+const balances = new Map([['a', known]]);
+for (const bad of ['-1', '1.5', '1,5', '0.01', '2e3', '2 3', '2147483648', 'x']) {
+  eq(stockCount(bad), null, 'no implicit count ' + bad);
+  eq(validateMove('accept', [{ ...move, acceptedQty: bad }], balances, 'gross').ok, false, 'invalid acceptance ' + bad);
+}
+eq(stockCount('0'), 0, 'intentional zero count');
+eq(stockCount(''), null, 'missing count');
+eq(validateMove('adjust', [move], new Map(), 'gross').ok, false, 'missing balance is not zero');
+eq(validateMove('adjust', [move, move], balances, 'gross').ok, false, 'duplicate recount');
+eq(validateMove('transfer', [move, { ...move, itemId: 'b', qty: '2.1' }], balances, 'gross').ok, false, 'no dropped bad rows');
+eq(validateMove('regrade', [{ ...move, toItemId: move.itemId }], balances, 'gross').ok, false, 'same SKU regrade');
+const none = validateMove('accept', [{ ...move, acceptedQty: '0' }], balances, 'gross');
+eq(none.ok && none.shortage, 2, 'actual zero acceptance books shortage');
+const all = validateMove('accept', [move], balances, 'gross');
+eq(all.ok && all.shortage, 0, 'empty acceptance field means all accepted');
+const loss = validateMove('adjust', [move], balances, 'gross');
+eq(loss.ok && loss.lines[0].qty, 3, 'zero count books full difference');
+eq(loss.ok && loss.lines[0].direction, 'out', 'positive balance minus zero count is an outbound');
+const surplus = { ...move, factQty: '5' };
+const found = validateMove('adjust', [surplus], balances, 'gross');
+eq(found.ok && found.costBasis, 'net', 'old VAT basis follows dated pool');
+eq(found.ok && found.lines[0].unitPriceKopecks, 123, 'displayed prior average');
+eq(found.ok && found.lines[0].isEstimated, true, 'estimate preserved');
+const missing = new Map([['a', { ...known, unitPriceKopecks: null }]]);
+eq(validateMove('adjust', [surplus], missing, 'gross').ok, false, 'surplus needs cost');
+eq(validateMove('adjust', [{ ...surplus, priceRub: '0' }], missing, 'gross').ok, true, 'intentional zero price');
 
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

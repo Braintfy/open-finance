@@ -14,6 +14,7 @@ import {
 import type { BlockDef, BlockRenderProps, BlockSettingsFormProps } from '../types';
 import { useBlockDensity, useBlockSize } from '@/components/blocks/block-size';
 import { useBlockValuePublisher, serializeSpark } from '../values';
+import { useCashflowRevision } from '../use-cashflow-revision';
 import { useEffectivePeriod } from '../page-period-context';
 import { useEffectiveSource } from '../page-source-context';
 import { usePersistedPeriodWithGlobal } from '../use-persisted-period';
@@ -171,13 +172,16 @@ function ChartRender({ instance }: BlockRenderProps) {
     compare?: ChartPoint[];
   };
 
-  const [resp, setResp] = useState<Resp | null>(null);
+  const revision = useCashflowRevision();
+  const [result, setResult] = useState<{ key: string; data: Resp } | null>(null);
   const [loading, setLoading] = useState(skipFetch ? false : true);
 
-  const key = `${skipFetch ? 'skip' : 'go'}|${period.preset}|${period.customFrom}|${period.customTo}|${cfg.compare}|${cfg.granularity}|${effectiveSource ?? ''}|${boundCounterparty ?? ''}|${boundCategoryName ?? ''}`;
+  const key = JSON.stringify([revision, skipFetch, period, cfg.compare, cfg.granularity, effectiveSource, boundCounterparty, boundCategoryName]);
+  const resp = result?.key === key ? result.data : null;
   useEffect(() => {
+    setResult(null);
     if (skipFetch) {
-      setResp(null);
+      setResult(null);
       setLoading(false);
       return;
     }
@@ -198,13 +202,13 @@ function ChartRender({ instance }: BlockRenderProps) {
       .then((r) => r.json())
       .then((json: Resp) => {
         if (cancelled) return;
-        if (json.ok) setResp(json);
-        else setResp(null);
+        if (json.ok) setResult({ key, data: json });
+        else setResult(null);
         setLoading(false);
       })
       .catch((err) => {
         if (cancelled || err.name === 'AbortError') return;
-        setResp(null);
+        setResult(null);
         setLoading(false);
       });
     return () => {
@@ -214,17 +218,17 @@ function ChartRender({ instance }: BlockRenderProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
-  const data = resp?.points ?? [];
+  const data = useMemo(() => resp?.points ?? [], [resp]);
   const compareData = resp?.compare ?? null;
 
   // Publish для computed-блоков
   const totalIncome = useMemo(() => data.reduce((s, p) => s + p.income, 0), [data]);
   const totalExpense = useMemo(() => data.reduce((s, p) => s + p.expense, 0), [data]);
   useBlockValuePublisher(instance.id, {
-    value: totalIncome - totalExpense,
-    totalIncome,
-    totalExpense,
-    count: data.length,
+    value: resp ? totalIncome - totalExpense : null,
+    totalIncome: resp ? totalIncome : null,
+    totalExpense: resp ? totalExpense : null,
+    count: resp ? data.length : null,
     label: instance.appearance?.title ?? cfg.title ?? 'График денежного потока',
     __spark: serializeSpark(data.map((p) => p.income - p.expense)),
     __money: 'value,totalIncome,totalExpense',
@@ -307,6 +311,10 @@ function ChartRender({ instance }: BlockRenderProps) {
         <div className="text-xs text-muted-foreground">Загрузка…</div>
       </Card>
     );
+  }
+
+  if (!resp) {
+    return <EmptySourcePlaceholder title={title} subtitle="Не удалось загрузить операции" />;
   }
 
   if (data.length === 0) {

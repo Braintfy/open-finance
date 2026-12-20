@@ -19,7 +19,7 @@ import {
 import type { BlockInstance } from '@/lib/blocks/types';
 import { getBlockDef, sanitizeBlocks } from '@/lib/blocks/registry';
 import { createLayoutWriter, type LayoutWriteStatus } from '@/lib/blocks/layout-writer';
-import { clearLayoutPins, inheritPagePeriod, narrowOzonLayout, OZON_DASHBOARD } from '@/lib/blocks/analytics-layout';
+import { clearLayoutPins, inheritPagePeriod, narrowGridLayout, needsNarrowLayout, OZON_DASHBOARD } from '@/lib/blocks/analytics-layout';
 import { OZON_MAX_PERIOD_DAYS } from '@/lib/blocks/analytics-period';
 import { BlockChrome } from './block-chrome';
 import { AddBlockDialog, type AddBlockResult } from './add-block-dialog';
@@ -369,6 +369,8 @@ type Props = {
    */
   workspaceId?: string;
   initialBlocks: BlockInstance[];
+  /** Tabs can await the mounted layout's pending save before switching, cloning or deleting. */
+  onLayoutFlushReady?: (flush: (() => Promise<BlockInstance[] | null>) | null) => void;
   /** Обёртка для контекста данных страницы (например CashflowDataProvider) */
   children?: (rendered: React.ReactNode) => React.ReactNode;
   /**
@@ -425,6 +427,7 @@ function BlockGridInner({
   tenantId,
   workspaceId,
   initialBlocks,
+  onLayoutFlushReady,
   children,
   periodPanel = 'auto',
   showSourceFilter = false,
@@ -543,10 +546,15 @@ function BlockGridInner({
   const { scope: periodScopeKey, resetAllOverrides } = usePagePeriod();
   const mounted = useRef(false);
   const currentBlocks = useRef(blocks);
+  const layoutStatus = useRef<LayoutWriteStatus>('idle');
+  const editVersion = useRef(0);
   useEffect(() => { currentBlocks.current = blocks; }, [blocks]);
 
   const writer = useMemo(() => createLayoutWriter<BlockInstance[]>({
-    status: (status) => { if (mounted.current) setWriteStatus(status); },
+    status: (status) => {
+      layoutStatus.current = status;
+      if (mounted.current) setWriteStatus(status);
+    },
     async put(next) {
       const body = JSON.stringify({ blocks: next });
       // A single acknowledged PUT also covers flushes. Browsers cap keepalive bodies at 64 KiB.
@@ -589,6 +597,7 @@ function BlockGridInner({
     if (writer.isResetting() || (!next.length && hadBlocksRef.current && !explicitClearRef.current)) return;
     hadBlocksRef.current = next.length > 0;
     explicitClearRef.current = false;
+    editVersion.current += 1;
     writer.stage(next);
     cancelSaveTimer();
     saveTimer.current = setTimeout(() => {
@@ -601,6 +610,21 @@ function BlockGridInner({
     cancelSaveTimer();
     void writer.flush();
   }, [cancelSaveTimer, writer]);
+
+  useEffect(() => {
+    if (!onLayoutFlushReady) return;
+    onLayoutFlushReady(async () => {
+      if (writer.isResetting()) return null;
+      cancelSaveTimer();
+      const version = editVersion.current;
+      await writer.flush();
+      // Another edit during the request still has its own scheduled save. Keep the grid mounted.
+      if (!mounted.current || version !== editVersion.current || layoutStatus.current === 'save-error'
+        || writer.isResetting()) return null;
+      return currentBlocks.current;
+    });
+    return () => onLayoutFlushReady(null);
+  }, [cancelSaveTimer, onLayoutFlushReady, writer]);
 
   useEffect(() => {
     mounted.current = true;
@@ -679,13 +703,14 @@ function BlockGridInner({
       minW: getBlockDef(b.type)?.minSize.w ?? 1,
       minH: getBlockDef(b.type)?.minSize.h ?? 1,
     }));
-    if (pageKey !== OZON_DASHBOARD) return { lg, md: lg };
+    const stack = needsNarrowLayout(pageKey, blocks);
+    if (!stack) return { lg, md: lg };
     return {
       lg,
       md: lg,
-      sm: narrowOzonLayout(blocks, lg, COLS.sm),
-      xs: narrowOzonLayout(blocks, lg, COLS.xs),
-      xxs: narrowOzonLayout(blocks, lg, COLS.xxs),
+      sm: narrowGridLayout(blocks, lg, COLS.sm),
+      xs: narrowGridLayout(blocks, lg, COLS.xs),
+      xxs: narrowGridLayout(blocks, lg, COLS.xxs),
     };
   }, [blocks, pageKey]);
 
@@ -702,7 +727,9 @@ function BlockGridInner({
     const bp = currentBreakpointRef.current;
     if (bp !== 'lg' && bp !== 'md') return;
     // При первом измерении ResizeObserver может ещё не успеть обновить bp.
-    if (pageKey === OZON_DASHBOARD && (gridContainerRef.current?.clientWidth ?? 0) < BREAKPOINTS.md) return;
+    // RGL may report a compact layout before its breakpoint callback. Never save
+    // the phone/tablet geometry into the workspace's desktop arrangement.
+    if ((gridContainerRef.current?.clientWidth ?? 0) < BREAKPOINTS.md) return;
 
     setBlocks((prev) => {
       // SAFETY: если RGL прислал пустой layout, а блоки есть — игнорируем (баг RGL во время mount)

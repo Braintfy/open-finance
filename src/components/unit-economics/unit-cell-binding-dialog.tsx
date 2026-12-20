@@ -3,6 +3,7 @@
 // сохранять fallback и сбрасывать привязку.
 'use client';
 
+import { usePagePeriod } from '@/lib/blocks/page-period-context';
 import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Link2, Unlink, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -65,50 +66,6 @@ function sourceFieldLabel(field: string): string {
   return field;
 }
 
-function moneyFieldSet(
-  blockId: string,
-  values: Record<string, number | string | null>,
-): Set<string> {
-  const raw = values[`${blockId}.__money`];
-  return new Set(
-    String(raw ?? '')
-      .split(',')
-      .map((field) => field.trim())
-      .filter(Boolean),
-  );
-}
-
-/**
- * Портировано из excel-cell.tsx: для удалённых блоков (из /api/blocks/sources)
- * накладываем актуальные live-значения и money-флаги поверх,
- * чтобы модалка не показывала «—» когда блок на этой же странице
- * уже опубликовал свежие числа.
- */
-function mergeLiveFields(
-  block: SourceBlock,
-  liveFields: string[] | undefined,
-  liveValues: Record<string, number | string | null>,
-): SourceBlock {
-  if (!liveFields) return block;
-  const moneyFields = moneyFieldSet(block.blockId, liveValues);
-  const byName = new Map(block.fields.map((field) => [field.name, field]));
-  liveFields.forEach((name) => {
-    const key = name === 'value' ? block.blockId : `${block.blockId}.${name}`;
-    const current = byName.get(name);
-    byName.set(name, {
-      name,
-      label: current?.label ?? sourceFieldLabel(name),
-      value: liveValues[key] ?? current?.value ?? null,
-      format: moneyFields.has(name) ? 'money' : current?.format,
-      // Сохраняем `group` из исходного определения поля (он назначается
-      // на сервере в sources/route.ts). Live-блоки без `group` останутся
-      // плоскими — и это OK, для них в UI нет L2 подзаголовков.
-      group: current?.group,
-    });
-  });
-  return { ...block, fields: Array.from(byName.values()) };
-}
-
 /**
  * Порядок L2-подкатегорий внутри секции Ozon-блока в модалке связей.
  * Иные группы (если появятся новые префиксы полей) попадают в конец.
@@ -155,7 +112,8 @@ export function UnitCellBindingDialog({
   currentManualValue,
   onSave,
 }: Props) {
-  const liveValues = useAllBlockValuesFlat();
+  const { pageKey } = usePagePeriod();
+  const liveValues = useAllBlockValuesFlat(open);
   const availableLive = useAvailableBlockSources();
   const { pages: remotePages, loading } = useRemoteBlockSources(open);
   const [search, setSearch] = useState('');
@@ -175,7 +133,6 @@ export function UnitCellBindingDialog({
   }
 
   const allPages = useMemo<SourcePage[]>(() => {
-    const liveById = new Map(availableLive.map((b) => [b.blockId, b.fields]));
     const liveBlocks: SourceBlock[] = availableLive
       .filter((b) => b.blockId !== selfBlockId)
       .map((b) => ({
@@ -194,24 +151,15 @@ export function UnitCellBindingDialog({
         })),
       }))
       .sort((a, b) => a.label.localeCompare(b.label, 'ru'));
-    // Для удалённых блоков: оверлеим live-значения поверх (если блок
-    // публикуется на этой же странице — берём актуальные числа из store).
-    // Также дедуплицируем: блоки, которые уже видны в `liveBlocks`,
-    // не показываем повторно из удалённого списка.
-    const liveIdSet = new Set(liveBlocks.map((b) => b.blockId));
-    const remote = remotePages.map((page) => ({
-      ...page,
-      blocks: page.blocks
-        .filter((b) => b.blockId !== selfBlockId && !liveIdSet.has(b.blockId))
-        .map((block) => mergeLiveFields(block, liveById.get(block.blockId), liveValues)),
-    }));
+    // Cloned tabs can reuse a block id. Never overlay this tab's live values onto another page.
+    const remote = remotePages.filter(page => page.pageKey !== pageKey);
     return liveBlocks.length > 0
       ? [
           { pageKey: 'current', pageLabel: 'Текущая страница', blocks: liveBlocks },
           ...remote,
         ]
       : remote;
-  }, [availableLive, liveValues, remotePages, selfBlockId]);
+  }, [availableLive, liveValues, remotePages, selfBlockId, pageKey]);
 
   const filteredPages = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -221,7 +169,8 @@ export function UnitCellBindingDialog({
         blocks: page.blocks.filter((block) => {
           if (pageFilter !== 'all' && pageFilter !== page.pageKey) return false;
           if (!q) return true;
-          return [page.pageLabel, block.category, block.typeLabel, block.label, block.blockId]
+          return [page.pageLabel, block.category, block.typeLabel, block.label, block.instanceLabel, block.blockId,
+            ...block.fields.map((field) => field.label)]
             .join(' ')
             .toLowerCase()
             .includes(q);
@@ -254,7 +203,7 @@ export function UnitCellBindingDialog({
         field: field.name === 'value' ? undefined : field.name,
         label: `${block.label} · ${field.label}`,
       },
-      money: money || fieldIsMoney(block, field),
+      money: fieldIsMoney(block, field),
       fallbackValue:
         typeof currentManualValue === 'number' ? currentManualValue : binding?.fallbackValue,
     };
@@ -263,8 +212,8 @@ export function UnitCellBindingDialog({
   }
 
   function unlink() {
-    const fallback = currentPreview ?? binding?.fallbackValue ?? currentManualValue ?? 0;
-    onSave({ mode: 'manual', fallbackValue: typeof fallback === 'number' ? fallback : 0, money });
+    const fallback = currentPreview ?? binding?.fallbackValue ?? currentManualValue;
+    onSave(typeof fallback === 'number' && Number.isFinite(fallback) ? { mode: 'manual', fallbackValue: fallback, money } : undefined);
     onOpenChange(false);
   }
 
@@ -275,17 +224,16 @@ export function UnitCellBindingDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[min(94vw,720px)] max-w-none gap-0 overflow-hidden p-0">
+      <DialogContent className="max-h-[94dvh] w-[min(94vw,720px)] max-w-none gap-0 overflow-y-auto p-0">
         <DialogHeader className="border-b border-border/60 px-4 py-3">
           <DialogTitle className="text-sm">Привязка ячейки «{fieldLabel}»</DialogTitle>
           <DialogDescription className="text-[11px]">
-            Свяжите значение с блоком на этой или другой странице. Если источник станет недоступен —
-            будет использовано fallback-значение.
+            Выберите поле блока. Если источник недоступен, вместо расчёта появится прочерк.
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-muted/20 px-4 py-2 text-[11px]">
-          <div className="text-muted-foreground">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-muted/20 px-4 py-2 text-[11px]">
+          <div className="min-w-0 break-words text-muted-foreground">
             Сейчас:{' '}
             <span className="font-medium text-foreground">
               {binding?.mode === 'block_ref'
@@ -312,24 +260,25 @@ export function UnitCellBindingDialog({
           </div>
         </div>
 
-        <div className="grid min-h-[320px] grid-cols-[200px_minmax(0,1fr)]">
-          <aside className="border-r border-border/60 bg-muted/10">
+        <div className="grid min-h-[320px] min-w-0 grid-cols-1 sm:grid-cols-[200px_minmax(0,1fr)]">
+          <aside className="min-w-0 border-b border-border/60 bg-muted/10 sm:border-b-0 sm:border-r">
             <div className="border-b border-border/40 px-3 py-2">
               <Input
-                placeholder="Поиск..."
+                aria-label="Поиск блока или показателя" placeholder="Блок или показатель"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 className="h-7 text-xs"
               />
             </div>
-            <div className="space-y-0.5 p-2">
+            <div className="flex gap-1 overflow-x-auto p-2 sm:block sm:max-h-[412px] sm:space-y-0.5 sm:overflow-y-auto">
               {groups.map((g) => (
                 <button
                   key={g.id}
                   type="button"
+                  aria-pressed={pageFilter === g.id}
                   onClick={() => setPageFilter(g.id)}
                   className={
-                    'flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs transition ' +
+                    'flex shrink-0 items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs transition sm:w-full ' +
                     (pageFilter === g.id
                       ? 'bg-background font-medium text-foreground shadow-sm ring-1 ring-border/70'
                       : 'text-muted-foreground hover:bg-background/60 hover:text-foreground')
@@ -343,13 +292,13 @@ export function UnitCellBindingDialog({
               ))}
             </div>
           </aside>
-          <div className="max-h-[460px] overflow-y-auto">
+          <div className="min-w-0 max-h-[min(52dvh,460px)] overflow-y-auto sm:max-h-[460px]">
             {loading ? (
               <p className="py-12 text-center text-xs text-muted-foreground">Загружаю блоки…</p>
             ) : filteredPages.length === 0 ? (
               <div className="px-4 py-12 text-center text-xs text-muted-foreground">
-                Нет доступных источников. Добавьте KPI-блок, Excel-ячейку или таблицу с числами на
-                любой странице — она появится здесь.
+                {search.trim() ? 'По этому запросу ничего не найдено. Измените поиск или выберите все страницы.'
+                  : 'Добавьте на страницу блок или таблицу с числовыми показателями, чтобы выбрать источник.'}
               </div>
             ) : (
               filteredPages.map((page) => (
@@ -365,7 +314,8 @@ export function UnitCellBindingDialog({
                     // не показываем как привязываемые источники.
                     const primaryField = block.fields.find((f) => f.name === 'value');
                     const secondaryFields = block.fields.filter(
-                      (f) => f.name !== 'value' && f.name !== 'label' && f.name !== 'raw',
+                      (f) => f.name !== 'value' && f.name !== 'label' && f.name !== 'raw' &&
+                        !(f.label === primaryField?.label && f.value === primaryField?.value && f.format === primaryField?.format),
                     );
 
                     // Для категории «Аналитика Ozon» собираем поля по
@@ -401,7 +351,7 @@ export function UnitCellBindingDialog({
                                   {block.instanceLabel ?? block.label}
                                 </div>
                                 <div className="text-[10px] text-muted-foreground">
-                                  {block.category} · {block.typeLabel}
+                                  {block.typeLabel.startsWith(block.category) ? block.typeLabel : `${block.category} · ${block.typeLabel}`}
                                 </div>
                               </div>
                             </button>
@@ -410,9 +360,9 @@ export function UnitCellBindingDialog({
                               <div className="truncate text-xs font-medium text-foreground">
                                 {block.label}
                               </div>
-                              <div className="text-[10px] text-muted-foreground">
-                                {block.category} · {block.typeLabel}
-                              </div>
+                              {block.typeLabel !== block.label && (
+                                <div className="text-[10px] text-muted-foreground">{block.typeLabel}</div>
+                              )}
                             </div>
                           )}
                           {(!isOzon || !isCollapsed) && primaryField && (

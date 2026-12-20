@@ -5,7 +5,7 @@
 
 import { and, eq, gte, isNull, lt, or, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { guardSyncWrite } from './sync/job-scope';
+import { guardSyncWrite, lockSyncAccount } from './sync/job-scope';
 import { SyncStageError } from './sync/types';
 import { unitProducts } from '@/lib/db/schema/unit-economics';
 import {
@@ -365,6 +365,7 @@ export async function replaceAccrualDay(args: {
   }
   let deleted = 0;
   await db.transaction(async (tx) => {
+    if (!args.jobId) await lockSyncAccount(tx, args);
     await guardSyncWrite(tx, args);
     const key = `ozon-accrual:${args.tenantId}:${args.accountId}:${args.day}`;
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
@@ -376,6 +377,13 @@ export async function replaceAccrualDay(args: {
       throw new FinanceReportError('Ozon вернул неполный день. Прежние начисления сохранены.');
     }
     if (!args.rows.length) return;
+    // New financial rows must never clear a return using an older same-day receipt check.
+    // Invalidate in this transaction, retaining the previous day for the overlap query.
+    await tx.execute(sql`
+      UPDATE stock_ozon_checks SET receipts_through=(now() AT TIME ZONE 'Europe/Moscow')::date-1,updated_at=now()
+      WHERE tenant_id=${args.tenantId} AND account_id=${args.accountId}
+        AND receipts_through >= (now() AT TIME ZONE 'Europe/Moscow')::date
+    `);
     const gone = await tx
       .delete(ozonAccruals)
       .where(

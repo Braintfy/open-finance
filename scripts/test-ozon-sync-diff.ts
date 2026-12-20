@@ -2,11 +2,13 @@
 // Запуск: pnpm tsx scripts/test-ozon-sync-diff.ts (или с required_permissions=all в sandbox)
 
 import {
-  buildSyncDiff,
+  buildSyncDiff, pickedOzonInputs,
   type OzonBlockSyncSettings,
   type SyncOzonProduct,
   type SyncRowSnapshot,
 } from '../src/components/unit-economics/ozon-sync-diff';
+
+import { missingPlanPrices, planFieldEmpty } from '../src/lib/unit-economics/plan-validation';
 
 let failed = 0;
 let passed = 0;
@@ -436,6 +438,31 @@ console.log('\n# Phase 0: priceKopecks/volumeL=0 не предлагает пе�
     diff.changes.some((c) => c.field === 'price' && c.after === 2000 && c.action === 'update'),
     'price=1000 -> 2000 update',
   );
+}
+
+{
+  const sync = defaultSync({ conflictPolicy: 'overwrite' });
+  const p = { ...product({ article: 'A1' }), metadata: { priceWithSpp: 800 } };
+  const diff = (currentRows: SyncRowSnapshot[], ozonProducts: SyncOzonProduct[] = [p]) =>
+    buildSyncDiff({ currentRows, ozonProducts, sync, mode: 'fbo' });
+  const picked = { price: 17, cost: 20, discountPct: 9, ...pickedOzonInputs(p, 'fbo', {}) };
+  expect(picked.cost === null && missingPlanPrices(picked, {}), 'another offer cannot reuse old cost');
+  expect(picked.price === 1000 && picked.discountPct === 20, 'single offer uses same base and discount as multi');
+  expect(!missingPlanPrices({ ...picked, cost: 0 }, {}), 'explicit free cost counts');
+  expect(missingPlanPrices({ price: 0, cost: 0 }, {}), 'sale price required');
+  expect(missingPlanPrices({ sellerPrice: 10 }, {}, 'sellerPrice'), 'Yandex requires an explicit cost');
+  expect(!missingPlanPrices({ sellerPrice: 10, cost: 0 }, {}, 'sellerPrice'), 'Yandex free cost');
+  expect(!missingPlanPrices(picked, { cost: { mode: 'block_ref' } }), 'linked cost checked by binding resolver');
+  const other = pickedOzonInputs({ ...p, priceKopecks: 0, costKopecks: 1024 }, 'fbs', {});
+  expect(planFieldEmpty(other, 'price') && other.cost === 10.24 && other.discountPct === 0, 'missing price clears old offer and stale discount');
+  expect(!('cost' in pickedOzonInputs(p, 'fbo', { cost: { mode: 'block_ref' } })), 'picker keeps explicit links');
+  const sale = diff([]).resultRows[0];
+  expect(sale.inputs.price === 1000 && sale.inputs.discountPct === 20, 'discount applied once to catalog base price');
+  expect(diff([row('A1'), row('a1')]).totals.cellsChanged === 0, 'duplicate article is ambiguous');
+  expect(diff([], [p, p]).resultRows.length === 0, 'duplicate source never creates duplicate rows');
+  const bound = { ...row('A1', { price: 900 }), bindings: { price: { mode: 'block_ref' } } };
+  expect(diff([bound]).resultRows[0].inputs.price === 900, 'overwrite protects active binding');
+  expect(diff([{ ...bound, productId: 'other-shop' }]).totals.cellsChanged === 0, 'linked product cannot change identity');
 }
 
 console.log(`\n## ${passed} PASS · ${failed} FAIL\n`);

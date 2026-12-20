@@ -10,8 +10,7 @@
 //   2. Физического удаления проведённого НЕТ (§1.4): только void → сторно.
 //      DELETE разрешён лишь для draft — у него нет движений.
 //   3. Арифметика НЕ дублируется в SQL. Любая копейка считается функциями
-//      costing.ts (applyEvent / computeDocTotals / allocateLots), покрытыми
-//      98 тестами scripts/test-stock-costing.ts. SQL здесь только двигает строки.
+//      costing.ts и replay-plan.ts. Проверки в scripts/test-stock-{costing,replay}.ts.
 //   4. Кэш stock_items (qty_pool / value_pool / avg_cost / basis) ВСЕГДА пишется
 //      из результата реплея (poolToCache), а не инкрементально «на лету».
 //   5. tenantId только из сессии; каждый UPDATE/DELETE содержит tenant_id.
@@ -23,7 +22,7 @@
 // переиграть ленту товара с начала. Поэтому recalcFrom(fromDate) использует
 // дату только для сообщения пользователю, а считает всегда с начала журнала.
 
-import { and, asc, eq, inArray, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, lte, or, sql, type SQL } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { db } from '@/lib/db/client';
 import { stockItems, stockPlaces } from '@/lib/db/schema/stock';
@@ -36,10 +35,8 @@ import {
   type StockDocReason,
   type StockExtraAlloc,
   type StockLineDirection,
-  type StockLotAllocEntry,
 } from '@/lib/db/schema/stock-ledger';
 import {
-  allocateLots,
   computeDocTotals,
   createPool,
   divRound,
@@ -49,18 +46,23 @@ import {
   type DocLineInput,
   type PoolState,
 } from './costing';
-import { replayLedgerMulti, type LedgerMoveRow } from './replay-plan';
+import { replayLedgerMulti, replayStockLots } from './replay-plan';
 import {
+  assertDocumentDate,
+  assertManualLine,
+  assertOwnOpening,
   defaultDirectionFor,
   planDocLegs,
-  type PlanLine,
   type PlanPlace,
-  type PlannedLeg,
 } from './doc-plan';
 import { LOSS_PLACE_CODE, OWN_PLACE_CODE } from './places';
-import { getStockSettings, type StockCtx, type StockDb } from './queries';
+import { getStockSettings, todayIsoDate, type StockCtx, type StockDb } from './queries';
 import { applyCostWriteback } from './writeback';
 import { StockError } from './errors';
+import { preserveLegacyPrices } from './cost-catalog';
+import { ledgerIds } from './ledger-ids';
+import { lockStockLedger } from './ledger-lock';
+import { inventoryAt, priceCount, type InventoryRow } from './inventory';
 
 // Ошибка живёт в отдельном errors.ts (её бросают и чистые модули), но исторически
 // импортируется отсюда — ре-экспорт держит старые импорты рабочими.
@@ -160,7 +162,7 @@ function normalizeLines(
   lines: DocLinePayload[],
 ): Array<Required<Pick<DocLinePayload, 'itemId' | 'qty'>> & {
   direction: StockLineDirection;
-  unitPriceKopecks: number;
+  unitPriceKopecks: number | undefined;
   vatRateBp: number;
   batchNumber: string | null;
   expiresAt: string | null;
@@ -172,38 +174,20 @@ function normalizeLines(
   if (!Array.isArray(lines) || lines.length === 0) {
     throw new StockError('bad_request', 'В документе нет ни одной строки');
   }
+  if (lines.length > 1000) throw new StockError('bad_request', 'В одном документе допустимо до 1 000 строк.');
   return lines.map((line, i) => {
-    const qty = Math.trunc(Number(line.qty));
-    if (!Number.isFinite(qty) || qty <= 0) {
-      throw new StockError(
-        'bad_request',
-        `Строка ${i + 1}: количество должно быть целым больше нуля`,
-      );
-    }
-    if (!line.itemId) {
-      throw new StockError('bad_request', `Строка ${i + 1}: не выбран товар`);
-    }
-    const price = Math.trunc(Number(line.unitPriceKopecks ?? 0));
-    if (!Number.isFinite(price) || price < 0) {
-      throw new StockError('bad_request', `Строка ${i + 1}: некорректная цена`);
-    }
+    assertManualLine(kind, line, i + 1);
     return {
-      itemId: line.itemId,
+      itemId: line.itemId.toLowerCase(),
       direction: line.direction ?? defaultDirection(kind),
-      qty,
-      unitPriceKopecks: price,
-      vatRateBp: Math.max(0, Math.trunc(Number(line.vatRateBp ?? 0))),
+      qty: line.qty,
+      unitPriceKopecks: line.unitPriceKopecks,
+      vatRateBp: line.vatRateBp ?? 0,
       batchNumber: line.batchNumber?.trim() || null,
       expiresAt: line.expiresAt || null,
       isEstimated: Boolean(line.isEstimated),
-      countedQty:
-        line.countedQty === null || line.countedQty === undefined
-          ? null
-          : Math.trunc(Number(line.countedQty)),
-      pairLineNo:
-        line.pairLineNo === null || line.pairLineNo === undefined
-          ? null
-          : Math.trunc(Number(line.pairLineNo)),
+      countedQty: line.countedQty ?? null,
+      pairLineNo: line.pairLineNo ?? null,
       comment: line.comment?.trim() || null,
     };
   });
@@ -221,7 +205,7 @@ async function resolvePlaceIdByCode(
       authority: stockPlaces.authority,
     })
     .from(stockPlaces)
-    .where(and(eq(stockPlaces.tenantId, ctx.tenantId), eq(stockPlaces.code, code)))
+    .where(and(eq(stockPlaces.tenantId, ctx.tenantId), eq(stockPlaces.code, code), eq(stockPlaces.isActive, true)))
     .limit(1);
   if (!place) {
     throw new StockError(
@@ -248,12 +232,89 @@ async function resolvePlaceById(
       authority: stockPlaces.authority,
     })
     .from(stockPlaces)
-    .where(and(eq(stockPlaces.tenantId, ctx.tenantId), eq(stockPlaces.id, placeId)))
+    .where(and(eq(stockPlaces.tenantId, ctx.tenantId), eq(stockPlaces.id, placeId), eq(stockPlaces.isActive, true)))
     .limit(1);
   if (!place) {
     throw new StockError('bad_request', 'Место документа не найдено или удалено');
   }
   return place;
+}
+
+async function inventorySnapshot(ctx: StockCtx, tx: StockDb, day: string, place: PlanPlace, ids: string[]) {
+  if (place.authority !== 'ledger' || place.code === LOSS_PLACE_CODE) {
+    throw new StockError('bad_request', 'Выберите место хранения, где остаток ведёт склад.');
+  }
+  const closure = await expandPairedItems(ctx, tx, ids);
+  const rows = await readLedgerRows(ctx, tx, closure, day);
+  return inventoryAt(rows, ids, place.id);
+}
+
+/** Preview only the selected items. Neither the Ozon mirror nor the current balance is a dated count. */
+export async function previewInventory(ctx: StockCtx, day: string, code: string, itemIds: string[]) {
+  assertDocumentDate(day, todayIsoDate());
+  const ids = [...new Set(itemIds.map((id) => id.toLowerCase()))];
+  if (!ids.length || ids.length > 50) throw new StockError('bad_request', 'Проверьте список товаров.');
+  return db.transaction(async (tx) => {
+    await assertItemsBelongToTenant(ctx, tx, ids);
+    const place = await resolvePlaceIdByCode(ctx, tx, code);
+    const balances = await inventorySnapshot(ctx, tx, day, place, ids);
+    return [...balances.values()].map<InventoryRow>(({ itemId, qty, unitPriceKopecks, basis, estimated }) =>
+      ({ itemId, qty, unitPriceKopecks, basis, estimated }));
+  }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
+}
+
+/** Called under the tenant lock for both drafts and actual posting. Never trust a preview delta. */
+async function prepareDocument(
+  ctx: StockCtx, tx: StockDb, header: Omit<DocPayload, 'lines'>,
+  lines: Array<ReturnType<typeof normalizeLines>[number] & { id?: string; lineNo?: number }>,
+  settings: Awaited<ReturnType<typeof getStockSettings>>, fromPlace: PlanPlace | null, toPlace: PlanPlace | null,
+) {
+  const { kind, docDate } = header;
+  assertPostableKind(kind);
+  assertDocumentDate(docDate, todayIsoDate(), settings.ledgerStartDate);
+  lines.forEach((line, i) => assertManualLine(kind, line, i + 1));
+  const ids = lines.map((l) => l.itemId);
+  await assertItemsBelongToTenant(ctx, tx, ids);
+  const ownPlace = await resolvePlaceIdByCode(ctx, tx, OWN_PLACE_CODE);
+  const lossPlace = await resolvePlaceIdByCode(ctx, tx, LOSS_PLACE_CODE);
+  if (kind === 'opening' && (!toPlace || toPlace.id === ownPlace.id)) {
+    await checkOpening(ctx, tx, docDate, lines);
+  }
+  const legs = planDocLegs(
+    { kind, reason: header.reason, fromPlace, toPlace, ownPlace, lossPlace },
+    lines.map((line, i) => ({ ...line, lineNo: line.lineNo ?? i + 1, lineId: line.id })),
+  );
+
+  const extraCostKopecks = header.extraCostKopecks ?? 0;
+  if (!Number.isSafeInteger(extraCostKopecks) || extraCostKopecks < 0 ||
+      (kind === 'adjust' && extraCostKopecks !== 0)) {
+    throw new StockError('bad_request', 'Проверьте дополнительные расходы.');
+  }
+  const adjustment = kind === 'adjust'
+    ? priceCount(lines, await inventorySnapshot(ctx, tx, docDate, fromPlace ?? ownPlace, ids), header.costBasis)
+    : null;
+  const costBasis: CostBasis = adjustment?.basis ?? header.costBasis ?? settings.costBasis;
+  adjustment?.prices.forEach((p, i) => {
+    lines[i].unitPriceKopecks = p.unitPriceKopecks;
+    lines[i].isEstimated = p.isEstimated;
+  });
+  const costed = computeDocTotals({
+    priceIncludesVat: header.priceIncludesVat ?? true, costBasis,
+    extraCostKopecks, extraAlloc: header.extraAlloc ?? 'by_value',
+  }, lines.map<DocLineInput>((line, i) => ({
+    ...line, lineNo: line.lineNo ?? i + 1, unitPriceKopecks: line.unitPriceKopecks ?? 0,
+  })));
+  if (adjustment) {
+    costed.totalKopecks = 0;
+    for (const [index, price] of adjustment.prices.entries()) {
+      costed.lines[index].valueKopecks = price.valueKopecks;
+      costed.totalKopecks += price.valueKopecks;
+    }
+  }
+  if (!Number.isSafeInteger(costed.totalKopecks) || !Number.isSafeInteger(costed.vatTotalKopecks)) {
+    throw new StockError('bad_request', 'Сумма документа слишком велика. Проверьте количество и цены.');
+  }
+  return { costed, costBasis, legs };
 }
 
 /**
@@ -264,88 +325,82 @@ export async function createDraftDoc(
   ctx: StockCtx,
   payload: DocPayload,
 ): Promise<{ docId: string }> {
-  const lines = normalizeLines(payload.kind, payload.lines);
+  return db.transaction((tx) => createDraftInTx(ctx, tx, payload));
+}
+
+type ExpirySelection = { batchId: string; valueKopecks: number };
+
+/** A failure anywhere through replay and writeback rolls back this draft as well. */
+export async function createAndPostDoc(ctx: StockCtx, payload: DocPayload, expiry?: ExpirySelection): Promise<PostDocResult> {
   return db.transaction(async (tx) => {
-    const settings = await getStockSettings(ctx, tx);
-    const costBasis: CostBasis = payload.costBasis ?? settings.costBasis;
-
-    await assertItemsBelongToTenant(ctx, tx, lines.map((l) => l.itemId));
-
-    const fromPlace = payload.fromPlaceCode
-      ? await resolvePlaceIdByCode(ctx, tx, payload.fromPlaceCode)
-      : null;
-    const toPlace = payload.toPlaceCode
-      ? await resolvePlaceIdByCode(ctx, tx, payload.toPlaceCode)
-      : null;
-
-    const costed = computeDocTotals(
-      {
-        priceIncludesVat: payload.priceIncludesVat ?? true,
-        costBasis,
-        extraCostKopecks: payload.extraCostKopecks ?? 0,
-        extraAlloc: payload.extraAlloc ?? 'by_value',
-      },
-      lines.map<DocLineInput>((l, i) => ({
-        lineNo: i + 1,
-        qty: l.qty,
-        unitPriceKopecks: l.unitPriceKopecks,
-        vatRateBp: l.vatRateBp,
-        direction: l.direction,
-        isEstimated: l.isEstimated,
-      })),
-    );
-
-    const [doc] = await tx
-      .insert(stockDocs)
-      .values({
-        tenantId: ctx.tenantId,
-        userId: ctx.userId,
-        kind: payload.kind,
-        status: 'draft',
-        docDate: payload.docDate,
-        fromPlaceId: fromPlace?.id ?? null,
-        toPlaceId: toPlace?.id ?? null,
-        supplier: payload.supplier?.trim() ?? '',
-        supplierInn: payload.supplierInn?.trim() || null,
-        docNumber: payload.docNumber?.trim() || null,
-        currency: payload.currency ?? 'RUB',
-        priceIncludesVat: payload.priceIncludesVat ?? true,
-        costBasis,
-        extraCostKopecks: payload.extraCostKopecks ?? 0,
-        extraAlloc: payload.extraAlloc ?? 'by_value',
-        totalKopecks: costed.totalKopecks,
-        vatTotalKopecks: costed.vatTotalKopecks,
-        reason: payload.reason ?? null,
-        source: payload.source ?? 'manual',
-        sourceRef: payload.sourceRef?.trim() || null,
-        comment: payload.comment?.trim() || null,
-      })
-      .returning({ id: stockDocs.id });
-
-    await tx.insert(stockDocLines).values(
-      lines.map((l, i) => ({
-        tenantId: ctx.tenantId,
-        docId: doc.id,
-        lineNo: i + 1,
-        itemId: l.itemId,
-        direction: l.direction,
-        qty: l.qty,
-        unitPriceKopecks: l.unitPriceKopecks,
-        vatRateBp: l.vatRateBp,
-        vatKopecks: costed.lines[i].vatKopecks,
-        extraAllocKopecks: costed.lines[i].extraAllocKopecks,
-        valueKopecks: costed.lines[i].valueKopecks,
-        batchNumber: l.batchNumber,
-        expiresAt: l.expiresAt,
-        isEstimated: l.isEstimated,
-        countedQty: l.countedQty,
-        pairLineNo: l.pairLineNo,
-        comment: l.comment,
-      })),
-    );
-
-    return { docId: doc.id };
+    const { docId } = await createDraftInTx(ctx, tx, payload);
+    return postDocInTx(ctx, tx, docId, { expiry });
   });
+}
+
+async function createDraftInTx(ctx: StockCtx, tx: StockDb, payload: DocPayload) {
+  if (payload.source === 'ozon-auto') {
+    throw new StockError('bad_request', 'Документы Ozon создаёт только синхронизация склада.');
+  }
+  const lines = normalizeLines(payload.kind, payload.lines);
+  await lockStockLedger(ctx, tx);
+  const settings = await getStockSettings(ctx, tx);
+  const fromPlace = payload.fromPlaceCode
+    ? await resolvePlaceIdByCode(ctx, tx, payload.fromPlaceCode) : null;
+  const toPlace = payload.toPlaceCode
+    ? await resolvePlaceIdByCode(ctx, tx, payload.toPlaceCode) : null;
+  const { costed, costBasis } = await prepareDocument(ctx, tx, payload, lines, settings, fromPlace, toPlace);
+
+  const [doc] = await tx
+    .insert(stockDocs)
+    .values({
+      tenantId: ctx.tenantId,
+      userId: ctx.userId,
+      kind: payload.kind,
+      status: 'draft',
+      docDate: payload.docDate,
+      fromPlaceId: fromPlace?.id ?? null,
+      toPlaceId: toPlace?.id ?? null,
+      supplier: payload.supplier?.trim() ?? '',
+      supplierInn: payload.supplierInn?.trim() || null,
+      docNumber: payload.docNumber?.trim() || null,
+      currency: payload.currency ?? 'RUB',
+      priceIncludesVat: payload.priceIncludesVat ?? true,
+      costBasis,
+      extraCostKopecks: payload.extraCostKopecks ?? 0,
+      extraAlloc: payload.extraAlloc ?? 'by_value',
+      totalKopecks: costed.totalKopecks,
+      vatTotalKopecks: costed.vatTotalKopecks,
+      reason: payload.reason ?? null,
+      source: payload.source ?? 'manual',
+      sourceRef: payload.sourceRef?.trim() || null,
+      comment: payload.comment?.trim() || null,
+    })
+    .returning({ id: stockDocs.id });
+
+  await tx.insert(stockDocLines).values(
+    lines.map((l, i) => ({
+      tenantId: ctx.tenantId,
+      docId: doc.id,
+      lineNo: i + 1,
+      itemId: l.itemId,
+      direction: l.direction,
+      qty: l.qty,
+      unitPriceKopecks: l.unitPriceKopecks,
+      vatRateBp: l.vatRateBp,
+      vatKopecks: costed.lines[i].vatKopecks,
+      extraAllocKopecks: costed.lines[i].extraAllocKopecks,
+      valueKopecks: costed.lines[i].valueKopecks,
+      batchNumber: l.batchNumber,
+      expiresAt: l.expiresAt,
+      isEstimated: l.isEstimated,
+      countedQty: l.countedQty,
+      pairLineNo: l.pairLineNo,
+      comment: l.comment,
+    })),
+  );
+
+  return { docId: doc.id };
 }
 
 /** Полная замена черновика (шапка + строки). Проведённый документ не трогает. */
@@ -356,6 +411,7 @@ export async function updateDraftDoc(
 ): Promise<{ docId: string }> {
   const lines = normalizeLines(payload.kind, payload.lines);
   return db.transaction(async (tx) => {
+    await lockStockLedger(ctx, tx);
     const doc = await lockDoc(ctx, tx, docId);
     if (doc.status !== 'draft') {
       throw new StockError(
@@ -364,32 +420,11 @@ export async function updateDraftDoc(
       );
     }
     const settings = await getStockSettings(ctx, tx);
-    const costBasis: CostBasis = payload.costBasis ?? settings.costBasis;
-    await assertItemsBelongToTenant(ctx, tx, lines.map((l) => l.itemId));
-
     const fromPlace = payload.fromPlaceCode
-      ? await resolvePlaceIdByCode(ctx, tx, payload.fromPlaceCode)
-      : null;
+      ? await resolvePlaceIdByCode(ctx, tx, payload.fromPlaceCode) : null;
     const toPlace = payload.toPlaceCode
-      ? await resolvePlaceIdByCode(ctx, tx, payload.toPlaceCode)
-      : null;
-
-    const costed = computeDocTotals(
-      {
-        priceIncludesVat: payload.priceIncludesVat ?? true,
-        costBasis,
-        extraCostKopecks: payload.extraCostKopecks ?? 0,
-        extraAlloc: payload.extraAlloc ?? 'by_value',
-      },
-      lines.map<DocLineInput>((l, i) => ({
-        lineNo: i + 1,
-        qty: l.qty,
-        unitPriceKopecks: l.unitPriceKopecks,
-        vatRateBp: l.vatRateBp,
-        direction: l.direction,
-        isEstimated: l.isEstimated,
-      })),
-    );
+      ? await resolvePlaceIdByCode(ctx, tx, payload.toPlaceCode) : null;
+    const { costed, costBasis } = await prepareDocument(ctx, tx, payload, lines, settings, fromPlace, toPlace);
 
     await tx
       .update(stockDocs)
@@ -447,6 +482,7 @@ export async function updateDraftDoc(
 /** DELETE разрешён ТОЛЬКО для черновика (§1.4) — у проведённого есть движения. */
 export async function deleteDraftDoc(ctx: StockCtx, docId: string): Promise<void> {
   await db.transaction(async (tx) => {
+    await lockStockLedger(ctx, tx);
     const doc = await lockDoc(ctx, tx, docId);
     if (doc.status !== 'draft') {
       throw new StockError(
@@ -484,7 +520,7 @@ export interface PostDocResult {
  *      доп. расходов методом наибольших остатков);
  *   3. создаём партии по приходным строкам (носители штук, срока, базиса);
  *   4. вставляем движения с НУЛЕВОЙ стоимостью — им нужен только seq;
- *   5. раскладываем расход по партиям (FEFO/FIFO) → lot_alloc, qty_left;
+ *   5. подбор партий откладываем до общего реплея;
  *   6. помечаем документ проведённым и присваиваем номер;
  *   7. ПОЛНЫЙ РЕПЛЕЙ затронутых товаров → он и проставляет реальные
  *      value_delta / unit_value / uncovered / deficit и кэш stock_items;
@@ -500,319 +536,195 @@ export async function postDoc(
   docId: string,
   opts: { skipWriteback?: boolean } = {},
 ): Promise<PostDocResult> {
-  return db.transaction(async (tx) => {
-    const doc = await lockDoc(ctx, tx, docId);
-    if (doc.status === 'posted') {
-      throw new StockError('wrong_status', 'Документ уже проведён');
-    }
-    if (doc.status === 'void') {
-      throw new StockError('wrong_status', 'Документ сторнирован — проводить нечего');
-    }
-    assertPostableKind(doc.kind);
-
-    const settings = await getStockSettings(ctx, tx);
-    assertPeriodOpen(doc.docDate, settings.lockedThrough);
-
-    const lines = await tx
-      .select()
-      .from(stockDocLines)
-      .where(and(eq(stockDocLines.tenantId, ctx.tenantId), eq(stockDocLines.docId, docId)))
-      .orderBy(asc(stockDocLines.lineNo));
-    if (lines.length === 0) {
-      throw new StockError('bad_request', 'В документе нет строк — проводить нечего');
-    }
-
-    // --- места и раскладка документа на ноги (чистый planDocLegs, §3/§4.5) ---
-    const ownPlace = await resolvePlaceIdByCode(ctx, tx, OWN_PLACE_CODE);
-    const lossPlace = await resolvePlaceIdByCode(ctx, tx, LOSS_PLACE_CODE);
-    const fromPlace = doc.fromPlaceId
-      ? await resolvePlaceById(ctx, tx, doc.fromPlaceId)
-      : null;
-    const toPlace = doc.toPlaceId ? await resolvePlaceById(ctx, tx, doc.toPlaceId) : null;
-
-    const legs = planDocLegs(
-      {
-        kind: doc.kind,
-        reason: doc.reason,
-        fromPlace,
-        toPlace,
-        ownPlace,
-        lossPlace,
-      },
-      lines.map<PlanLine>((l) => ({
-        lineNo: l.lineNo,
-        lineId: l.id,
-        itemId: l.itemId,
-        direction: l.direction,
-        qty: l.qty,
-        countedQty: l.countedQty,
-        pairLineNo: l.pairLineNo,
-      })),
-    );
-
-    // --- 2. деньги строк ---
-    const costed = computeDocTotals(
-      {
-        priceIncludesVat: doc.priceIncludesVat,
-        costBasis: doc.costBasis,
-        extraCostKopecks: doc.extraCostKopecks,
-        extraAlloc: doc.extraAlloc,
-      },
-      lines.map<DocLineInput>((l) => ({
-        lineNo: l.lineNo,
-        qty: l.qty,
-        unitPriceKopecks: l.unitPriceKopecks,
-        vatRateBp: l.vatRateBp,
-        direction: l.direction,
-        isEstimated: l.isEstimated,
-      })),
-    );
-
-    for (let i = 0; i < lines.length; i += 1) {
-      const c = costed.lines[i];
-      await tx
-        .update(stockDocLines)
-        .set({
-          vatKopecks: c.vatKopecks,
-          extraAllocKopecks: c.extraAllocKopecks,
-          valueKopecks: c.valueKopecks,
-        })
-        .where(
-          and(
-            eq(stockDocLines.tenantId, ctx.tenantId),
-            eq(stockDocLines.id, lines[i].id),
-          ),
-        );
-    }
-
-    // --- 3. партии по приходным строкам ---
-    const lotSeqStart = await nextLotSequence(ctx, tx, doc.docDate.slice(0, 4));
-    let lotOffset = 0;
-    const batchIdByLineId = new Map<string, string>();
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      if (line.direction !== 'in') continue;
-      const value = costed.lines[i].valueKopecks;
-      const [batch] = await tx
-        .insert(stockBatches)
-        .values({
-          tenantId: ctx.tenantId,
-          itemId: line.itemId,
-          docId: doc.id,
-          lineId: line.id,
-          lotNo: `LOT-${doc.docDate.slice(0, 4)}-${String(lotSeqStart + lotOffset).padStart(4, '0')}`,
-          batchNumber: line.batchNumber,
-          supplier: doc.supplier,
-          receivedAt: doc.docDate,
-          expiresAt: line.expiresAt,
-          qtyIn: line.qty,
-          qtyLeft: line.qty,
-          unitCostKopecks: line.qty > 0 ? Math.round(value / line.qty) : 0,
-          valueInKopecks: value,
-          vatKopecks: costed.lines[i].vatKopecks,
-          // §12.2: базис фиксируется в момент прихода и больше не меняется.
-          costBasis: doc.costBasis,
-          isEstimated: line.isEstimated,
-        })
-        .returning({ id: stockBatches.id });
-      batchIdByLineId.set(line.id, batch.id);
-      lotOffset += 1;
-    }
-
-    // --- 4. движения (стоимость проставит реплей на шаге 7) ---
-    // Порядок вставки = порядок ног из планировщика, а он гарантирует, что
-    // расходная нога пары идёт РАНЬШЕ приходной. seq (identity) наследует этот
-    // порядок, и реплей находит донора уже посчитанным (правило 4).
-    const movedIds: string[] = [];
-    for (let i = 0; i < legs.length; i += 1) {
-      const leg = legs[i];
-      const pairMoveId =
-        leg.pairLegIndex != null ? (movedIds[leg.pairLegIndex] ?? null) : null;
-      if (leg.pairLegIndex != null && !pairMoveId) {
-        // Планировщик обязан ссылаться только назад; если это не так —
-        // ошибка кода, а не ввода: без пары приходная нога не знает стоимости.
-        throw new StockError(
-          'bad_request',
-          `Строка ${leg.lineNo}: расходная нога пары не найдена — документ не проведён`,
-        );
-      }
-      const [move] = await tx
-        .insert(stockMoves)
-        .values({
-          tenantId: ctx.tenantId,
-          docId: doc.id,
-          lineId: leg.lineId ?? null,
-          itemId: leg.itemId,
-          placeId: leg.placeId,
-          counterPlaceId:
-            leg.counterPlaceId === leg.placeId ? null : (leg.counterPlaceId ?? null),
-          qtyDelta: leg.direction === 'in' ? leg.qty : -leg.qty,
-          valueDeltaKopecks: 0,
-          unitValueKopecks: 0,
-          kind: leg.kind,
-          reason: leg.reason,
-          docDate: doc.docDate,
-          pairMoveId,
-        })
-        .returning({ id: stockMoves.id });
-      movedIds.push(move.id);
-    }
-
-    // --- 5. FEFO/FIFO-раскладка расходных ног по партиям ---
-    // Только ноги, реально уменьшающие ПУЛ товара (leg.touchesBatches).
-    // Перемещение между ledger-местами пул не меняет, а партии к месту не
-    // привязаны — тронуть их значило бы сломать «Σ qty_left == qty_pool» (§4.8.4).
-    for (let i = 0; i < legs.length; i += 1) {
-      const leg = legs[i];
-      if (leg.direction !== 'out' || !leg.touchesBatches) continue;
-      const open = await tx
-        .select({
-          id: stockBatches.id,
-          receivedAt: stockBatches.receivedAt,
-          expiresAt: stockBatches.expiresAt,
-          qtyLeft: stockBatches.qtyLeft,
-        })
-        .from(stockBatches)
-        .where(
-          and(
-            eq(stockBatches.tenantId, ctx.tenantId),
-            eq(stockBatches.itemId, leg.itemId),
-            sql`${stockBatches.qtyLeft} > 0`,
-          ),
-        );
-      const { alloc } = allocateLots(open, leg.qty, settings.lotPolicy);
-      for (const a of alloc) {
-        await tx
-          .update(stockBatches)
-          .set({
-            qtyLeft: sql`${stockBatches.qtyLeft} - ${a.qty}`,
-            closedAt: sql`CASE WHEN ${stockBatches.qtyLeft} - ${a.qty} <= 0 THEN now() ELSE NULL END`,
-            updatedAt: new Date(),
-          })
-          .where(
-            and(eq(stockBatches.tenantId, ctx.tenantId), eq(stockBatches.id, a.batchId)),
-          );
-      }
-      if (alloc.length > 0) {
-        await tx
-          .update(stockMoves)
-          .set({ lotAlloc: alloc as StockLotAllocEntry[] })
-          .where(and(eq(stockMoves.tenantId, ctx.tenantId), eq(stockMoves.id, movedIds[i])));
-      }
-    }
-
-    // --- 6. статус и номер ---
-    const number = doc.number ?? (await generateDocNumber(ctx, tx, doc.kind, doc.docDate));
-    await tx
-      .update(stockDocs)
-      .set({
-        status: 'posted',
-        number,
-        postedAt: new Date(),
-        totalKopecks: costed.totalKopecks,
-        vatTotalKopecks: costed.vatTotalKopecks,
-        updatedAt: new Date(),
-      })
-      .where(and(eq(stockDocs.tenantId, ctx.tenantId), eq(stockDocs.id, docId)));
-
-    // --- 7. реплей затронутых товаров ---
-    const itemIds = Array.from(new Set(legs.map((l) => l.itemId)));
-    const replay = await recalcItemsInTx(ctx, tx, itemIds);
-
-    // --- 7b. партии приходной стороны пересортицы ---
-    // Стоимость такой партии известна ТОЛЬКО после реплея (её приносит
-    // расходная нога товара-донора), поэтому шаг 3 завёл её с нулевой суммой.
-    // Без этой правки «история цен» товара B показывала бы 0 ₽ за партию,
-    // хотя в пуле стоимость есть — расхождение витрины и журнала.
-    const transferred = await syncPairedBatchValues(
-      ctx,
-      tx,
-      doc.id,
-      legs,
-      movedIds,
-      new Set(lines.filter((l) => l.direction === 'in').map((l) => l.id)),
-    );
-    if (transferred > 0) {
-      // Σ строк == total документа (§4.8.3) обязана держаться и здесь: у
-      // пересортицы «сумма документа» — это сколько стоимости переехало.
-      await tx
-        .update(stockDocs)
-        .set({ totalKopecks: transferred, updatedAt: new Date() })
-        .where(and(eq(stockDocs.tenantId, ctx.tenantId), eq(stockDocs.id, docId)));
-    }
-
-    // --- 8. writeback себестоимости в unit_products ---
-    // Writeback по ЗАМЫКАНИЮ пересчёта, а не по строкам документа: цепочка
-    // пересортиц могла втянуть соседний товар, и его цена в unit_products
-    // осталась бы прежней.
-    const writeback = opts.skipWriteback
-      ? { updated: 0 }
-      : await applyCostWriteback(ctx, tx, replay.itemIds);
-
-    return {
-      docId,
-      number,
-      movesCount: movedIds.length,
-      itemIds,
-      warnings: replay.warnings,
-      writebackUpdated: writeback.updated,
-    };
-  });
+  return db.transaction((tx) => postDocInTx(ctx, tx, docId, opts));
 }
 
-/**
- * Проставляет партиям приходной стороны `regrade` фактически перенесённую
- * стоимость (после реплея). Партии в режиме avg — носитель штук, срока и
- * ИСТОРИИ ЦЕН; оценка живёт на пуле, поэтому эта правка ничего не пересчитывает,
- * а только выравнивает витрину с журналом.
- */
-async function syncPairedBatchValues(
-  ctx: StockCtx,
-  tx: StockDb,
-  docId: string,
-  legs: readonly PlannedLeg[],
-  moveIds: readonly string[],
-  inLineIds: ReadonlySet<string>,
-): Promise<number> {
-  let transferred = 0;
-  for (let i = 0; i < legs.length; i += 1) {
-    const leg = legs[i];
-    if (leg.direction !== 'in' || leg.pairLegIndex == null || !leg.lineId) continue;
-    // Только приходные СТРОКИ (пересортица). У перемещения/приёмки приходную
-    // ногу порождает расходная строка — её value_kopecks трогать нельзя.
-    if (!inLineIds.has(leg.lineId)) continue;
-    const [move] = await tx
-      .select({ value: stockMoves.valueDeltaKopecks })
-      .from(stockMoves)
-      .where(and(eq(stockMoves.tenantId, ctx.tenantId), eq(stockMoves.id, moveIds[i])))
-      .limit(1);
-    if (!move) continue;
-    const value = Number(move.value);
-    transferred += value;
+async function postDocInTx(
+  ctx: StockCtx, tx: StockDb, docId: string, opts: { skipWriteback?: boolean; expiry?: ExpirySelection } = {},
+): Promise<PostDocResult> {
+  await lockStockLedger(ctx, tx);
+  const doc = await lockDoc(ctx, tx, docId);
+  if (doc.status === 'posted') {
+    throw new StockError('wrong_status', 'Документ уже проведён');
+  }
+  if (doc.status === 'void') {
+    throw new StockError('wrong_status', 'Документ сторнирован — проводить нечего');
+  }
+  assertPostableKind(doc.kind);
+
+  const settings = await getStockSettings(ctx, tx);
+  assertPeriodOpen(doc.docDate, settings.lockedThrough);
+
+  const lines = await tx
+    .select()
+    .from(stockDocLines)
+    .where(and(eq(stockDocLines.tenantId, ctx.tenantId), eq(stockDocLines.docId, docId)))
+    .orderBy(asc(stockDocLines.lineNo));
+  if (lines.length === 0) {
+    throw new StockError('bad_request', 'В документе нет строк — проводить нечего');
+  }
+  const fromPlace = doc.fromPlaceId ? await resolvePlaceById(ctx, tx, doc.fromPlaceId) : null;
+  const toPlace = doc.toPlaceId ? await resolvePlaceById(ctx, tx, doc.toPlaceId) : null;
+  const { legs, costed } = await prepareDocument(ctx, tx, doc, lines, settings, fromPlace, toPlace);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const c = costed.lines[i];
     await tx
-      .update(stockBatches)
+      .update(stockDocLines)
       .set({
-        valueInKopecks: value,
-        unitCostKopecks: leg.qty > 0 ? divRound(value, leg.qty) : 0,
-        updatedAt: new Date(),
+        unitPriceKopecks: lines[i].unitPriceKopecks,
+        isEstimated: lines[i].isEstimated,
+        vatKopecks: c.vatKopecks,
+        extraAllocKopecks: c.extraAllocKopecks,
+        valueKopecks: c.valueKopecks,
       })
       .where(
         and(
-          eq(stockBatches.tenantId, ctx.tenantId),
-          eq(stockBatches.docId, docId),
-          eq(stockBatches.lineId, leg.lineId),
+          eq(stockDocLines.tenantId, ctx.tenantId),
+          eq(stockDocLines.id, lines[i].id),
         ),
       );
-    // Строка документа тоже получает фактическую сумму: в карточке документа
-    // пересортица обязана показывать, СКОЛЬКО денег переехало.
-    await tx
-      .update(stockDocLines)
-      .set({ valueKopecks: value })
-      .where(
-        and(eq(stockDocLines.tenantId, ctx.tenantId), eq(stockDocLines.id, leg.lineId)),
-      );
   }
-  return transferred;
+
+  // --- 3. партии по приходным строкам ---
+  const lotSeqStart = await nextLotSequence(ctx, tx, doc.docDate.slice(0, 4));
+  let lotOffset = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.direction !== 'in') continue;
+    const value = costed.lines[i].valueKopecks;
+    await tx
+      .insert(stockBatches)
+      .values({
+        tenantId: ctx.tenantId,
+        itemId: line.itemId,
+        docId: doc.id,
+        lineId: line.id,
+        lotNo: `LOT-${doc.docDate.slice(0, 4)}-${String(lotSeqStart + lotOffset).padStart(4, '0')}`,
+        batchNumber: line.batchNumber,
+        supplier: doc.supplier,
+        receivedAt: doc.docDate,
+        expiresAt: line.expiresAt,
+        qtyIn: line.qty,
+        qtyLeft: line.qty,
+        unitCostKopecks: line.qty > 0 ? Math.round(value / line.qty) : 0,
+        valueInKopecks: value,
+        vatKopecks: costed.lines[i].vatKopecks,
+        // §12.2: базис фиксируется в момент прихода и больше не меняется.
+        costBasis: doc.costBasis,
+        isEstimated: line.isEstimated,
+      });
+    lotOffset += 1;
+  }
+
+  // --- 4. движения (стоимость проставит реплей на шаге 7) ---
+  // Порядок вставки = порядок ног из планировщика, а он гарантирует, что
+  // расходная нога пары идёт РАНЬШЕ приходной. seq (identity) наследует этот
+  // порядок, и реплей находит донора уже посчитанным (правило 4).
+  // Expiry is a physical selection, not a generic FIFO/FEFO request. The draft,
+  // batch check, cost replay and final verification share the same transaction.
+  const { expiry } = opts;
+  if (expiry) {
+    const leg = legs[0];
+    const own = await resolvePlaceIdByCode(ctx, tx, OWN_PLACE_CODE);
+    if (doc.kind !== 'writeoff' || doc.reason !== 'expired' || doc.docDate !== todayIsoDate() ||
+        legs.length !== 1 || leg.direction !== 'out' || leg.placeId !== own.id) {
+      throw new StockError('bad_request', 'Для партии нужно списание со своего склада сегодняшним днём.');
+    }
+    const [lot] = await tx.select({ qty: stockBatches.qtyLeft, expiry: stockBatches.expiresAt,
+      mixed: stockItems.costBasisMixed, pool: stockItems.qtyPool })
+      .from(stockBatches).innerJoin(stockItems, and(eq(stockItems.id, stockBatches.itemId),
+        eq(stockItems.tenantId, stockBatches.tenantId)))
+      .where(and(eq(stockBatches.tenantId, ctx.tenantId), eq(stockBatches.itemId, leg.itemId),
+        eq(stockBatches.id, expiry.batchId)));
+    if (!lot?.expiry || lot.mixed || lot.pool < leg.qty || lot.qty !== leg.qty) {
+      throw new StockError('wrong_status', 'Состав или остаток партии изменился. Обновите сроки годности и повторите выбор.');
+    }
+    const [available] = await tx.select({ qty: sql<number>`coalesce(sum(${stockMoves.qtyDelta}),0)`.mapWith(Number) })
+      .from(stockMoves).where(and(eq(stockMoves.tenantId, ctx.tenantId), eq(stockMoves.itemId, leg.itemId),
+        eq(stockMoves.placeId, own.id)));
+    if (available.qty < leg.qty) throw new StockError('wrong_status', 'Для списания партии недостаточно товара на своём складе.');
+  }
+  const movedIds: string[] = [];
+  for (let i = 0; i < legs.length; i += 1) {
+    const leg = legs[i];
+    const pairMoveId =
+      leg.pairLegIndex != null ? (movedIds[leg.pairLegIndex] ?? null) : null;
+    if (leg.pairLegIndex != null && !pairMoveId) {
+      // Планировщик обязан ссылаться только назад; если это не так —
+      // ошибка кода, а не ввода: без пары приходная нога не знает стоимости.
+      throw new StockError(
+        'bad_request',
+        `Строка ${leg.lineNo}: расходная нога пары не найдена — документ не проведён`,
+      );
+    }
+    const [move] = await tx
+      .insert(stockMoves)
+      .values({
+        tenantId: ctx.tenantId,
+        docId: doc.id,
+        lineId: leg.lineId ?? null,
+        itemId: leg.itemId,
+        placeId: leg.placeId,
+        counterPlaceId:
+          leg.counterPlaceId === leg.placeId ? null : (leg.counterPlaceId ?? null),
+        qtyDelta: leg.direction === 'in' ? leg.qty : -leg.qty,
+        valueDeltaKopecks: 0,
+        unitValueKopecks: 0,
+        kind: leg.kind,
+        reason: leg.reason,
+        docDate: doc.docDate,
+        ...(expiry ? { lotAlloc: [{ batchId: expiry.batchId, qty: leg.qty }] } : {}),
+        pairMoveId,
+      })
+      .returning({ id: stockMoves.id });
+    movedIds.push(move.id);
+  }
+
+  // Партии распределяются в общем хронологическом реплее на шаге 7.
+
+  // --- 6. статус и номер ---
+  const number = doc.number ?? (await generateDocNumber(ctx, tx, doc.kind, doc.docDate));
+  await tx
+    .update(stockDocs)
+    .set({
+      status: 'posted',
+      number,
+      postedAt: new Date(),
+      totalKopecks: costed.totalKopecks,
+      vatTotalKopecks: costed.vatTotalKopecks,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(stockDocs.tenantId, ctx.tenantId), eq(stockDocs.id, docId)));
+
+  // --- 7. реплей затронутых товаров ---
+  const itemIds = Array.from(new Set(legs.map((l) => l.itemId)));
+  const replay = await recalcItemsInTx(ctx, tx, itemIds);
+
+  // --- 8. writeback себестоимости в unit_products ---
+  // Writeback по ЗАМЫКАНИЮ пересчёта, а не по строкам документа: цепочка
+  // пересортиц могла втянуть соседний товар, и его цена в unit_products
+  // осталась бы прежней.
+  if (expiry) {
+    const [row] = await tx.select({ alloc: stockMoves.lotAlloc, amount: stockMoves.valueDeltaKopecks })
+      .from(stockMoves).where(and(eq(stockMoves.tenantId, ctx.tenantId), eq(stockMoves.id, movedIds[0])));
+    if (row?.alloc?.length !== 1 || row.alloc[0].batchId !== expiry.batchId ||
+        row.alloc[0].qty !== legs[0].qty || row.amount !== -expiry.valueKopecks) {
+      throw new StockError('wrong_status', 'Партия или сумма потерь изменилась. Обновите данные и проверьте списание.');
+    }
+  }
+  const writeback = opts.skipWriteback
+    ? { updated: 0 }
+    : await applyCostWriteback(ctx, tx, replay.itemIds);
+
+  return {
+    docId,
+    number,
+    movesCount: movedIds.length,
+    itemIds,
+    warnings: replay.warnings,
+    writebackUpdated: writeback.updated,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -845,7 +757,11 @@ export async function voidDoc(
   opts: { skipWriteback?: boolean } = {},
 ): Promise<VoidDocResult> {
   return db.transaction(async (tx) => {
+    await lockStockLedger(ctx, tx);
     const doc = await lockDoc(ctx, tx, docId);
+    if (doc.reversesDocId) {
+      throw new StockError('wrong_status', 'Документ сторно нельзя отменять повторно.');
+    }
     if (doc.status !== 'posted') {
       throw new StockError(
         'wrong_status',
@@ -918,39 +834,7 @@ export async function voidDoc(
       });
     }
 
-    // --- партии: приходные закрываем, расходные возвращаем ---
-    const docBatches = await tx
-      .select({ id: stockBatches.id, qtyIn: stockBatches.qtyIn })
-      .from(stockBatches)
-      .where(and(eq(stockBatches.tenantId, ctx.tenantId), eq(stockBatches.docId, docId)));
-    for (const b of docBatches) {
-      // GREATEST(0, …): часть партии могла уже уйти в продажу. Деньги в этом
-      // случае разрулит реплей (пул уйдёт в минус с warning), а штуки в партии
-      // ниже нуля не опускаем — отрицательная партия не имеет физического смысла.
-      await tx
-        .update(stockBatches)
-        .set({
-          qtyLeft: sql`GREATEST(0, ${stockBatches.qtyLeft} - ${b.qtyIn})`,
-          closedAt: new Date(),
-          updatedAt: new Date(),
-        })
-        .where(and(eq(stockBatches.tenantId, ctx.tenantId), eq(stockBatches.id, b.id)));
-    }
-    for (const m of moves) {
-      for (const a of m.lotAlloc ?? []) {
-        await tx
-          .update(stockBatches)
-          .set({
-            qtyLeft: sql`${stockBatches.qtyLeft} + ${a.qty}`,
-            closedAt: null,
-            updatedAt: new Date(),
-          })
-          .where(
-            and(eq(stockBatches.tenantId, ctx.tenantId), eq(stockBatches.id, a.batchId)),
-          );
-      }
-    }
-
+    // Пересобираем партии после отмены в том же реплее, что и суммы.
     await tx
       .update(stockDocs)
       .set({
@@ -1014,6 +898,7 @@ export async function recalcFrom(
   args: { itemIds?: string[]; fromDate?: string },
 ): Promise<RecalcResult> {
   return db.transaction(async (tx) => {
+    await lockStockLedger(ctx, tx);
     const itemIds =
       args.itemIds && args.itemIds.length > 0
         ? args.itemIds
@@ -1035,6 +920,7 @@ export async function recalcItemsInTx(
   tx: StockDb,
   itemIds: string[],
 ): Promise<RecalcResult> {
+  await lockStockLedger(ctx, tx);
   const unique = Array.from(new Set(itemIds)).filter(Boolean);
   if (unique.length === 0) {
     return { itemsRecalced: 0, movesUpdated: 0, warnings: [], itemIds: [] };
@@ -1062,8 +948,7 @@ async function expandPairedItems(
 ): Promise<string[]> {
   const known = new Set(itemIds);
   const partner = alias(stockMoves, 'pair_partner');
-  // Потолок на случай патологических данных: лучше пересчитать неполно и
-  // предупредить, чем крутиться в транзакции бесконечно.
+  // Нельзя применять неполный пересчёт к данным за пределами выбранных позиций.
   for (let round = 0; round < 8; round += 1) {
     const frontier = Array.from(known);
     const rows = await tx
@@ -1082,7 +967,7 @@ async function expandPairedItems(
       .where(
         and(
           eq(stockMoves.tenantId, ctx.tenantId),
-          inArray(stockMoves.itemId, frontier),
+          ledgerIds(stockMoves.itemId, frontier),
         ),
       );
     let added = 0;
@@ -1092,9 +977,53 @@ async function expandPairedItems(
         added += 1;
       }
     }
-    if (added === 0) break;
+    if (added === 0) return Array.from(known);
   }
-  return Array.from(known);
+  throw new StockError('wrong_status', 'Слишком длинная цепочка пересортиц. Выполните полный пересчёт склада.');
+}
+
+async function readLedgerRows(ctx: StockCtx, tx: StockDb, unique: string[], through?: string) {
+  return tx
+    .select({
+      id: stockMoves.id,
+      itemId: stockMoves.itemId,
+      docId: stockMoves.docId,
+      lineId: stockMoves.lineId,
+      placeId: stockMoves.placeId,
+      seq: stockMoves.seq,
+      docDate: stockMoves.docDate,
+      qtyDelta: stockMoves.qtyDelta,
+      valueDeltaKopecks: stockMoves.valueDeltaKopecks,
+      unitValueKopecks: stockMoves.unitValueKopecks,
+      uncoveredQty: stockMoves.uncoveredQty,
+      deficitSettledKopecks: stockMoves.deficitSettledKopecks,
+      kind: stockMoves.kind,
+      reason: stockMoves.reason,
+      reversesMoveId: stockMoves.reversesMoveId,
+      pairMoveId: stockMoves.pairMoveId,
+      returnOfMoveId: stockMoves.returnOfMoveId,
+      basisAtMove: stockMoves.basisAtMove,
+      estimatedAtMove: stockMoves.estimatedAtMove,
+      lotAlloc: stockMoves.lotAlloc,
+      lineValueKopecks: stockDocLines.valueKopecks,
+      lineUnitPrice: stockDocLines.unitPriceKopecks,
+      lineIsEstimated: stockDocLines.isEstimated,
+      docCostBasis: stockDocs.costBasis,
+      automatic: sql<boolean>`${stockDocs.source} = 'ozon-auto'`,
+      voided: sql<boolean>`${stockDocs.status} = 'void'`,
+      isOwn: sql<boolean>`${stockPlaces.code} = ${OWN_PLACE_CODE} AND ${stockPlaces.authority} = 'ledger'`,
+    })
+    .from(stockMoves)
+    .leftJoin(stockDocLines, and(
+      eq(stockDocLines.tenantId, stockMoves.tenantId),
+      eq(stockDocLines.docId, stockMoves.docId),
+      eq(stockDocLines.id, stockMoves.lineId),
+    ))
+    .innerJoin(stockDocs, and(eq(stockDocs.tenantId, stockMoves.tenantId), eq(stockDocs.id, stockMoves.docId)))
+    .innerJoin(stockPlaces, and(eq(stockPlaces.tenantId, stockMoves.tenantId), eq(stockPlaces.id, stockMoves.placeId)))
+    .where(and(eq(stockMoves.tenantId, ctx.tenantId), ledgerIds(stockMoves.itemId, unique),
+      through ? lte(stockMoves.docDate, through) : undefined))
+    .orderBy(asc(stockMoves.docDate), asc(stockMoves.seq));
 }
 
 /**
@@ -1117,9 +1046,8 @@ async function expandPairedItems(
  * ленте ДРУГОГО товара, чем её донор. Общий хронологический проход — то
  * единственное, что даёт ей увидеть донора уже пересчитанным.
  *
- * Пишет обратно только costing-поля движения (§2.7): value_delta_kopecks,
- * unit_value_kopecks, uncovered_qty, deficit_settled_kopecks. Количества,
- * места, даты и партии реплей не трогает — это физика, а не оценка.
+ * Количества, места и даты неизменны. Восстанавливает подбор партий по
+ * датам и суммы зависимых от пула строк, в том числе при возврате Ozon.
  */
 async function replayItemsLedger(
   ctx: StockCtx,
@@ -1131,95 +1059,137 @@ async function replayItemsLedger(
     return { itemsRecalced: 0, movesUpdated: 0, warnings: [], itemIds: [] };
   }
 
-  const rows = await tx
-    .select({
-      id: stockMoves.id,
-      itemId: stockMoves.itemId,
-      seq: stockMoves.seq,
-      docDate: stockMoves.docDate,
-      qtyDelta: stockMoves.qtyDelta,
-      valueDeltaKopecks: stockMoves.valueDeltaKopecks,
-      unitValueKopecks: stockMoves.unitValueKopecks,
-      uncoveredQty: stockMoves.uncoveredQty,
-      deficitSettledKopecks: stockMoves.deficitSettledKopecks,
-      kind: stockMoves.kind,
-      reason: stockMoves.reason,
-      reversesMoveId: stockMoves.reversesMoveId,
-      pairMoveId: stockMoves.pairMoveId,
-      lineValueKopecks: stockDocLines.valueKopecks,
-      lineIsEstimated: stockDocLines.isEstimated,
-      docCostBasis: stockDocs.costBasis,
-    })
-    .from(stockMoves)
-    .leftJoin(stockDocLines, eq(stockDocLines.id, stockMoves.lineId))
-    .leftJoin(stockDocs, eq(stockDocs.id, stockMoves.docId))
-    .where(and(eq(stockMoves.tenantId, ctx.tenantId), inArray(stockMoves.itemId, unique)))
-    // Тот же порядок, что sortEvents() в costing.ts — иначе реплей не
-    // воспроизводим и инвариант §4.8.7 ломается. replayLedgerMulti()
-    // пересортирует ещё раз: он обязан быть корректен и на неотсортированном входе.
-    .orderBy(asc(stockMoves.docDate), asc(stockMoves.seq));
+  const settings = await getStockSettings(ctx, tx);
+  const rows = await readLedgerRows(ctx, tx, unique);
+  const batches = await tx.select({
+    id: stockBatches.id,
+    itemId: stockBatches.itemId,
+    lineId: stockBatches.lineId,
+    qtyIn: stockBatches.qtyIn,
+    qtyLeft: stockBatches.qtyLeft,
+    receivedAt: stockBatches.receivedAt,
+    expiresAt: stockBatches.expiresAt,
+    valueInKopecks: stockBatches.valueInKopecks,
+    unitCostKopecks: stockBatches.unitCostKopecks,
+  }).from(stockBatches)
+    .where(and(eq(stockBatches.tenantId, ctx.tenantId), ledgerIds(stockBatches.itemId, unique)));
 
-  // Само правило «откуда берётся стоимость движения» живёт в чистом
-  // replay-plan.ts и покрыто scripts/test-stock-replay.ts.
-  const result = replayLedgerMulti(
-    rows.map<LedgerMoveRow>((row) => ({
-      id: row.id,
-      itemId: row.itemId,
-      seq: Number(row.seq),
-      docDate: row.docDate,
-      qtyDelta: row.qtyDelta,
-      valueDeltaKopecks: row.valueDeltaKopecks,
-      unitValueKopecks: row.unitValueKopecks,
-      uncoveredQty: row.uncoveredQty,
-      deficitSettledKopecks: row.deficitSettledKopecks,
-      kind: row.kind,
-      reason: row.reason,
-      reversesMoveId: row.reversesMoveId,
-      pairMoveId: row.pairMoveId,
-      lineValueKopecks: row.lineValueKopecks,
-      lineIsEstimated: row.lineIsEstimated,
-      docCostBasis: row.docCostBasis,
-    })),
-  );
-
-  let movesUpdated = 0;
+  const result = replayLedgerMulti(rows);
+  const lots = replayStockLots(rows, batches, settings.lotPolicy);
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const changedMoves = [];
+  const changedLines = [];
+  const changedBatches = [];
+  const transfers = new Map<string, number>();
   for (const move of result.moves) {
-    if (!move.changed) continue;
-    await tx
-      .update(stockMoves)
-      .set({
-        valueDeltaKopecks: move.valueDeltaKopecks,
-        unitValueKopecks: move.unitValueKopecks,
-        uncoveredQty: move.uncoveredQty,
-        deficitSettledKopecks: move.deficitSettledKopecks,
-      })
-      .where(and(eq(stockMoves.tenantId, ctx.tenantId), eq(stockMoves.id, move.id)));
-    movesUpdated += 1;
+    const prior = byId.get(move.id)!;
+    const alloc = lots.allocations.get(move.id) ?? prior.lotAlloc;
+    const lotsChanged = alloc.length !== prior.lotAlloc.length || alloc.some((a, i) =>
+      a.batchId !== prior.lotAlloc[i].batchId || a.qty !== prior.lotAlloc[i].qty,
+    );
+    const provenanceChanged = prior.basisAtMove !== move.basisAtMove || prior.estimatedAtMove !== move.estimatedAtMove;
+    // Legacy snapshots in a closed period stay untouched. New automatic docs always have both fields.
+    const canStamp = !settings.lockedThrough || prior.docDate > settings.lockedThrough;
+    if (move.changed || lotsChanged || (canStamp && provenanceChanged && !prior.voided && !prior.reversesMoveId)) {
+      assertPeriodOpen(prior.docDate, settings.lockedThrough);
+      changedMoves.push({
+        id: move.id, amount: move.valueDeltaKopecks, unit: move.unitValueKopecks,
+        uncovered: move.uncoveredQty, settled: move.deficitSettledKopecks, alloc,
+        basis: move.basisAtMove, estimated: move.estimatedAtMove,
+      });
+    }
+    if (prior.voided || prior.reversesMoveId) continue;
+    const incomingPair = prior.kind === 'regrade' && prior.qtyDelta > 0 && prior.pairMoveId;
+    if (!prior.automatic && !incomingPair) continue;
+    if (!prior.lineId || prior.lineValueKopecks == null) {
+      throw new StockError('wrong_status', 'В движении склада не найдена исходная строка документа.');
+    }
+    const value = Math.abs(move.valueDeltaKopecks) + move.deficitSettledKopecks;
+    if (incomingPair) transfers.set(prior.lineId, value);
+    const unit = prior.automatic ? move.unitValueKopecks : prior.lineUnitPrice;
+    if (value !== prior.lineValueKopecks || unit !== prior.lineUnitPrice) {
+      assertPeriodOpen(prior.docDate, settings.lockedThrough);
+      changedLines.push({ id: prior.lineId, doc: prior.docId, amount: value, unit });
+    }
+  }
+  for (const b of batches) {
+    const lot = lots.batches.get(b.id);
+    if (!lot) continue;
+    const amount = (b.lineId ? transfers.get(b.lineId) : null) ?? b.valueInKopecks;
+    const unit = divRound(amount, b.qtyIn);
+    if (lot.qtyLeft !== b.qtyLeft || amount !== b.valueInKopecks || unit !== b.unitCostKopecks) {
+      changedBatches.push({ id: b.id, qty: lot.qtyLeft, amount, unit });
+    }
   }
 
-  // Кэш пишется ВСЕМ товарам набора, включая тех, у кого движений не осталось:
-  // иначе сторнированная в ноль лента оставила бы старые «Деньги в товаре».
-  for (const itemId of unique) {
-    const pool: PoolState = result.pools.get(itemId) ?? createPool();
-    const cache = poolToCache(pool);
-    await tx
-      .update(stockItems)
-      .set({
-        qtyPool: cache.qtyPool,
-        valuePoolKopecks: cache.valuePoolKopecks,
-        avgCostKopecks: cache.avgCostKopecks,
-        lastCostKopecks: cache.lastCostKopecks,
-        costBasis: cache.costBasis,
-        costBasisMixed: cache.costBasisMixed,
-        costUpdatedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(and(eq(stockItems.tenantId, ctx.tenantId), eq(stockItems.id, itemId)));
+  // Изменения за весь пакет одним запросом на таблицу, без циклов по заказам.
+  if (changedMoves.length) await tx.execute(sql`
+    UPDATE stock_moves AS m
+    SET value_delta_kopecks = u.amount, unit_value_kopecks = u.unit,
+        uncovered_qty = u.uncovered, deficit_settled_kopecks = u.settled, lot_alloc = u.alloc,
+        basis_at_move = u.basis, estimated_at_move = u.estimated
+    FROM jsonb_to_recordset(${JSON.stringify(changedMoves)}::jsonb)
+      AS u(id uuid, amount bigint, unit bigint, uncovered integer, settled bigint, alloc jsonb, basis text, estimated boolean)
+    WHERE m.tenant_id = ${ctx.tenantId} AND m.id = u.id
+  `);
+  if (changedBatches.length) await tx.execute(sql`
+    UPDATE stock_batches AS b
+    SET qty_left = u.qty, value_in_kopecks = u.amount, unit_cost_kopecks = u.unit,
+        closed_at = CASE WHEN u.qty > 0 THEN NULL ELSE COALESCE(b.closed_at, now()) END,
+        updated_at = now()
+    FROM jsonb_to_recordset(${JSON.stringify(changedBatches)}::jsonb)
+      AS u(id uuid, qty integer, amount bigint, unit bigint)
+    WHERE b.tenant_id = ${ctx.tenantId} AND b.id = u.id
+  `);
+  if (changedLines.length) {
+    await tx.execute(sql`
+      UPDATE stock_doc_lines AS l
+      SET value_kopecks = u.amount, unit_price_kopecks = u.unit
+      FROM jsonb_to_recordset(${JSON.stringify(changedLines)}::jsonb)
+        AS u(id uuid, doc uuid, amount bigint, unit bigint)
+      WHERE l.tenant_id = ${ctx.tenantId} AND l.id = u.id AND l.doc_id = u.doc
+    `);
+    // Суммируем ВСЕ строки документа, даже если пересчитан только один компонент.
+    const ids = [...new Set(changedLines.map((l) => l.doc))];
+    await tx.execute(sql`
+      UPDATE stock_docs AS d SET total_kopecks = u.amount, updated_at = now()
+      FROM (
+        SELECT l.doc_id, SUM(l.value_kopecks)::bigint AS amount
+        FROM stock_doc_lines AS l
+        WHERE l.tenant_id = ${ctx.tenantId}
+          AND l.doc_id IN (SELECT value::uuid FROM jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))
+        GROUP BY l.doc_id
+      ) AS u
+      WHERE d.tenant_id = ${ctx.tenantId} AND d.id = u.doc_id AND d.status = 'posted'
+        AND d.total_kopecks IS DISTINCT FROM u.amount
+    `);
   }
+
+  // Включаем пустые пулы. Сторнирование последнего прихода должно очистить кэш.
+  const caches = unique.map((id) => {
+    const pool: PoolState = result.pools.get(id) ?? createPool();
+    const cache = poolToCache(pool);
+    return {
+      id, qty: cache.qtyPool, amount: cache.valuePoolKopecks, avg_cost: cache.avgCostKopecks,
+      last_cost: cache.lastCostKopecks, basis: cache.costBasis, mixed: cache.costBasisMixed,
+    };
+  });
+  await preserveLegacyPrices(ctx.tenantId, tx, unique);
+  await tx.execute(sql`
+    UPDATE stock_items AS i
+    SET qty_pool = u.qty, value_pool_kopecks = u.amount, avg_cost_kopecks = u.avg_cost,
+        last_cost_kopecks = u.last_cost, cost_basis = u.basis, cost_basis_mixed = u.mixed,
+        cost_updated_at = now(), updated_at = now()
+    FROM jsonb_to_recordset(${JSON.stringify(caches)}::jsonb)
+      AS u(id uuid, qty integer, amount bigint, avg_cost bigint, last_cost bigint, basis text, mixed boolean)
+    WHERE i.tenant_id = ${ctx.tenantId} AND i.id = u.id
+      AND (i.qty_pool, i.value_pool_kopecks, i.avg_cost_kopecks, i.last_cost_kopecks, i.cost_basis, i.cost_basis_mixed)
+      IS DISTINCT FROM (u.qty, u.amount, u.avg_cost, u.last_cost, u.basis, u.mixed)
+  `);
 
   return {
     itemsRecalced: unique.length,
-    movesUpdated,
+    movesUpdated: changedMoves.length,
     warnings: result.warnings,
     itemIds: unique,
   };
@@ -1239,6 +1209,9 @@ async function lockDoc(ctx: StockCtx, tx: StockDb, docId: string) {
     // бы два комплекта движений — деньги в товаре удвоились бы молча.
     .for('update');
   if (!doc) throw new StockError('not_found', 'Документ не найден');
+  if (doc.source === 'ozon-auto') {
+    throw new StockError('wrong_status', 'Проводки Ozon нельзя изменять или сторнировать вручную.');
+  }
   return doc;
 }
 
@@ -1263,10 +1236,36 @@ async function assertItemsBelongToTenant(
   const rows = await tx
     .select({ id: stockItems.id })
     .from(stockItems)
-    .where(and(eq(stockItems.tenantId, ctx.tenantId), inArray(stockItems.id, unique)));
+    .where(and(eq(stockItems.tenantId, ctx.tenantId), eq(stockItems.isActive, true), ledgerIds(stockItems.id, unique)));
   if (rows.length !== unique.length) {
-    throw new StockError('bad_request', 'В строках есть товар из другого аккаунта');
+    throw new StockError('bad_request', 'Один из товаров не найден на складе или отправлен в архив.');
   }
+}
+
+/** Вызывается под lockStockLedger. Черновики, отменённые поступления и
+ * зеркальные документы не занимают дату начала учёта. */
+async function checkOpening(
+  ctx: StockCtx,
+  tx: StockDb,
+  day: string,
+  lines: Parameters<typeof assertOwnOpening>[1],
+): Promise<void> {
+  const ids = [...new Set(lines.map((line) => line.itemId))];
+  const history = await tx.select({
+    itemId: stockMoves.itemId,
+    kind: stockMoves.kind,
+    day: sql<string>`min(${stockMoves.docDate})`.mapWith(stockMoves.docDate),
+  }).from(stockMoves)
+    .innerJoin(stockDocs, and(eq(stockDocs.tenantId, stockMoves.tenantId), eq(stockDocs.id, stockMoves.docId)))
+    .innerJoin(stockPlaces, and(eq(stockPlaces.tenantId, stockMoves.tenantId), eq(stockPlaces.id, stockMoves.placeId)))
+    .where(and(
+      eq(stockMoves.tenantId, ctx.tenantId), ledgerIds(stockMoves.itemId, ids),
+      eq(stockPlaces.code, OWN_PLACE_CODE), eq(stockPlaces.authority, 'ledger'),
+      eq(stockDocs.status, 'posted'), isNull(stockDocs.reversesDocId), isNull(stockMoves.reversesMoveId),
+      inArray(stockMoves.kind, ['opening', 'purchase']), gt(stockMoves.qtyDelta, 0),
+    ))
+    .groupBy(stockMoves.itemId, stockMoves.kind);
+  assertOwnOpening(day, lines, history);
 }
 
 // §3 («place_id всегда ledger») проверяет чистый planDocLegs → assertLedger:

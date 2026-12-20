@@ -1,8 +1,11 @@
 // PURPOSE: Smoke-тесты юнит-экономики Ozon, формул «Моего магазина» и
 // XLSX-парсера Ozon. Полный набор тестов Яндекса — scripts/test-yandex-calc.ts.
 // Запуск: pnpm tsx scripts/test-unit-economics.ts [--unit | path-to-xlsx]
+import { manualProductInput, priceTemplateFields } from '../src/lib/unit-economics/product-write';
+import { resolveBindingValue, hasMissingBindings } from '../src/lib/unit-economics/bindings';
 import fs from 'node:fs';
 import path from 'node:path';
+import { utils, write } from 'xlsx';
 import { calculateOzon, OZON_DEFAULT_INPUTS } from '../src/lib/unit-economics/ozon/calculate';
 import { calculateYandex } from '../src/lib/unit-economics/yandex/calculate';
 import type { OzonInputs } from '../src/lib/unit-economics/types';
@@ -389,6 +392,58 @@ console.log('\n# Store formula: маржа и циклы');
 {
   const v = evalSingleFormula('=cost * 1.2', { cost: 100 });
   near(typeof v === 'number' ? v : NaN, 120, 0.01, 'evalSingleFormula: cost * 1.2');
+}
+
+{
+  const parse = (cells: Array<Array<string | number | null>>) => {
+    const book = utils.book_new();
+    utils.book_append_sheet(book, utils.aoa_to_sheet(cells), 'Товары');
+    return parseOzonPriceTemplate(write(book, { type: 'array', bookType: 'xlsx' }));
+  };
+  const mixed = parse([
+    ['Артикул', 'SKU', 'Название товара'],
+    [null, '111', 'Только SKU'],
+    ['  ', null, 'Без артикула'],
+    ['  valid  ', '222', 'Строка с ключом'],
+    [0, '333', 'Нулевой артикул'],
+  ]);
+  expect(mixed.totalRows === 4 && mixed.rows.map(r => r.article).join(',') === 'valid,0'
+    && mixed.warnings.some(w => w.includes('без артикула — 2')),
+    'price imports skip unkeyed rows but retain source counts and numeric articles');
+  const noKey = parse([['SKU', 'Название товара', 'Себестоимость'], ['123', 'Товар', 20]]);
+  expect(noKey.totalRows === 1 && noKey.rows.length === 0 && noKey.warnings.some(w => w.includes('«Артикул»')),
+    'a file with no article column has no rows eligible for import');
+  expect(manualProductInput.safeParse({ marketplace: 'ozon', name: 'Без артикула' }).success
+    && manualProductInput.safeParse({ marketplace: 'ozon', sku: '123' }).success,
+    'manual products can still be created by name or SKU without an article');
+}
+
+{
+  const base = { marketplace: 'ozon', article: 'test' };
+  const patch = manualProductInput.parse({ ...base, priceKopecks: 123 });
+  expect(patch.costKopecks === undefined && patch.stockOwn === undefined && patch.metadata === undefined,
+    'price-only edits leave stock, cost and metadata unchanged');
+  const accountId = '11111111-1111-4111-8111-111111111111';
+  expect(manualProductInput.safeParse({ ...base, accountId, costKopecks: 0 }).success, 'explicit zero cost allowed');
+  expect(!manualProductInput.safeParse({ ...base, accountId, priceKopecks: 1 }).success, 'Seller owns connected prices');
+  expect(!manualProductInput.safeParse({ ...base, accountId, marketplaceAccountId: accountId.replace(/^1/, '2'), costKopecks: 1 }).success, 'conflicting accounts rejected');
+  expect(!manualProductInput.safeParse({ ...base, costKopecks: -1 }).success, 'negative costs rejected');
+  const empty = priceTemplateFields({
+    price: 0, cost: 0, stockMarketplace: 0, stockOwn: 0, hasOwnStock: true, volumeL: 0,
+  });
+  expect(empty.stockOwn === 0 && empty.stockMarketplace === undefined && empty.costKopecks === undefined
+    && empty.priceKopecks === undefined && empty.volumeL === undefined, 'empty XLSX cells preserve data, explicit stock zero updates');
+  const binding = { mode: 'block_ref' as const, ref: { pageKey: 'tab', blockId: 'a', field: 'cost' }, money: true, fallbackValue: 777 };
+  const key = 'tab:a.cost';
+  expect(resolveBindingValue(binding, { [key]: 1234 }) === 12.34, 'scoped money converts kopecks once');
+  expect(hasMissingBindings({ cost: binding }, { [key]: null }) && hasMissingBindings({ cost: binding }, {}),
+    'missing data does not activate stale manual fallback');
+  expect(!hasMissingBindings({ cost: binding }, { [key]: 0 }), 'explicit zero is available');
+  expect(hasMissingBindings({ cost: { mode: 'block_ref', fallbackValue: 20 } }, {}), 'malformed link has no automatic fallback');
+  expect(resolveBindingValue({ ...binding, money: false }, { [key]: 1234, 'tab:a.__money': 'cost' }) === 12.34,
+    'published units supersede legacy money hints');
+  expect(resolveBindingValue(binding, { [key]: 15, 'tab:a.__money': 'other' }) === 15,
+    'unitless metrics are not divided by 100 because a target accepts money');
 }
 
 // In offline mode never probe the working directory for a seller's private price files.

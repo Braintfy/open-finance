@@ -18,6 +18,8 @@
 //     в Excel-режиме. Формульные КОЛОНКИ остаются column-driven (read-only).
 'use client';
 
+import { ConfirmPlanRow } from '@/components/unit-economics/confirm-plan-row';
+
 import { useDashboardSearch } from '../use-block-sources';
 
 import {
@@ -86,20 +88,22 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { UnitCellBindingDialog } from '@/components/unit-economics/unit-cell-binding-dialog';
 import { useAllBlockValuesFlat } from '@/lib/unit-economics/use-live-block-values';
-import { resolveBindingValue, isBindingActive } from '@/lib/unit-economics/bindings';
+import { resolveBindingValue, isBindingActive, hasRemoteBindings } from '@/lib/unit-economics/bindings';
 import type { UnitCellBinding } from '@/lib/unit-economics/types';
 import { rublesToKopecks } from '@/lib/unit-economics/types';
 import { useBlockValuePublisher } from '@/lib/blocks/values';
 import { useFormatSettings, formatRublesWithSettings } from '@/lib/format-settings';
 import { evalSingleFormula } from '@/lib/unit-economics/store-formula';
-import { computeRowValues, isCellFormulaValue } from '@/lib/unit-economics/my-store-compute';
+import Link from 'next/link';
+import { computeRowValues, isCellFormulaValue, storeForecastTotals, UNKNOWN_VALUE } from '@/lib/unit-economics/my-store-compute';
 import {
   OzonImportFromAnalyticsDialog,
   type OzonImportSettings,
 } from '@/components/unit-economics/ozon-import-from-analytics-dialog';
 import {
   OZON_TO_MY_STORE_COLUMN_MAP,
-  extractOzonValue,
+  mergeStoreObservations,
+  type StoreImportSnapshot,
 } from '@/lib/unit-economics/ozon-to-my-store';
 import { SmartImportDialog } from '@/components/unit-economics/smart-import-dialog';
 import type {
@@ -200,6 +204,7 @@ const RowSchema = z.object({
   article: z.string().default(''),
   name: z.string().default(''),
   values: z.record(z.string(), z.union([z.number(), z.string()])).default({}),
+  ozonProductId: z.string().optional(),
   bindings: z.record(z.string(), z.unknown()).default({}),
 });
 
@@ -242,7 +247,7 @@ function defaultColumns(): Column[] {
     { id: 'stock', label: 'Остаток', type: 'number', unit: 'шт', width: 80, aggregate: 'sum' },
     {
       id: 'revenueMonth',
-      label: 'Выручка/мес',
+      label: 'План выручки/мес',
       type: 'formula',
       unit: '₽',
       width: 120,
@@ -252,7 +257,7 @@ function defaultColumns(): Column[] {
     },
     {
       id: 'profitMonth',
-      label: 'Прибыль/мес',
+      label: 'План прибыли/мес',
       type: 'formula',
       unit: '₽',
       width: 120,
@@ -272,6 +277,11 @@ const ImportSourceSchema = z.object({
   mode: z.enum(['merge', 'replace']).default('merge'),
   syncOnMount: z.boolean().default(false),
   lastImportedAt: z.string().optional(),
+  accountId: z.string().optional(),
+  accountName: z.string().optional(),
+  fromDate: z.string().optional(),
+  toDate: z.string().optional(),
+  incomplete: z.boolean().optional(),
 });
 
 const ConfigSchema = z.object({
@@ -742,9 +752,10 @@ const DEFAULT_COL_IDS = new Set([
 
 function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
   const config = useMemo(() => parseConfig(instance.config), [instance.config]);
-  const liveValues = useAllBlockValuesFlat();
+  const liveValues = useAllBlockValuesFlat(config.rows.some(row => hasRemoteBindings(row.bindings)));
   const { settings } = useFormatSettings();
   const showKopecks = settings.showKopecks;
+  const [newColumn, setNewColumn] = useState<Column | null>(null);
   const [editingCol, setEditingCol] = useState<string | null>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [smartImportOpen, setSmartImportOpen] = useState(false);
@@ -752,7 +763,14 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
   const [importNotice, setImportNotice] = useState<string | null>(null);
   /** Controlled popover «Параметры» — открывается также по клику на чип НДС. */
   const [paramsOpen, setParamsOpen] = useState(false);
-  const lastSyncRef = useRef<number>(0);
+  const [importError, setImportError] = useState('');
+  const activeImport = useRef<AbortController | null>(null);
+  const noticeTimer = useRef<number | undefined>(undefined);
+  const lastSyncRef = useRef('');
+  useEffect(() => () => {
+    activeImport.current?.abort();
+    window.clearTimeout(noticeTimer.current);
+  }, []);
   /** Локальный transient sort state — НЕ персистится в config. */
   const [sort, setSort] = useState<SortState>(null);
   /** Колонка, ожидающая подтверждения удаления (задействована в формулах). */
@@ -766,6 +784,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
   const resizingRef = useRef<{ key: string; startX: number; startW: number; minW: number } | null>(null);
   // Виртуализация: ref на скролл-контейнер тела + измерения вьюпорта.
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [tableWidth, setTableWidth] = useState(0);
   const [viewport, setViewport] = useState({ scrollTop: 0, height: 0 });
   // Excel-протяжка (task 2): { colId, sourceIdx, hoverIdx } в индексах ВИДИМОГО порядка строк.
   const [fillState, setFillState] = useState<{ colId: string; sourceIdx: number; hoverIdx: number } | null>(null);
@@ -818,11 +837,14 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
    *    перед merge.
    */
   const mergeOzonRowsIntoConfig = useCallback(
-    (rows: OzonAnalyticsRow[], settingsArg: OzonImportSettings, measures: AnalyticsContext) => {
+    (rows: OzonAnalyticsRow[], settingsArg: OzonImportSettings, measures: AnalyticsContext, source: StoreImportSnapshot) => {
+      if (settingsArg.mode !== 'replace' && config.importSource?.accountId && config.importSource.accountId !== source.accountId) {
+        throw new Error('Таблица связана с другим магазином. Для нового магазина создайте отдельную вкладку.');
+      }
       const selected = new Set(settingsArg.columns);
       if (settingsArg.matchBy === 'sku') selected.add('sku');
       const importedKeys = Array.from(selected).filter(
-        (k): k is TableColumnKey => k in OZON_TO_MY_STORE_COLUMN_MAP,
+        (k): k is TableColumnKey => Object.hasOwn(OZON_TO_MY_STORE_COLUMN_MAP, k),
       );
 
       // 1. Подготовим набор новых колонок (только тех, которых ещё нет).
@@ -841,43 +863,10 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
       }
       const nextColumns = [...config.columns, ...newColumns];
 
-      // 2. Подготовим merge-карту: ключ → существующая строка.
-      const baseRows = settingsArg.mode === 'replace' ? [] : config.rows.slice();
-      const byKey = new Map<string, number>();
-      const keyOf = (article: string | null | undefined, sku: string | number | null | undefined) =>
-        String((settingsArg.matchBy === 'sku' ? sku : article) ?? '').toLowerCase().trim();
-      const ambiguous = () => new Error('Найдены повторы. Для сопоставления выберите уникальный артикул или SKU.');
-      const nextRows = baseRows.slice();
-      for (const [index, row] of baseRows.entries()) {
-        const key = keyOf(row.article, row.values['ozonSku']);
-        if (!key) continue; // Keep manual rows without an Ozon key in merge mode.
-        if (byKey.has(key)) throw ambiguous();
-        byKey.set(key, index);
-      }
-      const seen = new Set<string>();
-      for (const ozon of rows) {
-        const key = keyOf(ozon.article, ozon.sku);
-        if (!key) {
-          if (settingsArg.mode === 'replace') throw new Error('Часть товаров без ключа. Проверьте артикулы или SKU.');
-          continue;
-        }
-        if (seen.has(key)) throw ambiguous();
-        seen.add(key);
-        const i = byKey.get(key) ?? nextRows.length;
-        const existing = nextRows[i];
-        const values: Record<string, number | string> = { ...existing?.values };
-        for (const colKey of importedKeys) {
-          const def = OZON_TO_MY_STORE_COLUMN_MAP[colKey];
-          const value = extractOzonValue(ozon, colKey, measures);
-          // A missing figure must not keep the previous period's amount.
-          if (value === null) delete values[def.id];
-          else values[def.id] = value;
-        }
-        nextRows[i] = existing ? { ...existing, values } : {
-          id: makeId('r'), article: ozon.article ?? '', name: ozon.name ?? '', values, bindings: {},
-        };
-      }
-      if (seen.size === 0) throw new Error('Нет товаров с выбранным ключом. Проверьте артикулы или SKU.');
+      const { rows: nextRows, updated } = mergeStoreObservations({
+        current: config.rows, products: rows, keys: importedKeys, previousKeys: config.importSource?.columns ?? [],
+        mode: settingsArg.mode, matchBy: settingsArg.matchBy, measures, makeId: () => makeId('r'),
+      });
 
       persist({
         columns: nextColumns,
@@ -885,70 +874,82 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
         importSource: {
           blockId: settingsArg.blockId,
           pageKey: settingsArg.pageKey,
-          columns: settingsArg.columns,
+          columns: importedKeys,
+          accountId: source.accountId,
+          accountName: source.accountName,
+          fromDate: source.fromDate,
+          toDate: source.toDate,
+          incomplete: !measures.hasPaymentsData,
           matchBy: settingsArg.matchBy,
-          mode: settingsArg.mode,
+          mode: 'merge',
           syncOnMount: settingsArg.syncOnMount,
           lastImportedAt: new Date().toISOString(),
         },
       });
 
-      return { rowsCount: nextRows.length, columnsAdded: newColumns.length };
+      return { rowsCount: updated, columnsAdded: newColumns.length };
     },
-    [config.columns, config.rows, persist],
+    [config.columns, config.rows, config.importSource, persist],
   );
 
   const dashboardSearch = useDashboardSearch();
+  const dateQuery = useRef(dashboardSearch);
+  dateQuery.current = dashboardSearch;
   const runOzonImport = useCallback(
     async (settingsArg: OzonImportSettings): Promise<void> => {
+      activeImport.current?.abort();
+      const request = new AbortController();
+      activeImport.current = request;
       setImportInProgress(true);
+      setImportError('');
+      const original = configRef.current;
       try {
         const res = await fetch('/api/unit-economics/import/ozon-analytics' + dashboardSearch, {
-          method: 'POST',
+          method: 'POST', signal: request.signal, cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sourceBlockId: settingsArg.blockId,
-            sourcePageKey: settingsArg.pageKey,
-          }),
+          body: JSON.stringify({ sourceBlockId: settingsArg.blockId, sourcePageKey: settingsArg.pageKey }),
         });
         const data = await res.json();
-        if (!data.ok) {
-          throw new Error(data.error ?? `HTTP ${res.status}`);
+        if (request.signal.aborted) return;
+        if (!res.ok || !data.ok || !data.source || !data.measures || !Array.isArray(data.rows)) {
+          throw new Error(data.error ?? 'Не удалось получить данные Ozon.');
         }
-        const rows = (data.rows ?? []) as OzonAnalyticsRow[];
-        const stats = mergeOzonRowsIntoConfig(rows, settingsArg, data.measures);
-        lastSyncRef.current = Date.now();
-        setImportNotice(
-          `Импортировано ${stats.rowsCount} товаров` +
-            (stats.columnsAdded > 0 ? `, +${stats.columnsAdded} колонок` : ''),
-        );
-        setTimeout(() => setImportNotice(null), 3500);
+        if (configRef.current !== original || dashboardSearch !== dateQuery.current) {
+          throw new Error('Таблица или период изменились. Повторите импорт.');
+        }
+        const stats = mergeOzonRowsIntoConfig(data.rows, settingsArg, data.measures, data.source);
+        lastSyncRef.current = JSON.stringify([settingsArg.pageKey, settingsArg.blockId, dashboardSearch]);
+        setImportNotice(`Загружено строк · ${stats.rowsCount}`);
+        window.clearTimeout(noticeTimer.current);
+        noticeTimer.current = window.setTimeout(() => setImportNotice(null), 3500);
+      } catch (e) {
+        if (request.signal.aborted) return;
+        const message = e instanceof Error && !(e instanceof TypeError) ? e.message : 'Не удалось связаться с сервером.';
+        setImportError(message);
+        throw new Error(message);
       } finally {
-        setImportInProgress(false);
+        if (!request.signal.aborted) {
+          activeImport.current = null;
+          setImportInProgress(false);
+        }
       }
     },
     [mergeOzonRowsIntoConfig, dashboardSearch],
   );
 
-  /** Live-sync: при mount/изменении importSource.syncOnMount тихо обновляем. */
   const importSource = config.importSource;
+  const syncKey = importSource?.syncOnMount
+    ? JSON.stringify([importSource.pageKey, importSource.blockId, dashboardSearch])
+    : '';
+  // An explicit replace is a one-time user action. Automatic refresh must preserve manual rows.
   useEffect(() => {
-    if (!importSource || !importSource.syncOnMount) return;
-    // Throttle 30 sec.
-    const now = Date.now();
-    if (now - lastSyncRef.current < 30_000) return;
-    runOzonImport({
-      blockId: importSource.blockId,
-      pageKey: importSource.pageKey,
-      columns: importSource.columns as TableColumnKey[],
-      matchBy: importSource.matchBy,
-      mode: importSource.mode,
-      syncOnMount: importSource.syncOnMount,
-    }).catch(() => {
-      // ignore silent sync errors
-    });
+    if (!syncKey || !importSource || syncKey === lastSyncRef.current) return;
+    void runOzonImport({
+      ...importSource, mode: 'merge', columns: importSource.columns as TableColumnKey[],
+    }).catch(() => { /* The last dated snapshot stays visible with a warning. */ });
+    // Re-run for a changed source or period only, never while the user edits a model.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [importSource?.syncOnMount, importSource?.blockId, importSource?.pageKey]);
+  }, [syncKey]);
 
   const updateGlobal = useCallback(
     <K extends keyof GlobalParams>(key: K, value: GlobalParams[K]) => {
@@ -957,20 +958,33 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
     [config.global, persist],
   );
 
+  const saveColumn = (column: Column, pinned: boolean) => {
+    const current = configRef.current;
+    const columns = newColumn
+      ? [...current.columns, column]
+      : current.columns.map((c) => c.id === column.id ? column : c);
+    const pins = current.pinnedColumns;
+    const pinnedColumns = pinned
+      ? (pins.includes(column.id) ? pins : [...pins, column.id])
+      : pins.filter(id => id !== column.id);
+    persist({ columns, pinnedColumns });
+  };
+
   const updateColumn = useCallback(
     (colId: string, patch: Partial<Column>) => {
-      persist({
-        columns: config.columns.map((c) => (c.id === colId ? { ...c, ...patch } : c)),
-      });
+      persist({ columns: configRef.current.columns.map(c => c.id === colId ? { ...c, ...patch } : c) });
     },
-    [config.columns, persist],
+    [persist],
   );
 
   const removeColumn = useCallback(
     (colId: string) => {
-      persist({ columns: config.columns.filter((c) => c.id !== colId) });
+      persist({
+        columns: config.columns.filter((c) => c.id !== colId),
+        pinnedColumns: config.pinnedColumns.filter(id => id !== colId),
+      });
     },
-    [config.columns, persist],
+    [config.columns, config.pinnedColumns, persist],
   );
 
   /**
@@ -980,30 +994,14 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
   const formulaUsages = useMemo(() => getFormulaUsages(config.columns), [config.columns]);
 
   /**
-   * Безопасное удаление колонки с проверкой формул:
-   * - identity-колонки: недоступны (защищено снаружи через onDelete=null)
-   * - встроенные (DEFAULT_COL_IDS) с зависимостями: полный запрет (onDelete=null)
-   * - пользовательские с зависимостями: предупреждение перед удалением
-   * - без зависимостей: удаление сразу
+   * All deletion paths confirm first. Protect built-in formula inputs in both menus.
    */
   const handleDeleteColumn = useCallback((colId: string) => {
-    const col = config.columns.find((c) => c.id === colId);
-    if (!col || isIdentityCol(col)) return;
-    const usages = formulaUsages.get(colId);
-    if (usages && usages.length > 0) {
-      if (DEFAULT_COL_IDS.has(colId)) return; // не должно сюда попадать, onDelete=null
-      setDeleteWarnCol(col);
-      return;
-    }
-    removeColumn(colId);
-  }, [config.columns, formulaUsages, removeColumn]);
+    const col = config.columns.find(c => c.id === colId);
+    if (!col || isIdentityCol(col) || (DEFAULT_COL_IDS.has(colId) && formulaUsages.get(colId)?.length)) return;
+    setDeleteWarnCol(col);
+  }, [config.columns, formulaUsages]);
 
-  /**
-   * Применение результата умного импорта (XLSX / другой блок).
-   * `applyImportPlan` уже посчитал новые columns/rows на клиенте — просто
-   * персистим и показываем сводку. Identity-колонки и не затронутые данные
-   * сохраняются (план строится поверх текущего config).
-   */
   const handleSmartImport = useCallback(
     (result: ApplyResult, meta: { sourceLabel: string; sourceKind: 'xlsx' | 'block' }) => {
       persist({
@@ -1029,9 +1027,8 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
       type: 'number',
       width: 96,
     };
-    persist({ columns: [...config.columns, next] });
-    setEditingCol(id);
-  }, [config.columns, persist]);
+    setNewColumn(next);
+  }, []);
 
   // Row-колбэки читают актуальный config через configRef → стабильны (deps [persist]).
   // Это позволяет React.memo строк не сбрасываться при печати и убирает лаги.
@@ -1056,9 +1053,13 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
       const row = configRef.current.rows.find((r) => r.id === rowId);
       if (!row) return;
       const next = { ...row.bindings };
-      if (binding) next[colId] = binding;
+      if (binding?.mode === 'block_ref') next[colId] = binding;
       else delete next[colId];
-      updateRow(rowId, { bindings: next });
+      const manual = binding?.mode === 'manual' ? binding.fallbackValue : null;
+      updateRow(rowId, {
+        bindings: next,
+        ...(typeof manual === 'number' ? { values: { ...row.values, [colId]: manual } } : {}),
+      });
     },
     [updateRow],
   );
@@ -1071,6 +1072,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
     [persist],
   );
 
+  const [removeId, setRemoveId] = useState<string | null>(null);
   const removeRow = useCallback(
     (rowId: string) => {
       persist({ rows: configRef.current.rows.filter((r) => r.id !== rowId) });
@@ -1268,12 +1270,12 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
     const map = new Map<string, number>();
     let acc = STICKY_INDEX_W;
     for (const col of visibleColumns) {
-      if (!pinnedSet.has(col.id)) break;
+      if (!pinnedSet.has(col.id) || acc + widthOf(col) > tableWidth - 180) break;
       map.set(col.id, acc);
       acc += widthOf(col);
     }
     return map;
-  }, [visibleColumns, pinnedSet, widthOf]);
+  }, [visibleColumns, pinnedSet, widthOf, tableWidth]);
 
   /**
    * id ПОСЛЕДНЕЙ pinned колонки (если такие есть). Только она получает
@@ -1281,14 +1283,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
    * фоном следующей и визуально пропадает (был баг до этой переработки).
    * `null` если pinned-колонок нет.
    */
-  const lastPinnedId = useMemo(() => {
-    let last: string | null = null;
-    for (const col of visibleColumns) {
-      if (!pinnedSet.has(col.id)) break;
-      last = col.id;
-    }
-    return last;
-  }, [visibleColumns, pinnedSet]);
+  const lastPinnedId = Array.from(stickyOffsets.keys()).at(-1) ?? null;
 
   /** Стабильная карта ширин видимых колонок (меняется только при resize/правке колонок). */
   const colWidths = useMemo(() => {
@@ -1342,8 +1337,27 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [boundSig]);
 
+  // Keep the last dated snapshot in storage, but never feed its observations to live bindings
+  // when an automatic refresh for the effective period has not succeeded.
+  const snapshotPending = !!syncKey && (lastSyncRef.current !== syncKey || importInProgress || !!importError);
+  const calculationRows = useMemo(() => {
+    if (!snapshotPending || !importSource) return config.rows;
+    const ids = importSource.columns
+      .filter(key => Object.hasOwn(OZON_TO_MY_STORE_COLUMN_MAP, key))
+      .map(key => OZON_TO_MY_STORE_COLUMN_MAP[key as TableColumnKey])
+      .filter(def => def.type !== 'text')
+      .map(def => def.id);
+    return config.rows.map(row => {
+      const values = { ...row.values };
+      for (const id of ids) {
+        if (!row.bindings[id] && !isCellFormulaValue(values[id])) values[id] = UNKNOWN_VALUE;
+      }
+      return { ...row, values };
+    });
+  }, [snapshotPending, importSource, config.rows]);
+
   const computedRows = useMemo(() => {
-    return config.rows.map((row) => ({
+    return calculationRows.map((row) => ({
       row,
       values: computeRowValues(
         row,
@@ -1354,7 +1368,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
         boundByRow.get(row.id),
       ),
     }));
-  }, [config.rows, config.columns, config.global.vatPct, config.global.taxRatePct, formulasMap, boundByRow]);
+  }, [calculationRows, config.columns, config.global.vatPct, config.global.taxRatePct, formulasMap, boundByRow]);
 
   /**
    * Авто-диапазоны цветовых шкал: colId → {min,max} по реальным данным колонки.
@@ -1447,12 +1461,14 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const measure = () =>
+    const measure = () => {
+      setTableWidth(el.clientWidth);
       setViewport((v) =>
         v.scrollTop === el.scrollTop && v.height === el.clientHeight
           ? v
           : { scrollTop: el.scrollTop, height: el.clientHeight },
       );
+    };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
@@ -1892,16 +1908,12 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
         const n = Number(values[col.id]);
         if (Number.isFinite(n)) nums.push(n);
       }
-      agg[col.id] = aggregateOf(nums, kind);
+      if (kind === 'count' || nums.length === computedRows.length) agg[col.id] = aggregateOf(nums, kind);
     }
     return {
       rowsCount: computedRows.length,
       agg,
-      // Совместимость с паблишером (@-привязки): прежние выходные ключи.
-      totalRevenue: agg['revenueMonth'] ?? 0,
-      totalProfit: agg['profitMonth'] ?? 0,
-      avgMargin: agg['marginRetail'] ?? 0,
-      stockTotal: agg['stock'] ?? 0,
+      ...storeForecastTotals(computedRows),
     };
   }, [computedRows, config.columns]);
 
@@ -1921,18 +1933,18 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
   const publisherOutput = useMemo(() => {
     const out: Record<string, number | string | null> = {
       rowsCount: totals.rowsCount,
-      totalRevenue: rublesToKopecks(totals.totalRevenue),
-      totalProfit: rublesToKopecks(totals.totalProfit),
-      avgMargin: totals.avgMargin,
+      totalRevenue: totals.totalRevenue === null ? null : rublesToKopecks(totals.totalRevenue),
+      totalProfit: totals.totalProfit === null ? null : rublesToKopecks(totals.totalProfit),
+      avgMargin: totals.avgMargin === null ? null : rublesToKopecks(totals.avgMargin),
       stockTotal: totals.stockTotal,
       label: instance.appearance?.title ?? config.title,
     };
-    const moneyFields: string[] = ['totalRevenue', 'totalProfit'];
+    const moneyFields: string[] = ['totalRevenue', 'totalProfit', 'avgMargin'];
     const labelFields: string[] = [
       'rowsCount=Товаров',
-      'totalRevenue=Выручка / мес',
-      'totalProfit=Прибыль / мес',
-      'avgMargin=Средняя маржа',
+      'totalRevenue=Плановая выручка за месяц',
+      'totalProfit=Плановая прибыль за месяц',
+      'avgMargin=Средняя плановая маржа (₽/шт.)',
       'stockTotal=Сумма остатков',
     ];
 
@@ -1972,7 +1984,8 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
           continue;
         }
         const raw = values[col.id];
-        if (raw === '#CYCLE' || raw === '#ERR') {
+        if (isMoneyCol(col)) moneyFields.push(key);
+        if (raw === '#CYCLE' || raw === '#ERR' || raw === UNKNOWN_VALUE) {
           out[key] = null;
         } else if (col.type === 'text') {
           out[key] = typeof raw === 'string' ? raw : String(raw ?? '');
@@ -1982,7 +1995,6 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
             out[key] = null;
           } else if (isMoneyCol(col)) {
             out[key] = rublesToKopecks(num);
-            moneyFields.push(key);
           } else {
             out[key] = num;
           }
@@ -2008,7 +2020,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
 
   useBlockValuePublisher(instance.id, publisherOutput);
 
-  const editingColumn = editingCol ? config.columns.find((c) => c.id === editingCol) ?? null : null;
+  const editingColumn = newColumn ?? (editingCol ? config.columns.find((c) => c.id === editingCol) ?? null : null);
 
   const totalRowWidth =
     STICKY_INDEX_W + visibleColumns.reduce((acc, c) => acc + widthOf(c), 0) + ACTIONS_W;
@@ -2062,10 +2074,26 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
   }, [config.columns]);
 
   return (
-    <Card ref={cardRef} className="flex h-full flex-col overflow-hidden">
+    <Card ref={cardRef} className="flex h-full flex-col overflow-auto">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-3 py-1 text-xs text-muted-foreground">
+        <span>Выручка и прибыль за месяц — план по вашим ценам и объёму.</span>
+        <Link href="/app/warehouse?tab=costs" className="text-primary hover:underline">Себестоимость на складе</Link>
+        {importSource && (
+          <span className="break-words">
+            Ozon · {importSource.accountName || 'Снимок'}
+            {importSource.fromDate && importSource.toDate
+              ? ` · ${importSource.fromDate.split('-').reverse().join('.')} – ${importSource.toDate.split('-').reverse().join('.')} (МСК)`
+              : ' · даты не сохранены, повторите импорт'}
+            {importSource.incomplete && ' · неполные оплаты'}
+          </span>
+        )}
+      </div>
+      {importError && <p role="alert" className="px-3 py-1 text-xs text-amber-700 dark:text-amber-400">
+        {importError} {snapshotPending ? 'Показатели Ozon временно недоступны.' : 'Сохранены предыдущие данные.'}
+      </p>}
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <Store className="h-4 w-4 shrink-0 text-muted-foreground" />
           <Input
             value={config.title}
@@ -2097,20 +2125,25 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
                   Импорт из Ozon Аналитики
                 </div>
                 <div className="text-muted-foreground">
-                  {new Date(config.importSource.lastImportedAt).toLocaleString('ru-RU')}
+                  {new Date(config.importSource.lastImportedAt).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' })} МСК
                 </div>
                 {config.importSource.syncOnMount && (
                   <div className="text-[11px] text-sky-600 dark:text-sky-400">
                     Авто-синхронизация включена
                   </div>
                 )}
-                <button
-                  type="button"
-                  onClick={() => persist({ importSource: undefined })}
-                  className="text-[11px] text-muted-foreground hover:text-red-500"
-                >
-                  Отключить
-                </button>
+                <Button variant="outline" size="sm" disabled={importInProgress} onClick={() => {
+                  if (importSource) void runOzonImport({
+                    ...importSource, mode: 'merge', columns: importSource.columns as TableColumnKey[],
+                  }).catch(() => { /* inline status */ });
+                }}>Обновить данные</Button>
+                {importSource?.syncOnMount && (
+                  <button type="button" disabled={importInProgress}
+                    onClick={() => persist({ importSource: { ...importSource, syncOnMount: false } })}
+                    className="text-xs text-muted-foreground hover:text-red-500">
+                    Отключить автообновление
+                  </button>
+                )}
               </PopoverContent>
             </Popover>
           ) : null}
@@ -2391,7 +2424,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
       )}
 
       {/* Table */}
-      <div ref={scrollRef} onScroll={onBodyScroll} className="flex-1 overflow-auto">
+      <div ref={scrollRef} onScroll={onBodyScroll} className="min-h-48 flex-1 overflow-auto">
         {computedRows.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 p-12 text-center text-xs text-muted-foreground">
             <p>Здесь будут товары вашего магазина с настраиваемыми формулами.</p>
@@ -2485,7 +2518,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
                 scaleStats={scaleStats}
                 onUpdateRow={updateRow}
                 onUpdateRowValue={updateRowValue}
-                onRemoveRow={removeRow}
+                onRemoveRow={setRemoveId}
                 onDuplicateRow={duplicateRow}
                 onResetBindings={resetBindings}
                 onOpenPicker={openPicker}
@@ -2516,7 +2549,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
                 ячейку `#`. Остальные identity-cells в totals — пустые. */}
             {(() => {
               const firstIdentity = visibleColumns.find((c) => c.type === 'identity');
-              const totalsLabel = `Итого по ${totals.rowsCount} товарам`;
+              const totalsLabel = `Итого · товаров ${totals.rowsCount}`;
               return (
                 <div className="sticky bottom-0 z-[35] flex border-t border-border/70 bg-card text-[11px] font-semibold">
                   <BodyCell
@@ -2602,22 +2635,26 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
           <Plus /> 10
         </Button>
         <span className="ml-auto text-[10px] tabular-nums text-muted-foreground">
-          {totals.rowsCount} строк · {visibleColumns.length} колонок
+          Строк · {totals.rowsCount} · Колонок · {visibleColumns.length}
         </span>
       </div>
+
+      <ConfirmPlanRow
+        row={removeId ? config.rows.find(row => row.id === removeId) : undefined}
+        onCancel={() => setRemoveId(null)}
+        onRemove={removeRow}
+      />
 
       {editingColumn && (
         <ColumnEditDialog
           column={editingColumn}
+          creating={!!newColumn}
           pinned={config.pinnedColumns.includes(editingColumn.id)}
-          onClose={() => setEditingCol(null)}
-          onSave={(patch) => updateColumn(editingColumn.id, patch)}
-          onDelete={() => {
-            removeColumn(editingColumn.id);
-            setEditingCol(null);
-          }}
-          onToggleHidden={() => updateColumn(editingColumn.id, { hidden: !editingColumn.hidden })}
-          onTogglePin={() => togglePin(editingColumn.id)}
+          onClose={() => { setEditingCol(null); setNewColumn(null); }}
+          onSave={saveColumn}
+          onDelete={newColumn || (DEFAULT_COL_IDS.has(editingColumn.id) && formulaUsages.get(editingColumn.id)?.length)
+            ? null
+            : () => { handleDeleteColumn(editingColumn.id); setEditingCol(null); }}
           onBulkFill={(value) => bulkFillColumn(editingColumn.id, value)}
           aggPreview={(kind) => {
             if (kind === 'none') return null;
@@ -2635,6 +2672,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
               const n = Number(values[col.id]);
               if (Number.isFinite(n)) nums.push(n);
             }
+            if (kind !== 'count' && nums.length !== computedRows.length) return '—';
             const val = aggregateOf(nums, kind);
             if (kind === 'count') return new Intl.NumberFormat('ru-RU').format(val);
             return applyAffix(formatNumber(val, col, showKopecks, resolveDecimals(col, config.decimals)), col);
@@ -2649,7 +2687,9 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
             <DialogHeader>
               <DialogTitle>Удалить колонку «{deleteWarnCol.label}»?</DialogTitle>
               <DialogDescription>
-                Эта колонка используется в формулах. Удаление нарушит расчёты:
+                {formulaUsages.get(deleteWarnCol.id)?.length
+                  ? 'Удаление этой колонки нарушит расчёты в следующих формулах.'
+                  : 'Значения этой колонки больше не будут доступны в расчёте.'}
               </DialogDescription>
             </DialogHeader>
             <ul className="space-y-1 pl-1 text-sm">
@@ -2673,7 +2713,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
                   setDeleteWarnCol(null);
                 }}
               >
-                Удалить всё равно
+                Удалить колонку
               </Button>
             </DialogFooter>
           </DialogContent>
@@ -2690,7 +2730,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
         onOpenOzon={() => setImportDialogOpen(true)}
       />
 
-      <OzonImportFromAnalyticsDialog
+      {importDialogOpen && <OzonImportFromAnalyticsDialog
         open={importDialogOpen}
         onClose={() => setImportDialogOpen(false)}
         onImport={runOzonImport}
@@ -2706,7 +2746,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
               }
             : undefined
         }
-      />
+      />}
 
       {/* Единая модалка привязки ячейки (lifted из ячеек ради перформанса —
           ячейки больше не подписываются на стор сами). */}
@@ -2726,7 +2766,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
               fieldLabel={col.label}
               binding={binding}
               money={isMoneyCol(col)}
-              currentManualValue={Number(row.values[col.id] ?? 0)}
+              currentManualValue={typeof row.values[col.id] === 'number' ? Number(row.values[col.id]) : undefined}
               onSave={(b) => {
                 updateRowBinding(row.id, col.id, b);
                 setPickerCell(null);
@@ -2881,7 +2921,7 @@ function MyStoreNumberCell({
   onCommit,
   onOpenPicker,
 }: {
-  manualValue: number;
+  manualValue: number | null;
   isLinked: boolean;
   resolvedValue: number | null | undefined;
   money: boolean;
@@ -2909,7 +2949,7 @@ function MyStoreNumberCell({
   // виртуализации во время редактирования) — чтобы не потерять ввод.
   useEffect(
     () => () => {
-      if (draftRef.current !== null) onCommitRef.current(parseCellInput(draftRef.current));
+      if (draftRef.current?.trim()) onCommitRef.current(parseCellInput(draftRef.current));
     },
     [],
   );
@@ -2919,7 +2959,7 @@ function MyStoreNumberCell({
     ? linkUnavailable
       ? '—'
       : formatCellValue(resolvedValue as number, money, showKopecks, decimals)
-    : formatCellValue(manualValue, money, showKopecks, decimals);
+    : manualValue === null ? '—' : formatCellValue(manualValue, money, showKopecks, decimals);
   const alignCls = align === 'left' ? 'text-left' : align === 'center' ? 'text-center' : 'text-right';
   // Цвет шкалы не применяем, когда показываем '—' (источник недоступен) — там амбер.
   const inlineColor = textColor && !linkUnavailable && draft === null ? textColor : undefined;
@@ -2951,13 +2991,16 @@ function MyStoreNumberCell({
         value={draft !== null ? draft : display}
         style={inlineColor ? { color: inlineColor } : undefined}
         onClick={isLinked ? onOpenPicker : undefined}
-        onFocus={isLinked ? undefined : () => setDraft(String(manualValue))}
+        onFocus={isLinked ? undefined : () => setDraft(manualValue === null ? '' : String(manualValue))}
         onChange={isLinked ? undefined : (e) => setDraft(e.target.value)}
         onBlur={
           isLinked
             ? undefined
             : () => {
-                if (draftRef.current !== null) onCommit(parseCellInput(draftRef.current));
+                if (draftRef.current !== null && (manualValue !== null || draftRef.current.trim())) {
+                  onCommit(parseCellInput(draftRef.current));
+                }
+                draftRef.current = null;
                 setDraft(null);
               }
         }
@@ -2967,6 +3010,7 @@ function MyStoreNumberCell({
             : (e) => {
                 if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur();
                 else if (e.key === 'Escape') {
+                  draftRef.current = null;
                   setDraft(null);
                   (e.currentTarget as HTMLInputElement).blur();
                 }
@@ -3302,12 +3346,12 @@ const MyStoreRow = memo(function MyStoreRow({
           // всегда из формулы — колоночной или per-cell override).
           const cellFormula = isFormulaCol || isCellFormulaValue(rawVal);
           const computed = values[col.id];
-          const isErr = computed === '#CYCLE' || computed === '#ERR';
+          const isErr = computed === '#CYCLE' || computed === '#ERR' || computed === UNKNOWN_VALUE;
           let displayText: string;
           if (isIdentity) {
             displayText = col.id === IDENTITY_ARTICLE_ID ? row.article : row.name;
           } else if (isErr) {
-            displayText = String(computed);
+            displayText = computed === UNKNOWN_VALUE ? '—' : String(computed);
           } else if (col.type === 'text') {
             displayText = typeof computed === 'string' ? computed : String(computed ?? '');
           } else {
@@ -3387,7 +3431,7 @@ const MyStoreRow = memo(function MyStoreRow({
 
         const raw = values[col.id];
         if (col.type === 'formula') {
-          const isErr = raw === '#CYCLE' || raw === '#ERR';
+          const isErr = raw === '#CYCLE' || raw === '#ERR' || raw === UNKNOWN_VALUE;
           const num = Number(raw);
           const scaleColor = !isErr && col.scale ? scaleTextColor(num, col.scale, colStat) : undefined;
           const positive = !scaleColor && col.positive && num > 0;
@@ -3402,7 +3446,7 @@ const MyStoreRow = memo(function MyStoreRow({
             >
               {isErr ? (
                 <span className="truncate text-amber-600 dark:text-amber-400" title={String(raw)}>
-                  {String(raw)}
+                  {raw === UNKNOWN_VALUE ? '—' : String(raw)}
                 </span>
               ) : (
                 <span
@@ -3423,7 +3467,7 @@ const MyStoreRow = memo(function MyStoreRow({
         // ── Обычный режим: ячейка с per-cell формулой (`=…`) → read-only computed
         //    + бейдж fx. Правка формулы доступна только в Excel-режиме. ──
         if (isCellFormulaValue(row.values[col.id])) {
-          const isErr = raw === '#CYCLE' || raw === '#ERR';
+          const isErr = raw === '#CYCLE' || raw === '#ERR' || raw === UNKNOWN_VALUE;
           const num = Number(raw);
           const scaleColor =
             !isErr && col.type !== 'text' && col.scale
@@ -3432,7 +3476,7 @@ const MyStoreRow = memo(function MyStoreRow({
           const positive = !scaleColor && col.positive && num > 0;
           const negative = !scaleColor && col.positive && num < 0;
           const display = isErr
-            ? String(raw)
+            ? raw === UNKNOWN_VALUE ? '—' : String(raw)
             : col.type === 'text'
               ? typeof raw === 'string'
                 ? raw
@@ -3500,7 +3544,7 @@ const MyStoreRow = memo(function MyStoreRow({
         return (
           <BodyCell key={col.id} width={w} {...stickyProps} className={cn('group/cell relative p-0.5', fillCls, accentCellCls)} accentStyle={outlineStyle}>
             <MyStoreNumberCell
-              manualValue={Number.isFinite(manualNum) ? manualNum : 0}
+              manualValue={raw === UNKNOWN_VALUE ? null : Number.isFinite(manualNum) ? manualNum : 0}
               isLinked={linked}
               resolvedValue={linked ? (boundForRow?.[col.id] ?? null) : undefined}
               money={isMoneyCol(col)}
@@ -4036,28 +4080,20 @@ function parseNullableNum(s: string): number | null {
 }
 
 function ColumnEditDialog({
-  column,
-  pinned,
-  onClose,
-  onSave,
-  onDelete,
-  onToggleHidden,
-  onTogglePin,
-  onBulkFill,
-  aggPreview,
+  column, creating, pinned, onClose, onSave, onDelete, onBulkFill, aggPreview,
 }: {
   column: Column;
+  creating: boolean;
   pinned: boolean;
   onClose: () => void;
-  onSave: (patch: Partial<Column>) => void;
-  onDelete: () => void;
-  onToggleHidden: () => void;
-  onTogglePin: () => void;
+  onSave: (column: Column, pinned: boolean) => void;
+  onDelete: (() => void) | null;
   onBulkFill: (value: number | string) => { applied: number; skipped: number };
   /** Живой предпросмотр итога по текущим данным (считает родитель). */
   aggPreview?: (agg: AggregateKind) => string | null;
 }) {
   const [draft, setDraft] = useState<Column>({ ...column });
+  const [pin, setPin] = useState(pinned);
   const [bulkDraft, setBulkDraft] = useState('');
   const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
   const isFormula = draft.type === 'formula';
@@ -4066,7 +4102,7 @@ function ColumnEditDialog({
   const isNumeric = !isIdentity && !isText; // number/money/percent/formula
   const showNumbersTab = isNumeric;
   const showTotalsTab = !isIdentity;
-  const showDataTab = !isIdentity;
+  const showDataTab = !isIdentity && !creating;
 
   function patch(p: Partial<Column>) {
     setDraft((d) => ({ ...d, ...p }));
@@ -4113,14 +4149,14 @@ function ColumnEditDialog({
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>Колонка «{column.label}»</DialogTitle>
+      <DialogContent className="grid-cols-1 max-h-[94dvh] w-[min(96vw,520px)] overflow-y-auto p-3 sm:p-5">
+        <DialogHeader className="pr-6">
+          <DialogTitle className="break-words">{creating ? 'Новая колонка' : `Колонка «${column.label}»`}</DialogTitle>
           <DialogDescription>Вид, формат чисел, цветовые шкалы и итоги.</DialogDescription>
         </DialogHeader>
 
         <Tabs defaultValue="main" className="min-w-0">
-          <TabsList className="grid w-full grid-flow-col auto-cols-fr">
+          <TabsList className="flex h-auto w-full flex-wrap">
             <TabsTrigger value="main">Основное</TabsTrigger>
             <TabsTrigger value="view">Вид</TabsTrigger>
             {showNumbersTab && <TabsTrigger value="num">Числа</TabsTrigger>}
@@ -4226,10 +4262,10 @@ function ColumnEditDialog({
               onChange={(v) => patch({ headerBold: v })}
             />
             <ToggleRow
-              label="Закрепить слева (sticky)"
-              hint="Колонка не скроллится по горизонтали."
-              checked={pinned}
-              onChange={() => onTogglePin()}
+              label="Закрепить слева"
+              hint="При прокрутке таблицы колонка останется на месте."
+              checked={pin}
+              onChange={setPin}
             />
           </TabsContent>
 
@@ -4427,11 +4463,13 @@ function ColumnEditDialog({
 
         <DialogFooter className="flex items-center justify-between gap-2 sm:justify-between">
           <div className="flex items-center gap-2">
-            <Button variant="ghost" size="sm" onClick={onToggleHidden}>
-              {column.hidden ? <Eye /> : <EyeOff />}
-              {column.hidden ? 'Показать' : 'Скрыть'}
-            </Button>
-            {!isIdentity && (
+            {!creating && (
+              <Button variant="ghost" size="sm" onClick={() => patch({ hidden: !draft.hidden })}>
+                {draft.hidden ? <Eye /> : <EyeOff />}
+                {draft.hidden ? 'Показать' : 'Скрыть'}
+              </Button>
+            )}
+            {!isIdentity && onDelete && (
               <Button variant="ghost" size="sm" className="text-red-600 hover:text-red-700" onClick={onDelete}>
                 <Trash2 /> Удалить
               </Button>
@@ -4443,8 +4481,9 @@ function ColumnEditDialog({
             </Button>
             <Button
               size="sm"
+              disabled={!draft.label.trim()}
               onClick={() => {
-                onSave(draft);
+                onSave({ ...draft, label: draft.label.trim() }, pin);
                 onClose();
               }}
             >
@@ -4474,7 +4513,7 @@ export const UnitMyStoreTableBlock: BlockDef = {
   icon: Store,
   defaultSize: { w: 12, h: 10 },
   minSize: { w: 6, h: 5 },
-  minContentSize: { w: 480, h: 240 },
+  minContentSize: { w: 280, h: 240 },
   pages: ['unit-economics-my-store'],
   configSchema: ConfigSchema,
   defaultConfig: () => {

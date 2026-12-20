@@ -14,6 +14,8 @@ export type OzonImportRow = {
   name: string;
   status: string | null;
   visibility: string | null;
+  hasMarketplaceStock?: boolean;
+  hasOwnStock?: boolean;
   stockMarketplace: number;
   stockOwn: number;
   /** Действующая цена в рублях. Если есть «Новая цена (со скидкой)» — берём её,
@@ -40,7 +42,8 @@ export type OzonImportRow = {
 };
 
 export type OzonImportResult = {
-  rows: OzonImportRow[];
+  /** Только строки с ключом для повторного импорта. totalRows учитывает и пропуски. */
+  rows: Array<OzonImportRow & { article: string }>;
   totalRows: number;
   warnings: string[];
   recognizedColumns: Record<string, string>; // logicalKey -> sheetHeader
@@ -250,7 +253,7 @@ export function parseOzonPriceTemplate(buffer: ArrayBuffer): OzonImportResult {
   const { columnIndex, recognized, unrecognized } = buildColumnIndex(headers);
 
   if (columnIndex.article === undefined) {
-    warnings.push('Не найдена колонка «Артикул». Импорт продолжен по другим полям.');
+    warnings.push('Для импорта нужна колонка «Артикул».');
   }
   if (columnIndex.name === undefined) {
     warnings.push('Не найдена колонка «Название товара».');
@@ -279,7 +282,13 @@ export function parseOzonPriceTemplate(buffer: ArrayBuffer): OzonImportResult {
       return true;
     });
 
-  const out: OzonImportRow[] = dataRows.map((row) => {
+  // В unit_products уникален артикул, а строки с NULL дублировались бы при каждой загрузке.
+  const keyedRows = columnIndex.article === undefined
+    ? []
+    : dataRows.filter(row => parseString(row[columnIndex.article]).length > 0);
+  const skipped = dataRows.length - keyedRows.length;
+  if (skipped) warnings.unshift(`Пропущено строк без артикула — ${skipped}.`);
+  const out = keyedRows.map((row) => {
     const get = (key: string): unknown => {
       const idx = columnIndex[key];
       return idx === undefined ? null : row[idx];
@@ -295,12 +304,14 @@ export function parseOzonPriceTemplate(buffer: ArrayBuffer): OzonImportResult {
     const fbsPctRaw = parseNumber(get('fbsCommissionPct'));
     const acqPctRaw = parseNumber(get('acquiringPct'));
     return {
-      article: parseString(get('article')) || null,
+      article: parseString(get('article')),
       sku: parseString(get('sku')) || null,
       barcode: parseString(get('barcode')) || null,
       name: parseString(get('name')),
       status: parseString(get('status')) || null,
       visibility: parseString(get('visibility')) || null,
+      hasMarketplaceStock: /^\d+$/.test(parseString(get('stockMarketplace')).replace(/\s/g, '')),
+      hasOwnStock: /^\d+$/.test(parseString(get('stockOwn')).replace(/\s/g, '')),
       stockMarketplace: Math.round(parseNumber(get('stockMarketplace'))),
       stockOwn: Math.round(parseNumber(get('stockOwn'))),
       price: parseNumber(get('price')),
@@ -319,7 +330,7 @@ export function parseOzonPriceTemplate(buffer: ArrayBuffer): OzonImportResult {
 
   return {
     rows: out,
-    totalRows: out.length,
+    totalRows: dataRows.length,
     warnings,
     recognizedColumns: recognized,
     unrecognizedColumns: unrecognized,

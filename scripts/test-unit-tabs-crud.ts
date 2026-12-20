@@ -5,6 +5,7 @@
 //   - Replicated merge-and-sort логика
 // Запуск: pnpm tsx scripts/test-unit-tabs-crud.ts
 
+import { createTabInput, updateTabInput, checkTabTarget } from '../src/lib/unit-economics/tab-input';
 import { DEFAULT_UNIT_TABS } from '../src/lib/db/schema/unit-economics-tabs';
 
 let passed = 0;
@@ -102,6 +103,17 @@ console.log('\n=== delete with active fallback ===');
   // Удаление НЕ активной
   const r2 = deleteWithFallback(tabs, '3', '1');
   ok('удалена не активная → active не меняется', r2.nextActive === '1');
+}
+
+{
+  const valid = createTabInput.safeParse({ label: '  copy  ', cloneFromPageKey: 'unit-economics-my-store' });
+  ok('valid source, normalized label', valid.success && valid.data.label === 'copy');
+  ok('invalid source blocked', !createTabInput.safeParse({ label: 'test', cloneFromPageKey: 'dashboard' }).success);
+  ok('invalid rename rejected', !updateTabInput.safeParse({ label: 17 }).success && !updateTabInput.safeParse({ label: '  ' }).success);
+  ok('explicit restore', updateTabInput.safeParse({ restore: true }).success);
+  const id = '22222222-2222-4222-8222-222222222222';
+  ok('workspace drift blocked', checkTabTarget('a', 'a', id) && !checkTabTarget('b', 'a', id));
+  ok('malformed id blocked', !checkTabTarget('a', 'a', 'test'));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -37,6 +37,15 @@ export function snapTo(value: number, step: number = MINDMAP_SNAP): number {
 
 type NodeSize = { w: number; h: number };
 
+/** The preview registry sizes the body. Account for the toolbar and border before snapping. */
+export function mapNodeFrame(body: NodeSize): NodeSize {
+  return { w: body.w, h: body.h + 36 };
+}
+
+export function mapPublisherSize(min?: NodeSize | null) {
+  return { width: Math.max(300, min?.w ?? 0), height: Math.max(200, min?.h ?? 0) };
+}
+
 /**
  * Компактная раскладка узлов рядами около (0,0). Детерминированно, без
  * зависимостей. Порядок сохраняет грубую раскладку грида (сорт по y,x).

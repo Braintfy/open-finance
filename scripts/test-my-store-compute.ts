@@ -4,7 +4,7 @@
 // работает и пробрасывает зависимости. Запуск: pnpm tsx scripts/test-my-store-compute.ts
 
 import {
-  computeRowValues,
+  computeRowValues, storeForecastTotals, UNKNOWN_VALUE,
   isCellFormulaValue,
   type MyStoreComputeColumn,
 } from '../src/lib/unit-economics/my-store-compute';
@@ -98,6 +98,27 @@ console.log('=== обычное значение НЕ-формульной ко�
   const row = { values: { tsenakg: 7500000, cost: 333 }, bindings: {} };
   const r = computeRowValues(row, columns, 0, 6, formulasMap, undefined);
   ok('cost = 333 (literal)', approx(Number(r.cost), 333), r.cost);
+}
+
+{
+  const model: MyStoreComputeColumn[] = [
+    { id: 'cost', type: 'money' }, { id: 'priceRetail', type: 'money' }, { id: 'ozonRevenueRub', type: 'money' },
+    { id: 'marginRetail', type: 'formula' }, { id: 'profitMonth', type: 'formula' }, { id: 'revenueMonth', type: 'formula' },
+  ];
+  const formulas = { marginRetail: '=priceRetail-cost', profitMonth: '=marginRetail*2', revenueMonth: '=priceRetail*2' };
+  const compute = (values: Record<string, number | string>, bindings = {}) =>
+    computeRowValues({ values, bindings }, model, 0, 6, formulas, undefined);
+  const incomplete = compute({ priceRetail: 40 });
+  const first = compute({ priceRetail: 10, cost: 0 });
+  const second = compute({ priceRetail: 25, cost: 30 });
+  ok('manual zero and negative margin survive', first.profitMonth === 20 && second.profitMonth === -10);
+  ok('missing cost propagates', incomplete.marginRetail === UNKNOWN_VALUE && incomplete.profitMonth === UNKNOWN_VALUE);
+  ok('imported missing propagates via formulas', compute({ priceRetail: '=ozonRevenueRub', ozonRevenueRub: UNKNOWN_VALUE, cost: 4 }).profitMonth === UNKNOWN_VALUE);
+  ok('missing live binding hides older values', compute({ priceRetail: 20, cost: 1 }, { cost: { mode: 'block_ref' } }).profitMonth === UNKNOWN_VALUE);
+  const totals = storeForecastTotals([{ values: first }, { values: second }]);
+  ok('stable plan totals', totals.totalProfit === 10 && totals.totalRevenue === 70 && totals.avgMargin === 2.5);
+  ok('incomplete totals unavailable', storeForecastTotals([{ values: first }, { values: incomplete }]).totalProfit === null);
+  ok('empty rows unavailable', storeForecastTotals([]).totalRevenue === null && totals.stockTotal === null);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

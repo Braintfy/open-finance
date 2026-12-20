@@ -71,11 +71,11 @@ export function MultiMetricPreview({
     <Frame>
       <div className={`grid h-full ${cols} gap-1.5`}>
         {shown.map((it, i) => (
-          <div key={i} className="min-w-0 rounded-md bg-slate-50 px-2 py-1.5">
-            <div className="truncate text-[9px] font-semibold uppercase tracking-wide text-slate-400">
+          <div key={i} className="min-w-0 rounded-md bg-muted px-2 py-1.5">
+            <div className="truncate text-[9px] font-semibold uppercase tracking-wide text-muted-foreground">
               {it.label}
             </div>
-            <div className="truncate text-base font-semibold tabular-nums text-slate-800">
+            <div className="truncate text-base font-semibold tabular-nums text-foreground">
               {fmt(it.value, it.format)}
             </div>
           </div>
@@ -98,10 +98,10 @@ export function MiniTablePreview({
   const cols = columns.slice(0, 4);
   return (
     <Frame>
-      <div className="flex h-full flex-col overflow-hidden rounded-md border border-slate-100">
-        <div className="flex gap-2 border-b border-slate-100 bg-slate-50 px-2 py-1">
+      <div className="flex h-full flex-col overflow-hidden rounded-md border border-border">
+        <div className="flex gap-2 border-b border-border bg-muted px-2 py-1">
           {cols.map((c, i) => (
-            <div key={i} className="flex-1 truncate text-[9px] font-semibold uppercase tracking-wide text-slate-400">
+            <div key={i} className="flex-1 truncate text-[9px] font-semibold uppercase tracking-wide text-muted-foreground">
               {c}
             </div>
           ))}
@@ -110,7 +110,7 @@ export function MiniTablePreview({
           {rows.slice(0, 4).map((r, ri) => (
             <div key={ri} className="flex gap-2 border-b border-slate-50 px-2 py-1 last:border-0">
               {r.slice(0, cols.length).map((cell, ci) => (
-                <div key={ci} className="flex-1 truncate text-[11px] text-slate-700">
+                <div key={ci} className="flex-1 truncate text-[11px] text-foreground">
                   {cell}
                 </div>
               ))}
@@ -118,7 +118,7 @@ export function MiniTablePreview({
           ))}
         </div>
         {footer && (
-          <div className="border-t border-slate-100 bg-slate-50/70 px-2 py-1 text-center text-[10px] text-slate-500">
+          <div className="border-t border-border bg-muted/70 px-2 py-1 text-center text-[10px] text-muted-foreground">
             {footer}
           </div>
         )}
@@ -146,12 +146,12 @@ export function ListSummaryPreview({
       <div className="flex h-full flex-col">
         <div className="flex items-baseline gap-1.5">
           {Icon && <Icon className="h-3.5 w-3.5 shrink-0" style={accentColor ? { color: accentColor } : undefined} />}
-          <span className="text-xl font-semibold tabular-nums text-slate-800">{count ?? '—'}</span>
-          <span className="truncate text-[10px] font-medium uppercase tracking-wide text-slate-400">{countLabel}</span>
+          <span className="text-xl font-semibold tabular-nums text-foreground">{count ?? '—'}</span>
+          <span className="truncate text-[10px] font-medium uppercase tracking-wide text-muted-foreground">{countLabel}</span>
         </div>
         <div className="mt-1 min-h-0 flex-1 space-y-0.5 overflow-hidden">
           {items.slice(0, 3).map((it, i) => (
-            <div key={i} className="truncate rounded bg-slate-50 px-1.5 py-0.5 text-[11px] text-slate-600">
+            <div key={i} className="truncate rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
               {it}
             </div>
           ))}
@@ -177,7 +177,7 @@ export function StatusPreview({
 }) {
   const tone =
     ok === null
-      ? 'bg-slate-100 text-slate-600'
+      ? 'bg-muted text-muted-foreground'
       : ok
         ? 'bg-emerald-100 text-emerald-700'
         : 'bg-amber-100 text-amber-700';
@@ -186,7 +186,7 @@ export function StatusPreview({
       <div className="flex h-full flex-col items-start justify-center gap-1.5">
         <div className="flex items-center gap-1.5">
           <Icon className="h-4 w-4 shrink-0" style={accentColor ? { color: accentColor } : undefined} />
-          <span className="truncate text-xs font-semibold text-slate-800">{title}</span>
+          <span className="truncate text-xs font-semibold text-foreground">{title}</span>
         </div>
         <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${tone}`}>
           {ok === null ? null : ok ? <CheckCircle2 className="h-3 w-3" /> : <AlertTriangle className="h-3 w-3" />}
@@ -213,8 +213,8 @@ export function IconTitlePreview({
     <Frame>
       <div className="flex h-full flex-col items-start justify-center gap-1">
         <Icon className="h-5 w-5 shrink-0" style={accentColor ? { color: accentColor } : undefined} />
-        <span className="truncate text-sm font-semibold text-slate-800">{title}</span>
-        {subtitle && <span className="line-clamp-2 text-[11px] text-slate-500">{subtitle}</span>}
+        <span className="truncate text-sm font-semibold text-foreground">{title}</span>
+        {subtitle && <span className="line-clamp-2 text-[11px] text-muted-foreground">{subtitle}</span>}
       </div>
     </Frame>
   );
@@ -239,14 +239,14 @@ export function TextExcerptPreview({
       <div className="flex h-full flex-col">
         <div className="flex items-center gap-1.5">
           {Icon && <Icon className="h-3.5 w-3.5 shrink-0" style={accentColor ? { color: accentColor } : undefined} />}
-          <span className="truncate text-xs font-semibold text-slate-800">{title}</span>
+          <span className="truncate text-xs font-semibold text-foreground">{title}</span>
         </div>
-        {excerpt && <p className="mt-1 line-clamp-2 text-[11px] text-slate-500">{excerpt}</p>}
+        {excerpt && <p className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">{excerpt}</p>}
         {stats && stats.length > 0 && (
-          <div className="mt-auto flex flex-wrap gap-x-3 gap-y-0.5 pt-1 text-[10px] text-slate-400">
+          <div className="mt-auto flex flex-wrap gap-x-3 gap-y-0.5 pt-1 text-[10px] text-muted-foreground">
             {stats.map((s, i) => (
               <span key={i} className="tabular-nums">
-                <span className="font-semibold text-slate-600">{s.value}</span> {s.label}
+                <span className="font-semibold text-muted-foreground">{s.value}</span> {s.label}
               </span>
             ))}
           </div>

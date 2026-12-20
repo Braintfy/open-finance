@@ -1,7 +1,7 @@
 // PURPOSE: /cashflow — Block-Grid обёртка с действиями страницы (добавить, импорт)
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Plus, Upload } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -25,12 +25,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { BlockGrid } from '@/components/blocks/block-grid';
-import {
-  CashflowDataProvider,
-  type CashflowSummary,
-  type CashflowCategory,
-  type CashflowTx,
-} from '@/lib/blocks/catalog/cashflow-data';
+import { emitCashflowChanged } from '@/lib/blocks/use-cashflow-revision';
 import { TransactionDialog } from '@/lib/blocks/catalog/transaction-dialog';
 import { DrillDownProvider } from '@/lib/blocks/drill-down';
 import type { BlockInstance } from '@/lib/blocks/types';
@@ -38,37 +33,37 @@ import { formatRubles, formatDate } from '@/lib/utils';
 
 export function CashflowClient({
   tenantId,
+  openAdd,
   workspaceId,
   initialBlocks,
-  summary,
-  topIncome,
-  topExpense,
-  initialTransactions,
 }: {
   tenantId: string;
+  openAdd: boolean;
   /** Активный кабинет — ключ ремоунта грида при переключении. */
   workspaceId?: string;
   initialBlocks: BlockInstance[];
-  summary: CashflowSummary;
-  topIncome: CashflowCategory[];
-  topExpense: CashflowCategory[];
-  initialTransactions: CashflowTx[];
 }) {
   const router = useRouter();
   const [showAdd, setShowAdd] = useState(false);
   const [showImport, setShowImport] = useState(false);
 
+  useEffect(() => {
+    if (!openAdd) return;
+    setShowAdd(true);
+    router.replace('/app/cashflow', { scroll: false });
+  }, [openAdd, router]);
+
   return (
     <DrillDownProvider>
       <div className="mx-auto max-w-[1400px] space-y-3">
-        <div className="flex items-center justify-between gap-4 border-b border-border/60 pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 pb-3">
           <div className="min-w-0">
             <h1 className="truncate text-lg font-semibold tracking-tight">Денежный поток</h1>
             <p className="text-xs text-muted-foreground">
-              Доходы и расходы — все блоки наследуют единый период страницы и источник
+              Поступления и списания по операциям. Продажи Ozon учитываются в аналитике.
             </p>
           </div>
-          <div className="flex shrink-0 gap-1.5">
+          <div className="flex flex-wrap gap-1.5">
             <SectionAiButton pageKey="cashflow" pageLabel="Финансы" />
             <Button variant="outline" size="sm" onClick={() => setShowImport(true)}>
               <Upload /> Импорт
@@ -90,21 +85,8 @@ export function CashflowClient({
           initialBlocks={initialBlocks}
           periodPanel="always"
           showSourceFilter
-          periodPanelDescription="Период и источник — наследуются всеми KPI и графиками"
-        >
-          {(grid) => (
-            <CashflowDataProvider
-              value={{
-                summary,
-                topIncome,
-                topExpense,
-                transactions: initialTransactions,
-              }}
-            >
-              {grid}
-            </CashflowDataProvider>
-          )}
-        </BlockGrid>
+          periodPanelDescription="Период и источник по умолчанию для блоков"
+        />
 
         <TransactionDialog
           open={showAdd}
@@ -112,6 +94,7 @@ export function CashflowClient({
           onClose={() => setShowAdd(false)}
           onSaved={() => {
             setShowAdd(false);
+            emitCashflowChanged();
             router.refresh();
           }}
         />
@@ -121,6 +104,7 @@ export function CashflowClient({
           onClose={() => setShowImport(false)}
           onDone={() => {
             setShowImport(false);
+            emitCashflowChanged();
             router.refresh();
           }}
         />

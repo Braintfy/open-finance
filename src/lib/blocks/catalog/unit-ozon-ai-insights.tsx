@@ -1,6 +1,8 @@
 // PURPOSE: Local Ozon observations, an opt-in AI analysis and shop-specific report history.
 'use client';
 
+import { selectOzonShop } from '@/lib/marketplaces/ozon/shop-selection';
+
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Sparkles, RefreshCw, ChevronDown, ChevronRight, BarChart3, ListChecks, History } from 'lucide-react';
 import { Card } from '@/components/ui/card';
@@ -11,6 +13,7 @@ import { useOzonSyncListener } from '@/lib/blocks/use-ozon-sync-listener';
 import { usePagePeriod } from '@/lib/blocks/page-period-context';
 import { ozonPeriodOverride, ozonPeriodPatch, OZON_MAX_PERIOD_DAYS } from '@/lib/blocks/analytics-period';
 import { useReportBlockLoading } from '@/components/blocks/use-block-loading';
+import { useMarketplaceAccounts } from '@/lib/marketplaces/use-accounts';
 import { OzonAccountSelector } from '@/components/marketplaces/ozon-account-selector';
 import { useBlockValuePublisher, formatPeriodKey } from '@/lib/blocks/values';
 import { useBlockPeriod } from '@/lib/blocks/use-block-period';
@@ -118,9 +121,10 @@ function RenderOzonAiInsights({ instance, onConfigChange }: BlockRenderProps) {
   });
   const range = resolveOzonPeriod(period.preset, period.customFrom, period.customTo);
   const { scope } = usePagePeriod();
-  const accountId = config.accountId;
+  const shops = useMarketplaceAccounts({ marketplace: 'ozon' });
+  const accountId = shops.error ? null : selectOzonShop(shops.accounts, config.accountId)?.id;
   const [loaded, setLoaded] = useState(false);
-  useReportBlockLoading(!!accountId && !loaded);
+  useReportBlockLoading(shops.loading || (!!accountId && !loaded));
   return (
     <Card className="h-full min-w-0 space-y-2 overflow-y-auto p-3 text-xs [overflow-wrap:anywhere]">
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -139,8 +143,10 @@ function RenderOzonAiInsights({ instance, onConfigChange }: BlockRenderProps) {
           </Button>
         )}
       </div>
-      {!ready ? (
-        <p role="status">Загружаем период…</p>
+      {!ready || shops.loading ? (
+        <p role="status">Загружаем магазин и период…</p>
+      ) : shops.error ? (
+        <p role="status">Список магазинов недоступен. <button type="button" className="underline" onClick={() => void shops.reload()}>Повторить</button></p>
       ) : !accountId ? (
         <p>Выберите магазин Ozon в настройках блока.</p>
       ) : (

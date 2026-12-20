@@ -2,6 +2,7 @@
 // GET    ?kind=&status=&from=&to=&search=   → лента + «закуплено за период»
 // GET    ?id=<uuid>                         → документ со строками
 // GET    ?suppliers=1                       → автокомплит поставщиков
+// GET    ?inventoryDate=&place=&itemId=...  → остатки на дату пересчёта
 // POST   {…, post:true}                     → создать черновик (и сразу провести)
 // POST   {id, action:'post'|'void'}         → провести / сторнировать
 // PATCH  ?id=<uuid>                         → переписать черновик
@@ -14,13 +15,18 @@
 //     это делает StockError, роут его только транслирует.
 
 import { NextResponse, type NextRequest } from 'next/server';
+import { isIsoDate } from '@/lib/metrics/period';
 import { z } from 'zod';
 import { requireTenantRoute } from '@/lib/auth/guards';
+import { reconcileAfterStockChange } from '@/lib/stock/ozon-sync';
+import { requireStockWrite } from '@/lib/stock/access';
 import { getStockDoc, listStockDocs, listSuppliers } from '@/lib/stock/queries';
 import {
+  createAndPostDoc,
   createDraftDoc,
   deleteDraftDoc,
   postDoc,
+  previewInventory,
   updateDraftDoc,
   voidDoc,
   type DocPayload,
@@ -39,22 +45,22 @@ const KindSchema = z.enum([
   'sale',
 ]);
 const StatusSchema = z.enum(['draft', 'posted', 'void']);
-const DateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'ожидается дата YYYY-MM-DD');
+const DateSchema = z.string().refine(isIsoDate, 'Укажите существующую календарную дату');
 
 const LineSchema = z.object({
   itemId: z.string().uuid(),
   direction: z.enum(['in', 'out']).optional(),
-  qty: z.number().int().min(1),
-  unitPriceKopecks: z.number().int().min(0).optional(),
+  qty: z.number().int().min(1).max(1_000_000),
+  unitPriceKopecks: z.number().int().min(0).max(2_000_000_000).optional(),
   vatRateBp: z.number().int().min(0).max(10000).optional(),
   batchNumber: z.string().max(64).nullable().optional(),
   expiresAt: DateSchema.nullable().optional(),
   isEstimated: z.boolean().optional(),
   /** adjust — факт пересчёта; accept — сколько принято маркетплейсом. */
-  countedQty: z.number().int().nullable().optional(),
+  countedQty: z.number().int().min(0).max(2_147_483_647).nullable().optional(),
   /** regrade — номер расходной строки, чью стоимость забирает эта приходная. */
-  pairLineNo: z.number().int().min(1).nullable().optional(),
-  comment: z.string().nullable().optional(),
+  pairLineNo: z.number().int().min(1).max(1000).nullable().optional(),
+  comment: z.string().max(4000).nullable().optional(),
 });
 
 const DocSchema = z.object({
@@ -63,22 +69,26 @@ const DocSchema = z.object({
   supplier: z.string().max(200).optional(),
   supplierInn: z.string().max(12).nullable().optional(),
   docNumber: z.string().max(80).nullable().optional(),
-  fromPlaceCode: z.string().max(40).nullable().optional(),
-  toPlaceCode: z.string().max(40).nullable().optional(),
+  fromPlaceCode: z.string().trim().min(1).max(40).nullable().optional(),
+  toPlaceCode: z.string().trim().min(1).max(40).nullable().optional(),
   priceIncludesVat: z.boolean().optional(),
   costBasis: z.enum(['gross', 'net']).optional(),
-  extraCostKopecks: z.number().int().min(0).optional(),
+  extraCostKopecks: z.number().int().min(0).max(2_000_000_000).optional(),
   extraAlloc: z.enum(['by_value', 'by_qty', 'none']).optional(),
   reason: z
     .enum(['expired', 'damaged', 'lost', 'sample', 'mp_shortage', 'recount'])
     .nullable()
     .optional(),
-  source: z.string().max(32).optional(),
-  sourceRef: z.string().max(200).nullable().optional(),
-  comment: z.string().nullable().optional(),
+  source: z.literal('manual').optional(),
+  sourceRef: z.null().optional(),
+  comment: z.string().max(4000).nullable().optional(),
   lines: z.array(LineSchema).min(1).max(1000),
   /** Провести сразу после создания (обычный сценарий «Новая поставка», §5). */
   post: z.boolean().optional(),
+  expiry: z.object({
+    batchId: z.string().uuid(),
+    valueKopecks: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  }).optional(),
 });
 
 const ActionSchema = z.object({
@@ -93,6 +103,16 @@ export async function GET(req: NextRequest) {
     const ctx = { tenantId: t.ctx.tenantId, userId: t.ctx.userId };
     const url = new URL(req.url);
 
+    if (url.searchParams.has('inventoryDate')) {
+      const date = DateSchema.safeParse(url.searchParams.get('inventoryDate'));
+      const place = z.string().trim().min(1).max(40).safeParse(url.searchParams.get('place'));
+      const ids = z.array(z.string().uuid()).min(1).max(50).safeParse(url.searchParams.getAll('itemId'));
+      if (!date.success || !place.success || !ids.success) {
+        return NextResponse.json({ ok: false, error: 'Проверьте дату, место и товары инвентаризации.' }, { status: 400 });
+      }
+      const rows = await previewInventory(ctx, date.data, place.data, ids.data);
+      return NextResponse.json({ ok: true, rows }, { headers: { 'Cache-Control': 'private, no-store' } });
+    }
     if (url.searchParams.get('suppliers') === '1') {
       return NextResponse.json({ ok: true, suppliers: await listSuppliers(ctx) });
     }
@@ -127,7 +147,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const t = await requireTenantRoute();
+    const t = await requireStockWrite();
     if (!t.ok) return t.response;
     const ctx = { tenantId: t.ctx.tenantId, userId: t.ctx.userId };
     const body = await req.json();
@@ -138,7 +158,7 @@ export async function POST(req: NextRequest) {
         action.data.action === 'post'
           ? await postDoc(ctx, action.data.id)
           : await voidDoc(ctx, action.data.id);
-      return NextResponse.json({ ok: true, ...result });
+      return NextResponse.json({ ok: true, ...result, warehouse: await reconcileAfterStockChange(ctx) });
     }
 
     const parsed = DocSchema.safeParse(body);
@@ -149,12 +169,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { post, ...payload } = parsed.data;
-    const created = await createDraftDoc(ctx, payload as DocPayload);
-    if (!post) return NextResponse.json({ ok: true, ...created, status: 'draft' });
-
-    const posted = await postDoc(ctx, created.docId);
-    return NextResponse.json({ ok: true, ...created, status: 'posted', ...posted });
+    const { post, expiry, ...payload } = parsed.data;
+    if (expiry && !post) {
+      return NextResponse.json({ ok: false, error: 'Списание выбранной партии требует проведения.' }, { status: 400 });
+    }
+    if (!post) {
+      const created = await createDraftDoc(ctx, payload);
+      return NextResponse.json({ ok: true, ...created, status: 'draft' });
+    }
+    const posted = await createAndPostDoc(ctx, payload, expiry);
+    return NextResponse.json({ ok: true, status: 'posted', ...posted, warehouse: await reconcileAfterStockChange(ctx) });
   } catch (error) {
     return stockErrorResponse('docs', error);
   }
@@ -162,7 +186,7 @@ export async function POST(req: NextRequest) {
 
 export async function PATCH(req: NextRequest) {
   try {
-    const t = await requireTenantRoute();
+    const t = await requireStockWrite();
     if (!t.ok) return t.response;
     const id = new URL(req.url).searchParams.get('id');
     if (!id) {
@@ -191,7 +215,7 @@ export async function PATCH(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const t = await requireTenantRoute();
+    const t = await requireStockWrite();
     if (!t.ok) return t.response;
     const id = new URL(req.url).searchParams.get('id');
     if (!id) {

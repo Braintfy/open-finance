@@ -8,7 +8,8 @@
 // «осиротевшие» (остались после смены типа money→formula или повторного
 // импорта) и ИГНОРИРУЮТСЯ, иначе они затеняют column-formula.
 
-import { evalRowFormulas } from './store-formula';
+import { evalRowFormulas, UNKNOWN_VALUE } from './store-formula';
+export { UNKNOWN_VALUE } from './store-formula';
 
 /** Структурный минимум колонки, нужный для вычисления значений строки. */
 export interface MyStoreComputeColumn {
@@ -73,7 +74,16 @@ export function computeRowValues(
       manual[col.id] = bound;
       continue;
     }
+    if ((row.bindings[col.id] as { mode?: string } | undefined)?.mode === 'block_ref') {
+      manual[col.id] = UNKNOWN_VALUE;
+      continue;
+    }
     if (raw === undefined || raw === null || raw === '') {
+      // Never turn a missing estimate into a zero cost or free retail sale. Explicit zero is valid.
+      if (col.default === undefined && ['cost', 'priceRetail', 'priceWholesale', 'salesPerMonth'].includes(col.id)) {
+        manual[col.id] = UNKNOWN_VALUE;
+        continue;
+      }
       manual[col.id] = (col.default as number | string | undefined) ?? (col.type === 'text' ? '' : 0);
     } else {
       manual[col.id] = raw;
@@ -84,4 +94,24 @@ export function computeRowValues(
   const merged: Record<string, number | string> = { ...manual };
   for (const [k, v] of Object.entries(computed)) merged[k] = v;
   return merged;
+}
+
+/** Stable published measures are independent of the summary selected in a column's menu. */
+export function storeForecastTotals(rows: { values: Record<string, number | string> }[]) {
+  function total(field: string, average = false): number | null {
+    if (!rows.length) return null;
+    let sum = 0;
+    for (const row of rows) {
+      const raw = row.values[field];
+      if (raw === '' || !Number.isFinite(Number(raw))) return null;
+      sum += Number(raw);
+    }
+    return average ? sum / rows.length : sum;
+  }
+  return {
+    totalRevenue: total('revenueMonth'),
+    totalProfit: total('profitMonth'),
+    avgMargin: total('marginRetail', true),
+    stockTotal: total('stock'),
+  };
 }

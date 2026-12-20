@@ -3,13 +3,12 @@
 // POST {unitProductIds, source}             → переключить cost_source (+writeback)
 // POST {apply:true[, itemIds]}              → прогнать writeback по 'inventory'
 //
-// БЕЗ этого экрана дефолт cost_source='manual' означает, что после всей работы
-// аналитика продолжит показывать старые ручные цифры и рычаг не сработает.
-// Границу с синком Ozon (количества — не наши) держит src/lib/stock/writeback.ts.
+// Источник меняет только плановую цену карточки. Стоимость фактических продаж определяется на их дату.
 
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 import { requireTenantRoute } from '@/lib/auth/guards';
+import { requireStockWrite } from '@/lib/stock/access';
 import {
   applyCostWriteback,
   previewCostWriteback,
@@ -21,11 +20,14 @@ const BodySchema = z.union([
   z.object({
     unitProductIds: z.array(z.string().uuid()).min(1).max(5000),
     source: z.enum(['manual', 'inventory']),
-  }),
+    expected: z.array(z.object({
+      unitProductId: z.string().uuid(), revision: z.string().regex(/^[a-f0-9]{64}$/),
+    }).strict()).min(1).max(5000),
+  }).strict(),
   z.object({
     apply: z.literal(true),
-    itemIds: z.array(z.string().uuid()).max(5000).optional(),
-  }),
+    itemIds: z.array(z.string().uuid()).min(1).max(5000),
+  }).strict(),
 ]);
 
 export async function GET(req: NextRequest) {
@@ -34,7 +36,12 @@ export async function GET(req: NextRequest) {
     if (!t.ok) return t.response;
     const ctx = { tenantId: t.ctx.tenantId, userId: t.ctx.userId };
     const raw = new URL(req.url).searchParams.get('itemIds');
-    const itemIds = raw ? raw.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+    const scope = raw === null ? undefined : z.array(z.string().uuid()).min(1).max(5000)
+      .safeParse(raw.split(',').map((s) => s.trim()));
+    if (scope && !scope.success) {
+      return NextResponse.json({ ok: false, error: 'Проверьте список товаров.' }, { status: 400 });
+    }
+    const itemIds = scope?.data;
 
     const preview = await previewCostWriteback(ctx, { itemIds });
     return NextResponse.json({ ok: true, ...preview });
@@ -45,14 +52,14 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const t = await requireTenantRoute();
+    const t = await requireStockWrite();
     if (!t.ok) return t.response;
     const ctx = { tenantId: t.ctx.tenantId, userId: t.ctx.userId };
 
     const parsed = BodySchema.safeParse(await req.json());
     if (!parsed.success) {
       return NextResponse.json(
-        { ok: false, error: 'Ожидается {unitProductIds, source} или {apply:true}' },
+        { ok: false, error: 'Обновите список и проверьте выбранные карточки.' },
         { status: 400 },
       );
     }

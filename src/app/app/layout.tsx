@@ -7,24 +7,8 @@
 import { Suspense } from 'react';
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
-import {
-  LayoutDashboard,
-  LayoutGrid,
-  Inbox,
-  Wallet,
-  Calendar,
-  Settings,
-  Shield,
-  Cpu,
-  Users,
-  Wrench,
-  Sparkles,
-  Calculator,
-  Store,
-  BarChart3,
-  Warehouse,
-  ArrowRightLeft,
-} from 'lucide-react';
+import { ADMIN_NAV, mainNavigation } from '@/components/hub-navigation';
+import { canTransfer } from '@/lib/product-transfer/queries';
 import { auth } from '@/lib/auth';
 import { LogoutButton } from '@/components/logout-button';
 import { CommandPalette } from '@/components/command-palette';
@@ -40,19 +24,18 @@ import { Skeleton } from '@/components/ui/skeleton';
 
 type Session = NonNullable<Awaited<ReturnType<typeof auth>>>;
 
-type NavItem = {
-  key: string;
-  href: string;
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-  protected?: boolean;
-};
+async function PaletteSlot({ access }: { access: Promise<boolean> }) {
+  return <CommandPalette canTransfer={await access} />;
+}
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
   const session = await auth();
   if (!session) redirect('/login');
 
   const isAdmin = session.globalRole === 'admin' || session.globalRole === 'super_admin';
+  const access = session.tenantId && session.userId
+    ? canTransfer({ tenantId: session.tenantId, userId: session.userId }).catch(() => false)
+    : Promise.resolve(false);
 
   return (
     <div className="flex min-h-screen flex-col bg-muted/30 md:flex-row">
@@ -63,7 +46,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
         </div>
         <nav aria-label="Разделы" className="flex items-center overflow-x-auto whitespace-nowrap md:block md:space-y-0.5 md:overflow-visible md:whitespace-normal [&>*]:shrink-0">
           <Suspense fallback={<SidebarNavSkeleton isAdmin={isAdmin} />}>
-            <SidebarNav session={session} isAdmin={isAdmin} />
+            <SidebarNav access={access} session={session} isAdmin={isAdmin} />
           </Suspense>
         </nav>
       </aside>
@@ -76,7 +59,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
             <span className="hidden truncate text-xs text-muted-foreground sm:inline">
               {session.email}
             </span>
-            <CommandPalette />
+            <Suspense fallback={null}><PaletteSlot access={access} /></Suspense>
           </div>
           <LogoutButton />
         </header>
@@ -113,7 +96,7 @@ async function WorkspaceSwitcherSlot({ session }: { session: Session }) {
 
 // Async-секция навигации: единственное место в оболочке, которое ходит в БД.
 // Завёрнута в <Suspense> → не задерживает отрисовку рамки/хедера/контента.
-async function SidebarNav({ session, isAdmin }: { session: Session; isAdmin: boolean }) {
+async function SidebarNav({ session, isAdmin, access }: { session: Session; isAdmin: boolean; access: Promise<boolean> }) {
   let hidden = new Set<string>();
   let pinnedBoards: Array<{ id: string; name: string }> = [];
 
@@ -138,29 +121,8 @@ async function SidebarNav({ session, isAdmin }: { session: Session; isAdmin: boo
     pinnedBoards = pins ?? [];
   }
 
-  const mainNavAll: NavItem[] = [
-    { key: 'dashboard', href: '/app/dashboard', label: 'Дашборд', icon: LayoutDashboard, protected: true },
-    { key: 'inbox', href: '/app/inbox', label: 'Входящие', icon: Inbox },
-    { key: 'cashflow', href: '/app/cashflow', label: 'Денежный поток', icon: Wallet },
-    { key: 'unit-economics', href: '/app/unit-economics', label: 'Юнит-экономика', icon: Calculator },
-    { key: 'warehouse', href: '/app/warehouse', label: 'Склад', icon: Warehouse },
-    { key: 'marketplaces-ozon', href: '/app/marketplaces/ozon', label: 'Аналитика', icon: BarChart3 },
-    { key: 'product-transfer', href: '/app/marketplaces/transfer', label: 'Перенос товаров', icon: ArrowRightLeft },
-    { key: 'boards', href: '/app/boards', label: 'Мои доски', icon: LayoutGrid },
-    { key: 'marketplace', href: '/app/marketplace', label: 'Маркет блоков', icon: Store },
-    { key: 'deadlines', href: '/app/deadlines', label: 'Дедлайны', icon: Calendar },
-    { key: 'settings', href: '/app/settings', label: 'Настройки', icon: Settings, protected: true },
-  ];
-  const adminNavAll: NavItem[] = [
-    { key: 'admin', href: '/app/admin', label: 'Панель', icon: Shield },
-    { key: 'admin-ai-models', href: '/app/admin/ai/local-models', label: 'AI модели', icon: Cpu },
-    { key: 'admin-ai-prompt', href: '/app/admin/ai/system-prompt', label: 'AI prompt', icon: Sparkles },
-    { key: 'admin-users', href: '/app/admin/users', label: 'Пользователи', icon: Users },
-    { key: 'admin-settings', href: '/app/admin/settings', label: 'Настройки платформы', icon: Wrench },
-  ];
-
-  const mainNav = mainNavAll.filter((i) => i.protected || !hidden.has(i.key));
-  const adminNav = adminNavAll.filter((i) => !hidden.has(i.key));
+  const mainNav = mainNavigation(await access).filter((i) => i.protected || !hidden.has(i.key));
+  const adminNav = ADMIN_NAV.filter((i) => !hidden.has(i.key));
 
   return (
     <>
@@ -177,7 +139,7 @@ async function SidebarNav({ session, isAdmin }: { session: Session; isAdmin: boo
             <span className="truncate">{b.name}</span>
           </Link>
         ))}
-      {isAdmin && (
+      {isAdmin && adminNav.length > 0 && (
         <>
           <div className="px-2 pb-1 pt-4 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
             Админ
@@ -205,7 +167,7 @@ function SidebarNavSkeleton({ isAdmin }: { isAdmin: boolean }) {
           <div className="px-2 pb-1 pt-4">
             <Skeleton className="h-2.5 w-12" />
           </div>
-          {Array.from({ length: 5 }).map((_, i) => (
+          {Array.from({ length: ADMIN_NAV.length }).map((_, i) => (
             <div key={`admin-${i}`} className="flex items-center gap-2 px-2 py-1.5">
               <Skeleton className="h-3.5 w-3.5 rounded" />
               <Skeleton className="h-3 w-20" />
@@ -229,7 +191,6 @@ function NavLink({
   return (
     <Link
       href={href}
-      prefetch={href === '/app/deadlines' ? false : undefined}
       className="flex items-center gap-2 rounded-md px-2 py-1.5 text-[13px] text-foreground/80 transition-colors hover:bg-accent hover:text-foreground"
     >
       <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />

@@ -5,7 +5,7 @@ read_when: Seller, Performance and analytics pipelines
 owns: ["src/lib/marketplaces/**","src/components/marketplaces/**","src/app/api/marketplaces/**","src/app/app/marketplaces/ozon/**","src/app/app/settings/integrations/**","src/components/integrations/**","src/components/unit-economics/ozon-*","src/lib/db/schema/marketplaces.ts","src/lib/db/schema/ozon-*.ts","scripts/*ozon*.ts","scripts/test-analytics-*.ts","src/lib/blocks/catalog/unit-ozon-*","src/lib/blocks/analytics-*.ts","src/lib/metrics/ozon-sales*.ts","deploy/ozon-sync/**"]
 sources: ["docs/MARKETPLACES_OZON_PERFORMANCE.md",".cursor/rules/marketplaces.mdc","src/lib/marketplaces/ozon/sync/full.ts","scripts/sync-ozon-daily.ts"]
 guides: ["ozon"]
-tests: ["ozon-*","analytics-*","transfer-credentials"]
+tests: ["ozon-*","analytics-*","transfer-credentials","stock-ozon"]
 tags: ["ozon","seller","performance","ads","analytics","sync","озон","реклама","аналитика","синхронизация","выручка","удержания","удержания озона","сверка озона","сверка удержаний","реализация","отчёты озона","дрр","оплаты","settlement","realization","accruals"]
 updated: 2026-12-20
 ---
@@ -23,3 +23,6 @@ For card export use [transfer](../runbooks/transfer.md).
 Read [settlement rules](../../docs/OZON_PROFIT_PLAN.md) and [ad controls](../../docs/OZON_ADS_GAP.md).
 The daily timer rechecks numbered summary and posting reports and the balance. Receipt of funds,
 seller accruals and profit have different meanings. Keep real figures and report files out of Git.
+
+For FBS receipts and sale costs use the [warehouse checks](../runbooks/finance.md). Loading accruals also
+refreshes physical receipt evidence. A financial refund alone cannot restock a seller shelf.

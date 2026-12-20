@@ -1,314 +1,262 @@
-// PURPOSE: Диалог стартовых остатков (документ `opening`) — шаг 4 переноса с
-// бумаги (docs/STOCK_MODULE_DESIGN.md §8). Таблица по всей номенклатуре:
-// количество на СВОЁМ складе + цена. Количества Ozon показаны справочно —
-// журнал их не ведёт (§3), это остаток маркетплейса, а не наш.
-//
-// Три правила из §8 шага 4, зашитые в UI:
-//   • строки с qty = 0 не отправляются (их просто нет на складе);
-//   • цену «не помню» отмечают галочкой «оценочно» (is_estimated), а не
-//     выдуманным числом — иначе неверная цифра станет неотличима от точной;
-//   • товар без цены получает бейдж «нет себестоимости» — это рабочий to-do.
-//
-// Итог считается ТЕМ ЖЕ rublesToKopecks, что и payload (см. money.ts): здесь
-// цена ошибки максимальная — стартовые остатки становятся базой всей
-// последующей себестоимости, и «1 200» из накладной обязан дать 1200 ₽ и в
-// превью, и в документе. Дата отсечки — календарный день Москвы.
-
+// PURPOSE: Record a first dated balance per own-warehouse item. Ozon stock is reference only.
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ClipboardList, Loader2, Save } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { moscowDateString } from '@/lib/marketplaces/ozon/sync/perf-period';
-import {
-  formatMoney,
-  kopecksToRublesInput,
-  linesTotalKopecks,
-  parseQty,
-  rublesToKopecks,
-  stockFetch,
-} from './stock-api';
+import { formatMoney, kopecksToRublesInput, stockFetch } from './stock-api';
+import { StockDocDialog } from './stock-doc-dialog';
+import { stockPrice, stockQuantity, validateStockDraft } from './document-input';
 
 type TemplateRow = {
   itemId: string;
   sku: string;
   name: string;
   brand: string | null;
+  unit: string;
   ledgerQty: number;
   ozonQty: number;
-  suggestedUnitPriceKopecks: number;
-  priceUnknown: boolean;
+  start: string | null;
+  suggestedCostKopecks: number | null;
 };
 
 type Draft = { qty: string; priceRub: string; isEstimated: boolean };
+const blank: Draft = { qty: '', priceRub: '', isEstimated: false };
+const dateText = (date: string) => date.split('-').reverse().join('.');
+const todayIso = () => moscowDateString(new Date());
 
-/** Сегодня по календарю Москвы — той же зоне, в которой фильтруется лента. */
-function todayIso(): string {
-  return moscowDateString(new Date());
-}
-
-export function OpeningDialog({
-  open,
-  onClose,
-  onSaved,
-}: {
+export function OpeningDialog({ open, onClose, onSaved, preselectItemId }: {
   open: boolean;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (result?: import('./stock-api').StockSaved) => void;
+  preselectItemId?: string;
 }) {
   const [rows, setRows] = useState<TemplateRow[]>([]);
   const [draft, setDraft] = useState<Record<string, Draft>>({});
-  const [docDate, setDocDate] = useState(todayIso());
+  const [docDate, setDocDate] = useState(todayIso);
+  const [hintDate, setHintDate] = useState(todayIso);
   const [search, setSearch] = useState('');
+  const [focusId, setFocusId] = useState('');
+  const [shown, setShown] = useState(50);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    const res = await stockFetch<{ rows: TemplateRow[] }>('/api/stock/import?mode=opening');
-    setLoading(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setRows(res.data.rows);
-    setDraft(
-      Object.fromEntries(
-        res.data.rows.map((r) => [
-          r.itemId,
-          {
-            qty: '',
-            priceRub: kopecksToRublesInput(r.suggestedUnitPriceKopecks),
-            isEstimated: r.priceUnknown,
-          },
-        ]),
-      ),
-    );
-  }, []);
+  const [error, setError] = useState('');
+  const [revision, setRevision] = useState(0);
+  const [purchase, setPurchase] = useState<TemplateRow | null>(null);
+  const savingRef = useRef(false);
 
   useEffect(() => {
-    if (open) {
-      setDocDate(todayIso());
-      load();
-    }
-  }, [open, load]);
+    if (!open) return;
+    const controller = new AbortController();
+    setLoading(true);
+    setDocDate(todayIso());
+    setHintDate(todayIso());
+    setRows([]);
+    setDraft({});
+    setSearch('');
+    setFocusId(preselectItemId ?? '');
+    setShown(50);
+    setError('');
+    setPurchase(null);
+    void stockFetch<{ rows: TemplateRow[] }>('/api/stock/import?mode=opening', {
+      signal: controller.signal, cache: 'no-store',
+    }).then(res => {
+      if (controller.signal.aborted) return;
+      setLoading(false);
+      if (!res.ok) setError(res.error);
+      else if (!Array.isArray(res.data.rows) || res.data.rows.some(row => row.start === undefined)) {
+        setError('Не удалось проверить даты начала учёта. Обновите список.');
+      } else setRows(res.data.rows);
+    });
+    return () => controller.abort();
+  }, [open, preselectItemId, revision]);
 
   const visible = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter(
-      (r) => r.name.toLowerCase().includes(q) || r.sku.toLowerCase().includes(q),
-    );
-  }, [rows, search]);
+    const query = search.trim().toLowerCase();
+    if (focusId) return rows.filter(row => row.itemId === focusId);
+    return query ? rows.filter(row => [row.sku, row.name, row.brand].some(x => x?.toLowerCase().includes(query))) : rows;
+  }, [rows, search, focusId]);
 
-  const filled = useMemo(
-    () => Object.values(draft).filter((d) => parseQty(d.qty) > 0).length,
-    [draft],
-  );
+  const entries = useMemo(() => rows.filter(row => draft[row.itemId]).map(row => ({
+    ...draft[row.itemId], itemId: row.itemId, start: row.start,
+  })), [rows, draft]);
+  const validation = validateStockDraft({ kind: 'opening', docDate, today: todayIso(), lines: entries });
+  const invalidId = !validation.ok ? entries[validation.index]?.itemId : undefined;
+  const invalid = invalidId ? rows.find(r => r.itemId === invalidId) : undefined;
+  const edited = entries.some(line => line.qty.trim() || line.priceRub.trim());
+  const visibleIds = new Set(visible.slice(0, shown).map(row => row.itemId));
+  const hidden = validation.ok ? validation.lines.filter(line => !visibleIds.has(line.itemId)).length : 0;
 
-  // Превью = payload: тот же парсер, те же копейки.
-  const totalKopecks = useMemo(
-    () => linesTotalKopecks(Object.values(draft)),
-    [draft],
-  );
+  function update(itemId: string, patch: Partial<Draft>) {
+    setDraft(current => ({ ...current, [itemId]: { ...(current[itemId] ?? blank), ...patch } }));
+    setError('');
+  }
 
   async function save() {
-    const lines = Object.entries(draft)
-      .filter(([, d]) => parseQty(d.qty) > 0)
-      .map(([itemId, d]) => ({
-        itemId,
-        direction: 'in' as const,
-        qty: parseQty(d.qty),
-        unitPriceKopecks: rublesToKopecks(d.priceRub),
-        isEstimated: d.isEstimated || rublesToKopecks(d.priceRub) <= 0,
-      }));
-    if (lines.length === 0) return;
-
+    if (!validation.ok || savingRef.current || loading) return;
+    savingRef.current = true;
     setSaving(true);
-    setError(null);
-    const res = await stockFetch<{ docId: string }>('/api/stock/docs', {
+    setError('');
+    const res = await stockFetch<import('./stock-api').StockSaved>('/api/stock/docs', {
       method: 'POST',
       body: JSON.stringify({
-        kind: 'opening',
-        docDate,
-        supplier: '',
-        comment: 'Стартовые остатки (перенос с бумаги)',
-        lines,
-        post: true,
+        kind: 'opening', docDate, supplier: '', comment: 'Стартовые остатки',
+        lines: validation.lines, post: true,
       }),
     });
     setSaving(false);
+    savingRef.current = false;
     if (!res.ok) {
       setError(res.error);
       return;
     }
-    onSaved();
+    onSaved(res.data);
     onClose();
   }
 
+  if (purchase && open) {
+    return <StockDocDialog open kind="purchase"
+      preselectItem={{ id: purchase.itemId, name: purchase.name, sku: purchase.sku, unit: purchase.unit }}
+      onSaved={(result) => { onSaved(result); onClose(); }} onClose={() => setPurchase(null)} />;
+  }
+
   return (
-    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-4xl">
-        <DialogHeader>
+    <Dialog open={open} onOpenChange={value => { if (!value && !savingRef.current) onClose(); }}>
+      <DialogContent className="flex max-h-[94dvh] w-[calc(100%_-_1rem)] max-w-4xl flex-col gap-3 overflow-y-auto p-3 sm:p-5">
+        <DialogHeader className="pr-6 text-left">
           <DialogTitle className="flex items-center gap-2">
-            <ClipboardList className="h-4 w-4" /> Стартовые остатки
+            <ClipboardList className="h-4 w-4 shrink-0" /> Стартовые остатки
           </DialogTitle>
-          <DialogDescription>
-            Дата отсечки, с которой начинается журнал. Заполните только те товары,
-            что реально лежат на своём складе — остальные строки не сохранятся.
+          <DialogDescription className="text-xs">
+            Укажите свой остаток на утро выбранного дня. Продажи этого дня спишутся автоматически.
+            FBO хранится на Ozon. Доступное количество FBS может отличаться от вашего фактического запаса.
           </DialogDescription>
         </DialogHeader>
 
-        <div className="min-w-0 space-y-3">
-          {error && (
-            <Alert variant="destructive">
-              <AlertDescription>{error}</AlertDescription>
-            </Alert>
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="min-w-0 space-y-1 text-xs">
+            <span>Дата начала учёта (МСК)</span>
+            <Input type="date" value={docDate} max={todayIso()} disabled={saving}
+              onChange={e => setDocDate(e.target.value)} />
+          </label>
+          <Input placeholder="Название, артикул или бренд" aria-label="Поиск товара"
+            value={search} disabled={saving}
+            onChange={e => { setFocusId(''); setSearch(e.target.value); setShown(50); }}
+            className="min-w-40 flex-1" />
+          {(focusId || search) && (
+            <Button size="sm" variant="outline" onClick={() => { setFocusId(''); setSearch(''); setShown(50); }}>
+              Все товары
+            </Button>
           )}
-
-          <div className="flex flex-wrap items-end gap-2">
-            <label className="space-y-1">
-              <span className="text-[11px] text-muted-foreground">Дата отсечки</span>
-              <Input
-                type="date"
-                value={docDate}
-                onChange={(e) => setDocDate(e.target.value)}
-                className="w-40"
-              />
-            </label>
-            <Input
-              placeholder="Поиск товара"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="max-w-xs"
-            />
-            <span className="pb-2 text-[11px] text-muted-foreground">
-              Заполнено строк: {filled}
-            </span>
-          </div>
-
-          <div className="max-h-[48vh] min-w-0 overflow-auto rounded border border-border/60">
-            {loading ? (
-              <div className="flex items-center justify-center gap-2 p-6 text-[12px] text-muted-foreground">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Готовим список…
-              </div>
-            ) : visible.length === 0 ? (
-              <div className="p-6 text-center text-[12px] text-muted-foreground">
-                Номенклатуры нет. Сначала импортируйте товары из Ozon.
-              </div>
-            ) : (
-              <table className="w-full text-[12px]">
-                {/* Sticky-заголовок непрозрачен (bg-muted, не /60) и isolate —
-                    иначе строки просвечивают сквозь него при скролле. */}
-                <thead className="sticky top-0 z-10 isolate bg-muted text-[10px] uppercase tracking-wider text-muted-foreground">
-                  <tr>
-                    <th className="px-2 py-1.5 text-left font-medium">Товар</th>
-                    <th className="w-20 px-2 py-1.5 text-right font-medium" title="Справочно: остаток на складах Ozon — журнал его не ведёт">
-                      На Ozon
-                    </th>
-                    <th className="w-24 px-2 py-1.5 text-right font-medium">Свой склад</th>
-                    <th className="w-28 px-2 py-1.5 text-right font-medium">Цена, ₽</th>
-                    <th className="w-20 px-2 py-1.5 text-center font-medium">Оценочно</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/40">
-                  {visible.map((r) => {
-                    const d = draft[r.itemId] ?? { qty: '', priceRub: '', isEstimated: false };
-                    return (
-                      <tr key={r.itemId}>
-                        <td className="min-w-0 px-2 py-1">
-                          <div className="line-clamp-1">{r.name || r.sku}</div>
-                          <div className="font-mono text-[10px] text-muted-foreground">
-                            {r.sku}
-                          </div>
-                        </td>
-                        <td className="px-2 py-1 text-right tabular-nums text-muted-foreground">
-                          {r.ozonQty.toLocaleString('ru-RU')}
-                        </td>
-                        <td className="px-2 py-1">
-                          <input
-                            type="number"
-                            min={0}
-                            value={d.qty}
-                            placeholder="0"
-                            onChange={(e) =>
-                              setDraft((prev) => ({
-                                ...prev,
-                                [r.itemId]: { ...d, qty: e.target.value },
-                              }))
-                            }
-                            className="h-7 w-full rounded border border-border bg-background px-1 text-right tabular-nums"
-                          />
-                        </td>
-                        <td className="px-2 py-1">
-                          <input
-                            inputMode="decimal"
-                            value={d.priceRub}
-                            placeholder="0"
-                            onChange={(e) =>
-                              setDraft((prev) => ({
-                                ...prev,
-                                [r.itemId]: { ...d, priceRub: e.target.value },
-                              }))
-                            }
-                            className="h-7 w-full rounded border border-border bg-background px-1 text-right tabular-nums"
-                          />
-                        </td>
-                        <td className="px-2 py-1 text-center">
-                          <input
-                            type="checkbox"
-                            className="h-3.5 w-3.5 accent-primary"
-                            checked={d.isEstimated}
-                            onChange={(e) =>
-                              setDraft((prev) => ({
-                                ...prev,
-                                [r.itemId]: { ...d, isEstimated: e.target.checked },
-                              }))
-                            }
-                          />
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            )}
-          </div>
-
-          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-            <span>
-              Цену не помните — оставьте подсказку и поставьте «оценочно»: такие партии
-              будут помечены во всех отчётах, пока вы их не уточните.
-            </span>
-            <span className="shrink-0 text-[13px] font-medium tabular-nums text-foreground">
-              {formatMoney(totalKopecks, true)} ₽
-            </span>
-          </div>
         </div>
 
-        <DialogFooter>
-          <Button variant="ghost" onClick={onClose}>
-            Отмена
-          </Button>
-          <Button onClick={save} disabled={saving || filled === 0}>
-            {saving ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+        <div className="min-h-32 divide-y overflow-y-auto rounded-md border">
+          {loading ? (
+            <p role="status" className="flex items-center gap-2 p-4 text-sm"><Loader2 className="h-4 w-4 animate-spin" /> Готовим список…</p>
+          ) : !visible.length ? (
+            <div className="p-4 text-sm text-muted-foreground">
+              {error ? <Button size="sm" variant="outline" onClick={() => setRevision(v => v + 1)}>Обновить список</Button>
+                : search || focusId ? 'Товар не найден. Проверьте поиск или откройте весь список.'
+                : 'Сначала добавьте товары в номенклатуру.'}
+            </div>
+          ) : visible.slice(0, shown).map(row => {
+            const id = row.itemId;
+            const d = draft[id] ?? blank;
+            const unit = row.unit || 'шт.';
+            const hint = row.suggestedCostKopecks;
+            const title = row.name || row.sku;
+            return (
+              <section key={id} aria-label={title}
+                className="grid min-w-0 items-center gap-2 p-3 text-xs md:grid-cols-[minmax(0,1fr)_23rem]">
+                <div className="min-w-0 space-y-1">
+                  <div className="break-words text-sm font-medium">{title}</div>
+                  <div className="break-all text-muted-foreground">{row.sku}</div>
+                  <div className="flex flex-wrap gap-x-3 gap-y-1 tabular-nums text-muted-foreground">
+                    <span>Свой склад сейчас · {row.ledgerQty.toLocaleString('ru-RU')} {unit}</span>
+                    <span>Ozon FBO · {row.ozonQty.toLocaleString('ru-RU')} {unit}</span>
+                  </div>
+                </div>
+                {row.start !== null ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span>Учёт начат {dateText(row.start)}</span>
+                    <Button variant="outline" size="sm" disabled={saving || edited}
+                      onClick={() => setPurchase(row)}>Новое поступление</Button>
+                    {edited && <span className="text-muted-foreground">Сначала завершите ввод стартовых остатков.</span>}
+                  </div>
+                ) : (
+                  <div className="min-w-0 space-y-1.5">
+                    <div className="grid grid-cols-2 items-end gap-2">
+                      <label className="min-w-0 space-y-1">
+                        <span>Свой склад, {unit}</span>
+                        <Input inputMode="numeric" value={d.qty} maxLength={18} disabled={saving}
+                          aria-invalid={!!d.qty && d.qty !== '0' && stockQuantity(d.qty) === null}
+                          placeholder="Количество" onChange={e => update(id, { qty: e.target.value })} />
+                      </label>
+                      <label className="min-w-0 space-y-1">
+                        <span>Цена за {unit}, ₽</span>
+                        <Input inputMode="decimal" value={d.priceRub} maxLength={28} disabled={saving}
+                          placeholder="Укажите цену"
+                          aria-invalid={!!d.qty && d.qty !== '0' && stockPrice(d.priceRub) === null}
+                          onChange={e => update(id, { priceRub: e.target.value })} />
+                      </label>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                      <label className="flex items-center gap-1.5">
+                        <input type="checkbox" className="h-4 w-4" disabled={saving} checked={d.isEstimated}
+                          onChange={e => update(id, { isEstimated: e.target.checked })} />
+                        Оценочно
+                      </label>
+                      {hint != null && (
+                        <button type="button" className="rounded text-left text-primary hover:underline focus-visible:ring-2"
+                          disabled={saving} onClick={() => update(id, {
+                            priceRub: kopecksToRublesInput(hint) || '0', isEstimated: d.isEstimated || hintDate !== docDate,
+                          })}>
+                          Взять {formatMoney(hint, true)} ₽ на {dateText(hintDate)}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </section>
+            );
+          })}
+          {visible.length > shown && (
+            <Button variant="ghost" className="w-full" onClick={() => setShown(n => n + 50)}>Показать ещё</Button>
+          )}
+        </div>
+
+        {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+        {!loading && !!rows.length && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            {validation.ok ? (
+              <>
+                <span className="text-muted-foreground">
+                  Строк к проведению · {validation.lines.length}
+                  {hidden > 0 && ` (из них вне списка · ${hidden})`}
+                </span>
+                <span className="text-sm font-semibold tabular-nums">{formatMoney(validation.totalKopecks, true)} ₽</span>
+              </>
             ) : (
-              <Save className="h-3.5 w-3.5" />
+              <p aria-live="polite" className={edited ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground'}>
+                {invalid && (
+                  <button type="button" className="mr-1 break-all underline" onClick={() => { setSearch(''); setFocusId(invalid.itemId); }}>
+                    {invalid.sku || invalid.name}
+                  </button>
+                )}
+                {validation.error}
+              </p>
             )}
-            Провести остатки ({filled})
+          </div>
+        )}
+
+        <DialogFooter className="gap-2 sm:space-x-0">
+          <Button variant="ghost" disabled={saving} onClick={onClose}>Отмена</Button>
+          <Button onClick={save} disabled={saving || loading || !validation.ok}>
+            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+            Провести остатки
           </Button>
         </DialogFooter>
       </DialogContent>

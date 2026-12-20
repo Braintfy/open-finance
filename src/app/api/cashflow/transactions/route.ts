@@ -1,82 +1,67 @@
 // PURPOSE: GET/POST /api/cashflow/transactions — список и создание транзакций
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { eq } from 'drizzle-orm';
-import { auth } from '@/lib/auth';
+import { and, eq, exists, inArray } from 'drizzle-orm';
+import { requireTenantRoute } from '@/lib/auth/guards';
+import { memberships } from '@/lib/db/schema/users';
+import { transactionInput, transactionQuery } from '@/lib/cashflow/transaction-input';
 import { db } from '@/lib/db/client';
 import { transactions } from '@/lib/db/schema/transactions';
 import {
   listTransactionsWithCategory,
   ensureDefaultCategories,
+  validCashCategory,
 } from '@/lib/cashflow/queries';
 
-const CreateBody = z.object({
-  amount: z.number().int().positive('Сумма должна быть положительной (в копейках)'),
-  type: z.enum(['income', 'expense']),
-  description: z.string().max(2000).optional(),
-  counterparty: z.string().max(200).optional(),
-  categoryId: z.string().uuid().optional(),
-  occurredAt: z.string().datetime().or(z.string().regex(/^\d{4}-\d{2}-\d{2}/)),
-  source: z.enum(['manual', 'ozon', 'wb', 'bank', 'inbox']).default('manual'),
-});
+function managerMembership(tenantId: string, userId: string) {
+  return db.select({ id: memberships.id }).from(memberships).where(and(
+    eq(memberships.tenantId, tenantId),
+    eq(memberships.userId, userId),
+    inArray(memberships.role, ['owner', 'admin']),
+  )).limit(1);
+}
 
 export async function GET(req: Request) {
-  const session = await auth();
-  if (!session?.tenantId) {
-    return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = await requireTenantRoute();
+  if (!auth.ok) return auth.response;
+  const session = auth.ctx;
+  const filters = transactionQuery(new URL(req.url).searchParams);
+  if (!filters) return NextResponse.json({ ok: false, error: 'Проверьте фильтры операций.' }, { status: 400 });
 
-  const url = new URL(req.url);
-  const type = url.searchParams.get('type') as 'income' | 'expense' | null;
-  const counterparty = url.searchParams.get('counterparty') ?? undefined;
-  const categoryName = url.searchParams.get('categoryName') ?? undefined;
-  const source = url.searchParams.get('source') ?? undefined;
-  const limit = Math.min(Number(url.searchParams.get('limit') ?? '100'), 500);
-  const offset = Number(url.searchParams.get('offset') ?? '0');
-  const fromStr = url.searchParams.get('from');
-  const toStr = url.searchParams.get('to');
-  const cursorAt = url.searchParams.get('cursorAt');
-  const cursorId = url.searchParams.get('cursorId') ?? undefined;
-
-  const items = await listTransactionsWithCategory({
-    tenantId: session.tenantId,
-    type: type ?? undefined,
-    counterparty,
-    categoryName,
-    source,
-    limit,
-    offset,
-    from: fromStr ? new Date(fromStr) : undefined,
-    to: toStr ? new Date(toStr) : undefined,
-    cursorOccurredAt: cursorAt ? new Date(cursorAt) : undefined,
-    cursorId,
-  });
+  const [items, managers] = await Promise.all([
+    listTransactionsWithCategory({ tenantId: session.tenantId, ...filters }),
+    managerMembership(session.tenantId, session.userId),
+  ]);
 
   // next cursor = last item's (occurredAt, id) if we hit the limit
   const last = items[items.length - 1];
   const nextCursor =
-    items.length >= limit && last
+    items.length >= (filters.limit ?? 100) && last
       ? { occurredAt: last.occurredAt.toISOString(), id: last.id }
       : null;
 
-  return NextResponse.json({ ok: true, items, nextCursor });
+  return NextResponse.json(
+    { ok: true, items, nextCursor, canClearAll: managers.length > 0 },
+    { headers: { 'Cache-Control': 'private, no-store' } },
+  );
 }
 
 export async function POST(req: Request) {
-  const session = await auth();
-  if (!session?.tenantId) {
-    return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-  }
-
-  let parsed: z.infer<typeof CreateBody>;
+  const auth = await requireTenantRoute();
+  if (!auth.ok) return auth.response;
+  const session = auth.ctx;
+  let parsed: z.infer<typeof transactionInput>;
   try {
-    parsed = CreateBody.parse(await req.json());
+    parsed = transactionInput.parse(await req.json());
   } catch (e) {
     const msg = e instanceof z.ZodError ? e.issues[0]?.message : 'Некорректный запрос';
     return NextResponse.json({ ok: false, error: msg }, { status: 400 });
   }
 
   // Авто-создание дефолтных категорий при первой транзакции
+  if (parsed.categoryId && !await validCashCategory(session.tenantId, parsed.categoryId, parsed.type)) {
+    return NextResponse.json({ ok: false, error: 'Проверьте категорию операции.' }, { status: 400 });
+  }
   await ensureDefaultCategories(session.tenantId);
 
   const [tx] = await db
@@ -98,10 +83,9 @@ export async function POST(req: Request) {
 
 // DELETE /api/cashflow/transactions?confirm=true — удалить все транзакции текущего tenant
 export async function DELETE(req: Request) {
-  const session = await auth();
-  if (!session?.tenantId) {
-    return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-  }
+  const authResult = await requireTenantRoute();
+  if (!authResult.ok) return authResult.response;
+  const { tenantId, userId } = authResult.ctx;
   const url = new URL(req.url);
   if (url.searchParams.get('confirm') !== 'true') {
     return NextResponse.json(
@@ -109,9 +93,10 @@ export async function DELETE(req: Request) {
       { status: 400 }
     );
   }
-  const result = await db
-    .delete(transactions)
-    .where(eq(transactions.tenantId, session.tenantId))
-    .returning({ id: transactions.id });
-  return NextResponse.json({ ok: true, deleted: result.length });
+  if (!(await managerMembership(tenantId, userId)).length) {
+    return NextResponse.json({ ok: false, error: 'Очистить историю может только владелец или администратор организации.' }, { status: 403 });
+  }
+  const result = await db.delete(transactions)
+    .where(and(eq(transactions.tenantId, tenantId), exists(managerMembership(tenantId, userId))));
+  return NextResponse.json({ ok: true, deleted: result.count });
 }

@@ -4,7 +4,7 @@ import { resolveEffectiveDays } from '@/components/unit-economics/ozon-analytics
 
 const paymentKeys = new Set<TableColumnKey>([
   'revenueRub', 'soldUnits', 'priceRub', 'refundsRub', 'returnedUnits', 'afterRefundsRub',
-  'marginRub', 'salesPerDay', 'salesShare', 'drrPct',
+  'marginRub', 'costOfSalesRub', 'salesPerDay', 'salesShare', 'drrPct',
 ]);
 const adsKeys = new Set<TableColumnKey>([
   'adsRub', 'adsCpcRub', 'adsCpoAllocRub', 'views', 'clicks', 'cartAdds', 'ctr', 'cpc', 'cpm', 'drrPct',
@@ -17,6 +17,7 @@ export type AnalyticsContext = {
   salesComplete?: boolean;
   matched?: boolean;
   hasAdsData?: boolean;
+  cpoAllocated?: boolean;
   hasDrrData?: boolean;
 };
 
@@ -24,6 +25,7 @@ export const money = (rub: number) => Math.round(rub * 100);
 export const ratio = (n: number, d: number, scale = 1) => d > 0 && Number.isFinite(n) ? n * scale / d : null;
 
 export function present(key: TableColumnKey, context: AnalyticsContext) {
+  if (context.cpoAllocated === false && (key === 'adsRub' || key === 'adsCpoAllocRub' || key === 'drrPct')) return false;
   if (key === 'salesPerDay' && context.salesComplete === false) return false;
   if (key === 'salesShare' && (context.salesComplete === false || context.matched === false)) return false;
   return !(context.hasPaymentsData === false && paymentKeys.has(key)) &&
@@ -35,13 +37,16 @@ export function getCellValue(
   row: OzonAnalyticsRow, key: TableColumnKey, context: AnalyticsContext = {},
 ): string | number | null {
   if (!present(key, context)) return null;
+  if (row.cpoAllocated === false && (key === 'adsRub' || key === 'adsCpoAllocRub' || key === 'drrPct')) return null;
   if (row.salesComplete === false && (key === 'salesPerDay' || key === 'salesShare')) return null;
   switch (key) {
     case 'sellerPriceRub': return row.sellerPriceRub > 0 ? row.sellerPriceRub : null;
     case 'priceRub': return row.soldUnits > 0 ? row.priceRub : null;
-    case 'costRub': return row.costRub > 0 ? row.costRub : null;
-    case 'marginRub': return row.soldUnits > 0 && row.costRub > 0
-      ? (money(row.priceRub) - money(row.costRub)) / 100 : null;
+    case 'costRub': return (row.currentCostKnown ?? row.costRub > 0) ? row.costRub : null;
+    case 'costOfSalesRub': return row.salesComplete === false || context.salesComplete === false ? null : row.costOfSalesRub ?? null;
+    case 'marginRub': return row.salesComplete !== false && context.salesComplete !== false &&
+      row.soldUnits > 0 && row.soldCostRub != null
+      ? Math.round((money(row.revenueRub) - money(row.soldCostRub)) / row.soldUnits) / 100 : null;
     case 'returnedUnits': return row.returnedUnits ?? null;
     case 'afterRefundsRub': return row.afterRefundsRub ?? (money(row.revenueRub) - money(row.refundsRub)) / 100;
     case 'returnPct': return ratio(row.returned, row.delivered + row.returned, 100);

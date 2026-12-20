@@ -2,10 +2,9 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { auth } from '@/lib/auth';
-import { updateBoard, deleteBoard, getBoard } from '@/lib/boards/queries';
-import { boardPageKey } from '@/lib/boards/queries';
-import { deleteLayout } from '@/lib/blocks/queries';
+import { boardPageKey, updateBoard, deleteBoard, getBoard } from '@/lib/boards/queries';
 import { getPageWorkspaceScope } from '@/lib/workspaces/active';
+import { isUuid } from '@/lib/workspaces/scope';
 
 const UpdateBody = z.object({
   name: z.string().min(1).max(200).optional(),
@@ -83,28 +82,23 @@ export async function DELETE(
   }
   const { boardId } = await params;
 
-  const deleted = await deleteBoard({
-    tenantId: session.tenantId,
-    userId: session.userId,
-    boardId,
-  });
-
-  if (!deleted) {
+  if (!isUuid(boardId)) {
     return NextResponse.json({ ok: false, error: 'Not found' }, { status: 404 });
   }
 
-  // Также удаляем layout блоков этой доски (доски общие → default-кабинет).
   try {
-    const pageKey = boardPageKey(boardId);
-    const scope = await getPageWorkspaceScope(session.tenantId, session.userId, pageKey);
-    await deleteLayout({
+    const scope = await getPageWorkspaceScope(session.tenantId, session.userId, boardPageKey(boardId));
+    const deleted = await deleteBoard({
       tenantId: session.tenantId,
       userId: session.userId,
-      pageKey,
+      boardId,
       workspaceId: scope.workspaceId,
     });
+    if (!deleted) {
+      return NextResponse.json({ ok: false, error: 'Not found' }, { status: 404 });
+    }
   } catch {
-    // layout может не существовать — это нормально
+    return NextResponse.json({ ok: false, error: 'Не удалось удалить доску.' }, { status: 500 });
   }
 
   return NextResponse.json({ ok: true });

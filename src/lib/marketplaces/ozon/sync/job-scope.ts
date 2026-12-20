@@ -34,6 +34,13 @@ export function requireJobRecord(rows: readonly unknown[]) {
 }
 
 /** Transaction-local lock. Standalone imports without a queue job keep their own guards. */
+export async function lockSyncAccount(
+  tx: Pick<typeof db, 'execute'>, scope: { tenantId: string; accountId: string },
+) {
+  const key = `ozon-sync:${scope.tenantId}:${scope.accountId}`.toLowerCase();
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+}
+
 export async function guardSyncWrite(
   tx: Pick<typeof db, 'execute'>,
   scope: { tenantId: string; accountId: string; jobId?: string },

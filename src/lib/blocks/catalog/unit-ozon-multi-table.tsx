@@ -3,6 +3,8 @@
 // #/Артикул/Название, ввод параметров и результаты расчёта в одной строке.
 'use client';
 
+import { ConfirmPlanRow } from '@/components/unit-economics/confirm-plan-row';
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
@@ -42,10 +44,11 @@ import type { BlockDef, BlockRenderProps, BlockSettingsFormProps } from '../type
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { missingPlanPrices, planFieldEmpty } from '@/lib/unit-economics/plan-validation';
 import { LinkableNumberCell } from '@/components/unit-economics/linkable-number-cell';
 import { DropdownSelect } from '@/components/unit-economics/dropdown-select';
 import { useAllBlockValuesFlat } from '@/lib/unit-economics/use-live-block-values';
-import { resolveBindingValue } from '@/lib/unit-economics/bindings';
+import { resolveBindingValue, hasMissingBindings, hasRemoteBindings } from '@/lib/unit-economics/bindings';
 import type {
   UnitCellBinding,
   OzonInputs,
@@ -187,7 +190,7 @@ const SyncSettingsSchema = z.object({
   conflictPolicy:   z.enum(['overwrite', 'fill-empty', 'skip']).default('fill-empty'),
   matchBy:          z.enum(['article', 'sku']).default('article'),
   columnMap:        SyncColumnMapSchema.default(SyncColumnMapSchema.parse({})),
-  treatZeroAsEmpty: z.boolean().default(true),
+  treatZeroAsEmpty: z.boolean().default(false),
   /**
    * Откуда брать остаток в колонку Stock:
    *   mode-aware — FBO склады при mode=fbo, FBS склады при mode=fbs (по умолчанию);
@@ -443,7 +446,22 @@ function resolveColumnOrder<T extends string>(saved: string[] | undefined, defau
 
 function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
   const config = useMemo(() => parseConfig(instance.config), [instance.config]);
-  const liveValues = useAllBlockValuesFlat();
+  const liveValues = useAllBlockValuesFlat(config.rows.some(row => hasRemoteBindings(row.bindings)));
+  const tableRef = useRef<HTMLDivElement>(null);
+  const [tableWidth, setTableWidth] = useState(0);
+  useEffect(() => {
+    const table = tableRef.current;
+    if (!table) return;
+    const resize = new ResizeObserver(() => setTableWidth(table.clientWidth));
+    resize.observe(table);
+    return () => resize.disconnect();
+  }, []);
+  const pinName = tableWidth >= STICKY_GROUP_W + 240;
+  const pinArticle = tableWidth >= STICKY_NAME_LEFT + 180;
+  const latestConfig = useRef(config);
+  latestConfig.current = config;
+  const previewConfig = useRef<Config | null>(null);
+  const requestId = useRef(0);
   const { settings } = useFormatSettings();
   const showKopecks = settings.showKopecks;
   // Импорт XLSX вынесен в SettingsForm (см. OzonImportSection). После
@@ -497,7 +515,7 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
   );
 
   const updateRowField = useCallback(
-    (rowId: string, field: RowInputKey, value: number) => {
+    (rowId: string, field: RowInputKey, value: number | null) => {
       const row = config.rows.find((r) => r.id === rowId);
       if (!row) return;
       updateRow(rowId, { inputs: { ...row.inputs, [field]: value } });
@@ -510,9 +528,13 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
       const row = config.rows.find((r) => r.id === rowId);
       if (!row) return;
       const nextBindings = { ...row.bindings };
-      if (binding) nextBindings[field] = binding;
+      if (binding?.mode === 'block_ref') nextBindings[field] = binding;
       else delete nextBindings[field];
-      updateRow(rowId, { bindings: nextBindings });
+      const manual = binding?.mode === 'manual' ? binding.fallbackValue : null;
+      updateRow(rowId, {
+        bindings: nextBindings,
+        ...(typeof manual === 'number' ? { inputs: { ...row.inputs, [field]: manual } } : {}),
+      });
     },
     [config.rows, updateRow],
   );
@@ -525,6 +547,7 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
     [config.rows, persist],
   );
 
+  const [removeId, setRemoveId] = useState<string | null>(null);
   const removeRow = useCallback(
     (rowId: string) => {
       persist({ rows: config.rows.filter((r) => r.id !== rowId) });
@@ -645,7 +668,9 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
     return config.rows.map((row) => {
       const inputs = buildInputsForRow(row, config.global, liveValues);
       const results = calculateOzon(inputs);
-      return { row, inputs, results };
+      const missing = hasMissingBindings(row.bindings, liveValues)
+        || missingPlanPrices(row.inputs, row.bindings) || !(inputs.price > 0 && inputs.cost >= 0);
+      return { row, inputs, results, missing };
     });
   }, [config.rows, config.global, liveValues]);
 
@@ -674,6 +699,7 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
       if (sortKey === 'article') { av = a.row.article; bv = b.row.article; }
       else if (sortKey === 'name') { av = a.row.name; bv = b.row.name; }
       else if (sortKey in a.results) {
+        if (a.missing || b.missing) return Number(a.missing) - Number(b.missing);
         av = (a.results as unknown as Record<string, number>)[sortKey] ?? 0;
         bv = (b.results as unknown as Record<string, number>)[sortKey] ?? 0;
       } else {
@@ -697,7 +723,8 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
     let lossy = 0;
     let marginSum = 0;
     let roiSum = 0;
-    for (const { inputs, results } of computed) {
+    for (const { inputs, results, missing } of computed) {
+      if (missing) continue;
       totalProfitMonth += results.profitPerMonth;
       // Себестоимость остатка = себестоимость единицы × остаток.
       // Было: `results.cogs * Number(results.cogs > 0)` — то есть просто COGS
@@ -711,6 +738,7 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
     }
     const count = computed.length || 1;
     return {
+      incomplete: !computed.length || computed.some(r => r.missing),
       rowsCount: computed.length,
       avgMargin: marginSum / count,
       avgRoi: roiSum / count,
@@ -724,18 +752,18 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
 
   useBlockValuePublisher(instance.id, {
     rowsCount: totals.rowsCount,
-    avgMargin: totals.avgMargin,
-    avgRoi: totals.avgRoi,
-    totalProfitMonth: rublesToKopecks(totals.totalProfitMonth),
-    totalStockValue: rublesToKopecks(totals.totalStockValue),
-    totalMoneyInGoods: rublesToKopecks(totals.totalMoneyInGoods),
-    profitableCount: totals.profitable,
-    lossCount: totals.lossy,
+    avgMargin: totals.incomplete ? null : totals.avgMargin,
+    avgRoi: totals.incomplete ? null : totals.avgRoi,
+    totalProfitMonth: totals.incomplete ? null : rublesToKopecks(totals.totalProfitMonth),
+    totalStockValue: totals.incomplete ? null : rublesToKopecks(totals.totalStockValue),
+    totalMoneyInGoods: totals.incomplete ? null : rublesToKopecks(totals.totalMoneyInGoods),
+    profitableCount: totals.incomplete ? null : totals.profitable,
+    lossCount: totals.incomplete ? null : totals.lossy,
     label: instance.appearance?.title ?? config.title,
     __money: 'totalProfitMonth,totalStockValue,totalMoneyInGoods',
     __labels:
       'rowsCount=Товаров,avgMargin=Средняя маржа,avgRoi=Средний ROI,' +
-      'totalProfitMonth=Прибыль / мес,totalStockValue=Себестоимость остатка,' +
+      'totalProfitMonth=Плановая прибыль за месяц,totalStockValue=Себестоимость остатка,' +
       'totalMoneyInGoods=Деньги в товаре,profitableCount=Прибыльных,lossCount=Убыточных',
   });
 
@@ -749,6 +777,7 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
    * показываем превью пользователю. Применяется только при подтверждении.
    */
   async function buildDiffAndOpenPreview(accountId?: string | null) {
+    const id = ++requestId.current;
     setDiffBuilding(true);
     setDiffError(null);
     setPreviewDiff(null);
@@ -763,9 +792,15 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
       const data = (await res.json()) as {
         ok: boolean;
         error?: string;
+        hasMore?: boolean;
+        periodLabel?: string;
         products?: Array<SyncOzonProduct & Record<string, unknown>>;
       };
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || requestId.current !== id) return;
+      if (latestConfig.current !== config) {
+        setDiffError('Таблица изменилась. Обновите предварительный просмотр.');
+        return;
+      }
       if (!data.ok || !Array.isArray(data.products)) {
         setDiffError(data.error ?? 'Не удалось загрузить товары из БД');
         setDiffBuilding(false);
@@ -788,19 +823,25 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
         mode: config.global.mode,
       });
 
-      setPreviewDiff(diff);
+      previewConfig.current = config;
+      setPreviewDiff({ ...diff, periodLabel: data.periodLabel, limited: data.hasMore });
       setPreviewOpen(true);
-    } catch (e) {
-      if (mountedRef.current) {
-        setDiffError(e instanceof Error ? e.message : 'Network error');
+    } catch {
+      if (mountedRef.current && requestId.current === id) {
+        setDiffError('Не удалось загрузить товары. Проверьте подключение.');
       }
     } finally {
-      if (mountedRef.current) setDiffBuilding(false);
+      if (mountedRef.current && requestId.current === id) setDiffBuilding(false);
     }
   }
 
   function applyPreviewDiff() {
     if (!previewDiff) return;
+    if (previewConfig.current !== config) {
+      setPreviewOpen(false);
+      setDiffError('Таблица изменилась. Обновите предварительный просмотр.');
+      return;
+    }
     // resultRows из diff имеют тип SyncRowSnapshot — мапим обратно в Row.
     const newRows: Row[] = previewDiff.resultRows.map((r) => ({
       id: r.id,
@@ -830,14 +871,14 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
 
   return (
     <>
-    <Card className="flex h-full flex-col overflow-hidden">
+    <Card className="flex h-full flex-col overflow-auto">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3 py-2">
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <TableIcon className="h-4 w-4 text-muted-foreground" />
           <Input
             value={config.title}
             onChange={(e) => persist({ title: e.target.value })}
-            className="h-7 w-64 border-0 bg-transparent px-0 text-sm font-semibold tracking-tight shadow-none focus-visible:ring-0"
+            className="h-7 w-48 max-w-full border-0 bg-transparent px-0 text-sm font-semibold tracking-tight shadow-none focus-visible:ring-0"
           />
           <span
             className={
@@ -880,6 +921,10 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
         <div className="flex flex-wrap items-center gap-1.5">
           {/* Импорт XLSX переехал в настройки блока (таб «Параметры» → секция
               «Импорт XLSX»). Здесь оставлены только sync и быстрые «+N». */}
+          <Button size="sm" variant="outline" onClick={() => setSyncSettingsOpen(true)}>Настройки импорта</Button>
+          <Button size="sm" variant="outline" disabled={diffBuilding} onClick={() => buildDiffAndOpenPreview(config.sync.accountId)}>
+            {diffBuilding ? 'Загрузка…' : 'Из каталога'}
+          </Button>
           <OzonSyncButton
             accountId={config.sync.accountId}
             labelIdle={diffBuilding ? 'Готовим превью…' : 'Синхронизировать'}
@@ -900,6 +945,12 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
         </div>
       </div>
 
+      {computed.length > 0 && totals.incomplete && (
+        <p role="status" className="px-3 py-1 text-xs text-amber-700 dark:text-amber-400">
+          Для итогов заполните цену продажи и себестоимость каждой строки или проверьте привязки. Для бесплатных товаров укажите себестоимость 0.
+          В настройках импорта можно включить перенос текущей себестоимости из каталога.
+        </p>
+      )}
       {diffError && (
         <div className="flex items-start gap-2 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -913,7 +964,7 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
         onChangeMany={updateGlobals}
       />
 
-      <div className="flex-1 overflow-auto">
+      <div ref={tableRef} className="min-h-48 flex-1 overflow-auto">
         {computed.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 p-12 text-center text-xs text-muted-foreground">
             <p>Здесь будут товары и расчёт юнит-экономики.</p>
@@ -932,10 +983,10 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
               <HeaderCell width={STICKY_INDEX_W} sticky stickyLeft={0} className="text-center font-semibold text-muted-foreground">
                 #
               </HeaderCell>
-              <HeaderCell width={STICKY_ARTICLE_W} sticky stickyLeft={STICKY_ARTICLE_LEFT} className="font-semibold">
+              <HeaderCell width={STICKY_ARTICLE_W} sticky={pinArticle} stickyLeft={STICKY_ARTICLE_LEFT} className="font-semibold">
                 Артикул
               </HeaderCell>
-              <HeaderCell width={STICKY_NAME_W} sticky stickyLeft={STICKY_NAME_LEFT} stickyEdge className="font-semibold">
+              <HeaderCell width={STICKY_NAME_W} sticky={pinName} stickyLeft={STICKY_NAME_LEFT} stickyEdge className="font-semibold">
                 Название товара
               </HeaderCell>
               <DndContext
@@ -998,7 +1049,7 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
               </HeaderCell>
             </div>
 
-            {sortedComputed.map(({ row, results }, idx) => (
+            {sortedComputed.map(({ row, results, missing }, idx) => (
               <div
                 key={row.id}
                 className="group flex border-b border-border/40 transition-colors hover:bg-accent/5"
@@ -1006,7 +1057,7 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
                 <BodyCell width={STICKY_INDEX_W} sticky stickyLeft={0} className="justify-center text-center text-muted-foreground tabular-nums">
                   {idx + 1}
                 </BodyCell>
-                <BodyCell width={STICKY_ARTICLE_W} sticky stickyLeft={STICKY_ARTICLE_LEFT}>
+                <BodyCell width={STICKY_ARTICLE_W} sticky={pinArticle} stickyLeft={STICKY_ARTICLE_LEFT}>
                   <input
                     type="text"
                     value={row.article}
@@ -1015,7 +1066,7 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
                     className="h-full w-full min-w-0 truncate border-0 bg-transparent px-1.5 text-[11px] outline-none placeholder:text-muted-foreground/60"
                   />
                 </BodyCell>
-                <BodyCell width={STICKY_NAME_W} sticky stickyLeft={STICKY_NAME_LEFT} stickyEdge>
+                <BodyCell width={STICKY_NAME_W} sticky={pinName} stickyLeft={STICKY_NAME_LEFT} stickyEdge>
                   <input
                     type="text"
                     value={row.name}
@@ -1034,8 +1085,11 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
                         selfBlockId={instance.id}
                         fieldLabel={meta.label}
                         value={Number.isFinite(value) ? value : 0}
+                        empty={planFieldEmpty(row.inputs, field)}
+                        onClear={field === 'price' || field === 'cost' ? () => updateRowField(row.id, field, null) : undefined}
                         onValueChange={(v) => updateRowField(row.id, field, v)}
                         binding={binding}
+                        linkedValue={resolveBindingValue(binding, liveValues)}
                         onBindingChange={(b) => updateRowBinding(row.id, field, b)}
                         unit={meta.unit}
                         money={meta.money}
@@ -1061,7 +1115,7 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
                               : 'truncate'
                         }
                       >
-                        {formatNumber(value, col.format, showKopecks)}
+                        {missing ? '—' : formatNumber(value, col.format, showKopecks)}
                       </span>
                     </BodyCell>
                   );
@@ -1090,7 +1144,7 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
                       variant="ghost"
                       size="icon"
                       className="h-6 w-6 text-red-600 hover:text-red-700"
-                      onClick={() => removeRow(row.id)}
+                      onClick={() => setRemoveId(row.id)}
                       title="Удалить строку"
                     >
                       <Trash2 className="h-3 w-3" />
@@ -1102,8 +1156,8 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
 
             {/* Totals row */}
             <div className="sticky bottom-0 z-[35] flex border-t border-border/70 bg-card text-[11px] font-semibold">
-              <BodyCell width={STICKY_GROUP_W} sticky stickyLeft={0} stickyEdge zIndex={36} className="justify-end px-3 text-muted-foreground">
-                Итого по {totals.rowsCount} товарам · прибыль/мес
+              <BodyCell width={STICKY_GROUP_W} sticky={pinName} stickyLeft={0} stickyEdge zIndex={36} className="justify-end px-3 text-muted-foreground">
+                План за месяц · товаров {totals.rowsCount}
               </BodyCell>
               {inputOrder.map((f) => (
                 <BodyCell key={f} width={FIELD_META[f].w ?? 80} className="px-1.5" />
@@ -1112,35 +1166,35 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
                 if (col.key === 'profitPerMonth') {
                   return (
                     <BodyCell key={col.key} width={col.w ?? 90} className="justify-end px-1.5 tabular-nums text-emerald-700 dark:text-emerald-400">
-                      {formatNumber(totals.totalProfitMonth, 'money', showKopecks)}
+                      {totals.incomplete ? '—' : formatNumber(totals.totalProfitMonth, 'money', showKopecks)}
                     </BodyCell>
                   );
                 }
                 if (col.key === 'moneyInStock') {
                   return (
                     <BodyCell key={col.key} width={col.w ?? 90} className="justify-end px-1.5 tabular-nums text-foreground">
-                      {formatNumber(totals.totalMoneyInGoods, 'money', showKopecks)}
+                      {totals.incomplete ? '—' : formatNumber(totals.totalMoneyInGoods, 'money', showKopecks)}
                     </BodyCell>
                   );
                 }
                 if (col.key === 'marginPct') {
                   return (
                     <BodyCell key={col.key} width={col.w ?? 90} className="justify-end px-1.5 tabular-nums text-muted-foreground">
-                      {formatNumber(totals.avgMargin, 'pct', showKopecks)}
+                      {totals.incomplete ? '—' : formatNumber(totals.avgMargin, 'pct', showKopecks)}
                     </BodyCell>
                   );
                 }
                 if (col.key === 'roiPct') {
                   return (
                     <BodyCell key={col.key} width={col.w ?? 90} className="justify-end px-1.5 tabular-nums text-muted-foreground">
-                      {formatNumber(totals.avgRoi, 'pct', showKopecks)}
+                      {totals.incomplete ? '—' : formatNumber(totals.avgRoi, 'pct', showKopecks)}
                     </BodyCell>
                   );
                 }
                 return <BodyCell key={col.key} width={col.w ?? 90} className="px-1.5" />;
               })}
               <BodyCell width={ACTIONS_W} className="justify-end px-2 text-[10px] text-muted-foreground">
-                +{totals.profitable} / −{totals.lossy}
+                {totals.incomplete ? '—' : `+${totals.profitable} / −${totals.lossy}`}
               </BodyCell>
             </div>
           </div>
@@ -1148,6 +1202,11 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
       </div>
     </Card>
 
+    <ConfirmPlanRow
+      row={removeId ? config.rows.find(row => row.id === removeId) : undefined}
+      onCancel={() => setRemoveId(null)}
+      onRemove={removeRow}
+    />
     <OzonSyncSettingsDialog
       open={syncSettingsOpen}
       initial={config.sync}
@@ -1157,6 +1216,7 @@ function RenderOzonMultiTable({ instance, onConfigChange }: BlockRenderProps) {
     />
 
     <OzonSyncPreviewDialog
+      key={previewOpen ? 'preview' : 'closed'}
       open={previewOpen}
       diff={previewDiff}
       onApply={applyPreviewDiff}
@@ -1729,7 +1789,7 @@ export const UnitOzonMultiTableBlock: BlockDef = {
   icon: TableIcon,
   defaultSize: { w: 12, h: 10 },
   minSize: { w: 6, h: 5 },
-  minContentSize: { w: 480, h: 240 },
+  minContentSize: { w: 280, h: 240 },
   pages: ['unit-economics-ozon-multi'],
   configSchema: ConfigSchema,
   defaultConfig: () => ConfigSchema.parse({}),

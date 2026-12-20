@@ -2,6 +2,10 @@
 import { dashboardPeriodSelector, effectiveOzonConfig } from '@/lib/blocks/analytics-period';
 import { OZON_DASHBOARD } from '@/lib/blocks/analytics-layout';
 import { getProductAnalytics } from '@/lib/marketplaces/ozon/product-analytics';
+import { db } from '@/lib/db/client';
+import { marketplaceAccounts } from '@/lib/db/schema/marketplaces';
+import { analyticsAccountPredicate } from '@/lib/marketplaces/ozon/analytics-scope';
+import { shiftIsoDate } from '@/lib/marketplaces/ozon/sync/perf-period';
 import { validSalesRequest } from '@/lib/marketplaces/ozon/query-period';
 import { NextResponse, type NextRequest } from 'next/server';
 import { requireTenantRoute } from '@/lib/auth/guards';
@@ -85,19 +89,18 @@ async function readProducts(
     );
   }
   const cfg = cfgParse.data;
-  if (!cfg.accountId) {
-    return NextResponse.json(
-      { ok: false, error: 'Source block has no Ozon account selected' },
-      { status: 400 },
-    );
-  }
-
   const period = resolvePeriod(cfg.periodPreset, cfg.customFrom, cfg.customTo);
 
   if (!validSalesRequest(period.msc, cfg.accountId)) {
     return NextResponse.json({ ok: false, error: 'Проверьте магазин и даты Ozon.' }, { status: 400 });
   }
-  const data = await getProductAnalytics(session.tenantId, cfg.accountId, period.msc);
+  const shops = await db.select({ id: marketplaceAccounts.id, name: marketplaceAccounts.name })
+    .from(marketplaceAccounts).where(analyticsAccountPredicate(session.tenantId, cfg.accountId)).limit(2);
+  if (shops.length !== 1) {
+    return NextResponse.json({ ok: false, error: 'Выберите один доступный магазин в исходном блоке аналитики Ozon.' }, { status: 400 });
+  }
+  const [shop] = shops;
+  const data = await getProductAnalytics(session.tenantId, shop.id, period.msc);
   if (!data.coverage.salesComplete && data.coverage.days === 0) {
     return NextResponse.json({ ok: false, error: 'В выбранном периоде нет начислений Ozon.' }, { status: 422 });
   }
@@ -110,11 +113,14 @@ async function readProducts(
       totalRevenue: data.totals.revenueRub,
       hasPaymentsData: data.coverage.salesComplete && !data.coverage.unmatched,
       hasAdsData: data.coverage.productAdsComplete,
-      hasDrrData: data.coverage.comparable,
+      hasDrrData: data.coverage.comparable && data.coverage.productAdsComplete && !data.coverage.unmatched,
       useOzonTurnover: cfg.useOzonTurnover,
     },
     source: {
-      accountId: cfg.accountId,
+      accountId: shop.id,
+      accountName: shop.name,
+      fromDate: period.msc.fromDate,
+      toDate: shiftIsoDate(period.msc.toDateExclusive, -1),
       periodPreset: cfg.periodPreset,
       customFrom: cfg.customFrom,
       customTo: cfg.customTo,

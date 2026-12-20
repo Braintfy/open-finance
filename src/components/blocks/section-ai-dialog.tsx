@@ -186,18 +186,19 @@ export function SectionAiDialog({
   // Карта последних отчётов блоков раздела (для подмешивания + паритета токенов).
   useEffect(() => {
     if (!open) return;
+    setBlockReportsMap({});
     let active = true;
     void (async () => {
       try {
         const res = await fetch(`/api/ai/block-reports?pageKey=${encodeURIComponent(pageKey)}`);
         if (!res.ok) return;
         const data = (await res.json()) as {
-          latest?: Record<string, { summary: string; insights: SectionInsight[] }>;
+          latest?: Record<string, BlockReportLite>;
         };
         if (!active) return;
-        const map: Record<string, BlockReportLite> = {};
+        const map: Record<string, BlockReportLite> = Object.create(null);
         for (const [id, r] of Object.entries(data.latest ?? {})) {
-          map[id] = { summary: r.summary, insights: r.insights };
+          map[id] = { blockType: r.blockType, createdAt: r.createdAt, summary: r.summary, insights: r.insights };
         }
         setBlockReportsMap(map);
       } catch {
@@ -281,7 +282,7 @@ export function SectionAiDialog({
     return out;
   }, [externalSources, contextSources]);
 
-  // Блоки с учётом источника: отчёты блоков подмешиваются вместо сырых данных.
+  // Расчётные блоки используют текущие агрегаты даже в режиме отчётов.
   const effectiveBlocks = useMemo(
     () => applyBlockReports(snapshot, blockReportsMap, blockSource),
     [snapshot, blockReportsMap, blockSource],
@@ -530,7 +531,7 @@ export function SectionAiDialog({
                 {Object.keys(blockReportsMap).length > 0 && (
                   <label
                     className="flex items-center gap-1 text-[10px] text-muted-foreground"
-                    title="По блокам с сохранённым ИИ-отчётом подмешивать отчёт вместо сырых данных"
+                    title="Для склада, Ozon, юнит-экономики и связанных с ними блоков используются только доступные текущие итоги. Для других блоков можно использовать сохранённые отчёты."
                   >
                     <Switch
                       checked={blockSource === 'reports'}

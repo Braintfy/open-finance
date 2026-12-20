@@ -2,6 +2,7 @@
 'use client';
 
 import { useState } from 'react';
+import { cashDay, cashKopecks, type ReceiptDraft } from '@/lib/cashflow/transaction-input';
 import {
   Dialog,
   DialogContent,
@@ -19,26 +20,29 @@ import type { CashflowTx } from './cashflow-data';
 export function TransactionDialog({
   open,
   initial,
+  draft,
   onClose,
   onSaved,
 }: {
   open: boolean;
   /** null = создание; объект = редактирование */
   initial: CashflowTx | null;
+  draft?: ReceiptDraft;
   onClose: () => void;
   onSaved: () => void;
 }) {
   const isNew = initial === null;
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-md">
+      <DialogContent className="max-h-[94dvh] max-w-md grid-cols-[minmax(0,1fr)] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{isNew ? 'Новая операция' : 'Редактировать операцию'}</DialogTitle>
           <DialogDescription>
-            {isNew ? 'Введите данные операции вручную' : 'Измените поля и сохраните'}
+            {draft ? 'Проверьте сумму, дату и тип операции из входящих. Убедитесь, что этот документ ещё не учтён.'
+              : isNew ? 'Введите данные операции вручную' : 'Измените поля и сохраните'}
           </DialogDescription>
         </DialogHeader>
-        {open && <Form initial={initial} onSaved={onSaved} onCancel={onClose} />}
+        {open && <Form initial={initial} draft={draft} onSaved={onSaved} onCancel={onClose} />}
       </DialogContent>
     </Dialog>
   );
@@ -46,21 +50,23 @@ export function TransactionDialog({
 
 function Form({
   initial,
+  draft,
   onSaved,
   onCancel,
 }: {
   initial: CashflowTx | null;
+  draft?: ReceiptDraft;
   onSaved: () => void;
   onCancel: () => void;
 }) {
   const [type, setType] = useState<'income' | 'expense'>(initial?.type ?? 'expense');
   const [amountStr, setAmountStr] = useState(
-    initial ? (initial.amount / 100).toString().replace('.', ',') : ''
+    initial || draft ? ((initial ?? draft)!.amount / 100).toFixed(2).replace('.', ',') : ''
   );
-  const [counterparty, setCounterparty] = useState(initial?.counterparty ?? '');
-  const [description, setDescription] = useState(initial?.description ?? '');
+  const [counterparty, setCounterparty] = useState(initial?.counterparty ?? draft?.counterparty ?? '');
+  const [description, setDescription] = useState(initial?.description ?? draft?.description ?? '');
   const [date, setDate] = useState(
-    initial ? initial.occurredAt.slice(0, 10) : new Date().toISOString().slice(0, 10)
+    initial ? cashDay(initial.occurredAt) : draft?.occurredAt ?? cashDay()
   );
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -68,38 +74,39 @@ function Form({
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-    setLoading(true);
-    const rubles = Number(amountStr.replace(',', '.'));
-    if (!Number.isFinite(rubles) || rubles <= 0) {
-      setError('Введите корректную сумму');
-      setLoading(false);
+    if (loading) return;
+    const amount = cashKopecks(amountStr);
+    if (amount == null) {
+      setError('Укажите сумму от 0,01 до 21 474 836,47 ₽ с точностью до копейки.');
       return;
     }
     const body = {
-      amount: Math.round(rubles * 100),
+      amount,
       type,
-      counterparty: counterparty || undefined,
-      description: description || undefined,
-      occurredAt: date,
+      counterparty: counterparty.trim() || null,
+      description: description.trim() || null,
+      ...(initial && type !== initial.type ? { categoryId: null } : {}),
+      ...(!initial || date !== cashDay(initial.occurredAt) ? { occurredAt: date } : {}),
+      ...(draft && !initial ? { source: 'inbox' } : {}),
     };
-    const res = initial
-      ? await fetch(`/api/cashflow/transactions/${initial.id}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        })
-      : await fetch('/api/cashflow/transactions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
-    const data = await res.json();
-    if (!data.ok) {
-      setError(data.error || 'Ошибка');
+    setLoading(true);
+    try {
+      const res = await fetch(initial ? `/api/cashflow/transactions/${initial.id}` : '/api/cashflow/transactions', {
+        method: initial ? 'PATCH' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        setError('Не удалось сохранить операцию. Проверьте сумму, дату и описание.');
+        return;
+      }
+      onSaved();
+    } catch {
+      setError('Нет ответа сервера. Перед повторным вводом проверьте историю операций.');
+    } finally {
       setLoading(false);
-      return;
     }
-    onSaved();
   }
 
   return (
@@ -156,6 +163,7 @@ function Form({
         <Label htmlFor="counterparty">Контрагент</Label>
         <Input
           id="counterparty"
+          maxLength={200}
           value={counterparty}
           onChange={(e) => setCounterparty(e.target.value)}
           placeholder="ООО «Ромашка»"
@@ -166,6 +174,7 @@ function Form({
         <Label htmlFor="desc">Описание</Label>
         <Input
           id="desc"
+          maxLength={2000}
           value={description}
           onChange={(e) => setDescription(e.target.value)}
           placeholder="Назначение / комментарий"
@@ -179,7 +188,7 @@ function Form({
       )}
 
       <DialogFooter>
-        <Button type="button" variant="ghost" onClick={onCancel}>
+        <Button type="button" variant="ghost" disabled={loading} onClick={onCancel}>
           Отмена
         </Button>
         <Button type="submit" disabled={loading}>

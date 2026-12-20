@@ -1,9 +1,10 @@
 // PURPOSE: Единый источник цен покупателей Ozon для таблицы, графиков, ABC и связей блоков.
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { analyticsAccountIds } from '@/lib/marketplaces/ozon/analytics-scope';
 import { ozonAccruals } from '@/lib/db/schema/marketplaces';
-import { collectSales, emptySales, type SaleLine } from './ozon-sales';
+import type { StockSaleLine } from '@/lib/stock/ozon-plan';
+import { collectSales, emptySales } from './ozon-sales';
 
 export type SalesRange = {
   tenantId: string;
@@ -13,6 +14,38 @@ export type SalesRange = {
 };
 
 type SalesReader = Pick<typeof db, 'execute'>;
+
+const items = sql`CASE WHEN jsonb_typeof(a.raw#>'{posting,products}') = 'array'
+    THEN a.raw#>'{posting,products}' ELSE '[]'::jsonb END`;
+
+function selectSaleLines(tx: SalesReader, scope: SQL) {
+  return tx.execute<StockSaleLine>(sql`
+      SELECT a.account_id::text AS account, a.accrual_date::text AS day, a.posting_number AS posting,
+        a.delivery_schema AS scheme, a.accrual_id::text AS accrual, a.seq,
+        item->>'sku' AS sku, item->>'quantity' AS quantity,
+        coalesce(jsonb_typeof(item->'commission'), 'null') = 'null' AS "commissionMissing",
+        item#>>'{commission,sale_price,amount}' AS amount,
+        item#>>'{commission,sale_price,currency}' AS currency,
+        item#>>'{commission,sale_amount,amount}' AS sale,
+        item#>>'{commission,sale_amount,currency}' AS "saleCurrency",
+        item#>>'{delivery,total_accrued,amount}' AS delivery,
+        item#>>'{delivery,total_accrued,currency}' AS "deliveryCurrency",
+        item#>>'{commission,commission,amount}' AS fee,
+        item#>>'{commission,commission,currency}' AS "feeCurrency"
+      FROM ${ozonAccruals} a
+      CROSS JOIN LATERAL jsonb_array_elements(${items}) item
+      WHERE ${scope} AND a.currency = 'RUB' AND a.accrued_category = 'POSTING'
+    `);
+}
+
+// Fetch the original positions for financial returns, including purchases in earlier periods.
+// The same projection as the primary sales source prevents a second definition of buyer price.
+export async function relatedOzonSales(tenantId: string, tx: SalesReader, keys: { account: string; posting: string }[]) {
+  if (!keys.length) return [];
+  return selectSaleLines(tx, sql`a.tenant_id=${tenantId} AND a.line_kind='total' AND
+    (a.account_id,a.posting_number) IN (SELECT account,posting FROM
+      jsonb_to_recordset(${JSON.stringify(keys)}::jsonb) AS k(account uuid, posting text))`);
+}
 
 export async function getOzonSales(range: SalesRange, reader?: SalesReader) {
   if (reader) return readSales(range, reader);
@@ -28,25 +61,8 @@ async function readSales({ tenantId, accountId, fromDate, toDateExclusive }: Sal
     AND a.accrual_date >= ${fromDate}::date
     AND a.accrual_date < ${toDateExclusive}::date AND a.line_kind = 'total'`;
   // Читаем только исходные объекты total. Стоимость услуг и повторы в разбивке не являются продажами.
-  const items = sql`CASE WHEN jsonb_typeof(a.raw#>'{posting,products}') = 'array'
-    THEN a.raw#>'{posting,products}' ELSE '[]'::jsonb END`;
   const [raw, dates] = await Promise.all([
-    tx.execute<SaleLine>(sql`
-      SELECT a.account_id::text AS account, a.accrual_date::text AS day, a.posting_number AS posting,
-        item->>'sku' AS sku, item->>'quantity' AS quantity,
-        coalesce(jsonb_typeof(item->'commission'), 'null') = 'null' AS "commissionMissing",
-        item#>>'{commission,sale_price,amount}' AS amount,
-        item#>>'{commission,sale_price,currency}' AS currency,
-        item#>>'{commission,sale_amount,amount}' AS sale,
-        item#>>'{commission,sale_amount,currency}' AS "saleCurrency",
-        item#>>'{delivery,total_accrued,amount}' AS delivery,
-        item#>>'{delivery,total_accrued,currency}' AS "deliveryCurrency",
-        item#>>'{commission,commission,amount}' AS fee,
-        item#>>'{commission,commission,currency}' AS "feeCurrency"
-      FROM ${ozonAccruals} a
-      CROSS JOIN LATERAL jsonb_array_elements(${items}) item
-      WHERE ${scope} AND a.currency = 'RUB' AND a.accrued_category = 'POSTING'
-    `),
+    selectSaleLines(tx, scope),
     tx.execute<{ day: string; complete: boolean; invalid: number }>(sql`
       SELECT a.accrual_date::text AS day, count(DISTINCT a.account_id) FILTER (WHERE a.currency='RUB')
         = (SELECT count(*) FROM (${accounts}) eligible) AS complete,
@@ -64,6 +80,7 @@ async function readSales({ tenantId, accountId, fromDate, toDateExclusive }: Sal
   }
   return {
     ...sales,
+    lines: raw,
     incompleteDays,
     coverage: {
       days: days.length,

@@ -29,6 +29,8 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import { BoardSourcePrefix } from '@/lib/blocks/use-block-sources';
+import { periodScope } from '@/lib/blocks/analytics-period';
 import { BlockGrid } from '@/components/blocks/block-grid';
 import type { BlockInstance } from '@/lib/blocks/types';
 import type { Board } from '@/lib/db/schema/boards';
@@ -46,6 +48,7 @@ type Props = {
    * save не зависел от куки активного кабинета.
    */
   workspaceId?: string;
+  activeWorkspaceId: string;
 };
 
 export function BoardClient({
@@ -54,6 +57,7 @@ export function BoardClient({
   allBoards,
   initialBlocks,
   workspaceId,
+  activeWorkspaceId,
 }: Props) {
   const router = useRouter();
   const [boards, setBoards] = useState<Board[]>(allBoards);
@@ -63,6 +67,8 @@ export function BoardClient({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const [changeError, setChangeError] = useState('');
+  const renaming = useRef(false);
 
   // Sync when props change (navigation)
   useEffect(() => {
@@ -119,28 +125,33 @@ export function BoardClient({
 
   const handleRename = useCallback(
     async (boardId: string, newName: string) => {
+      if (renaming.current) return;
       const trimmed = newName.trim();
-      if (!trimmed) {
+      if (!trimmed || trimmed === currentBoard.name) {
         setEditingId(null);
         return;
       }
-      const res = await fetch(`/api/boards/${boardId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: trimmed }),
-      });
-      const data = await res.json();
-      if (data.ok && data.board) {
-        setBoards((prev) =>
-          prev.map((b) => (b.id === boardId ? data.board : b)),
-        );
-        if (boardId === currentBoard.id) {
-          setCurrentBoard(data.board);
-        }
+      renaming.current = true;
+      setChangeError('');
+      try {
+        const res = await fetch(`/api/boards/${boardId}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: trimmed }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok || !data.board) throw new Error();
+        setBoards((prev) => prev.map((b) => (b.id === boardId ? data.board : b)));
+        if (boardId === currentBoard.id) setCurrentBoard(data.board);
+        setEditingId(null);
+        if (data.board.pinned) router.refresh();
+      } catch {
+        setChangeError('Не удалось переименовать доску. Повторите попытку.');
+      } finally {
+        renaming.current = false;
       }
-      setEditingId(null);
     },
-    [currentBoard.id],
+    [currentBoard.id, currentBoard.name, router],
   );
 
   const handleTogglePin = useCallback(
@@ -165,6 +176,7 @@ export function BoardClient({
   );
 
   const startEdit = useCallback((b: Board) => {
+    setChangeError('');
     setEditingId(b.id);
     setEditName(b.name);
   }, []);
@@ -208,13 +220,15 @@ export function BoardClient({
                 {isEditing ? (
                   <input
                     ref={inputRef}
+                    aria-label="Название доски"
+                    maxLength={200}
                     type="text"
                     value={editName}
                     onChange={(e) => setEditName(e.target.value)}
                     onBlur={() => handleRename(b.id, editName)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') handleRename(b.id, editName);
-                      if (e.key === 'Escape') setEditingId(null);
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur();
+                      if (e.key === 'Escape') { setEditingId(null); setChangeError(''); }
                     }}
                     className="h-5 w-24 rounded border border-border bg-background px-1 text-[13px] outline-none focus:ring-1 focus:ring-primary"
                   />
@@ -240,7 +254,8 @@ export function BoardClient({
                     <DropdownMenuTrigger asChild>
                       <button
                         type="button"
-                        className="ml-0.5 rounded p-0.5 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-muted"
+                        aria-label={`Меню доски «${b.name}»`}
+                        className="ml-0.5 rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
                       >
                         <MoreHorizontal className="h-3 w-3" />
                       </button>
@@ -291,13 +306,16 @@ export function BoardClient({
         </Button>
       </div>
 
+      {changeError && <p role="alert" className="text-sm text-destructive">{changeError}</p>}
       {/* BlockGrid */}
-      <BlockGrid
-        pageKey={boardPageKey(currentBoard.id)}
-        tenantId={tenantId}
-        workspaceId={workspaceId}
-        initialBlocks={initialBlocks}
-      />
+      <BoardSourcePrefix.Provider value={periodScope('', tenantId, activeWorkspaceId)}>
+        <BlockGrid
+          pageKey={boardPageKey(currentBoard.id)}
+          tenantId={tenantId}
+          workspaceId={workspaceId}
+          initialBlocks={initialBlocks}
+        />
+      </BoardSourcePrefix.Provider>
 
       {/* Delete confirmation */}
       <AlertDialog

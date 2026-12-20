@@ -1,4 +1,7 @@
 // PURPOSE: Аналитика Ozon по товарам. Реализация, отправления и расходы считаются раздельно.
+import { getCostOfSales } from '@/lib/stock/cost-of-sales';
+import { linkParts, priceForParts } from '@/lib/stock/cost-catalog';
+import { moscowDateString } from './sync/perf-period';
 import { getOzonSales } from '@/lib/metrics/ozon-sales-query';
 import { averageBuyerPrice, productKey } from '@/lib/metrics/ozon-sales';
 import { getPreviousOzonQueryPeriod, type OzonQueryPeriod } from './query-period';
@@ -19,8 +22,10 @@ export type OzonAnalyticsResponse = {
     unmatchedAdsRub: number;
     unmatched: number;
     missingCosts: number;
+    costs?: Awaited<ReturnType<typeof getCostOfSales>>['summary'];
     missingCpcDays: number;
     productAdsComplete: boolean;
+    cpoAllocated: boolean;
   };
   totals: {
     revenueRub: number;
@@ -33,6 +38,7 @@ export type OzonAnalyticsResponse = {
     splitGapRub: number | null;
     correctionRub: number;
     residualRub: number | null;
+    absoluteResidualRub: number | null;
     splitGapDays: number;
     averagePriceRub: number | null;
     /** Итог дневных расходов магазина с отдельным контролем полноты. */
@@ -204,12 +210,14 @@ async function readProductAnalytics(
       ORDER BY name ASC, ${unitProducts.id}
     `),
   ]);
+  const costs = await getCostOfSales(tenantId, sales, tx);
+  const today = moscowDateString(new Date());
   const { coverage, kpi } = periodMeasures(resolvedPeriod, sales, adsTotals);
   const { comparable } = coverage;
   const { missingCpcDays } = adsTotals.breakdown;
   const assigned = attributeAds(aggregateRows, ads);
   const cpo = coverage.salesComplete ? distributeCpo(adsTotals.perAccountCpo, sales.byProduct) : new Map<string, number>();
-  const hasCpoExpense = adsTotals.breakdown.cpoRub > 0;
+  const hasCpoExpense = [...adsTotals.perAccountCpo.values()].some((value) => value !== 0);
   const matched = new Set<string>();
   const counts = new Map<string, number>();
   for (const r of aggregateRows) {
@@ -220,8 +228,15 @@ async function readProductAnalytics(
   const rows: OzonAnalyticsRow[] = aggregateRows.map((r) => {
     const key = productKey(r.account_id, r.sku ?? '');
     // Не дублируем оплату при неоднозначной привязке SKU.
-    const sale = counts.get(key) === 1 ? sales.byProduct.get(key) : undefined;
+    const selected = costs.catalog.bySku.get(key);
+    const unique = counts.get(key) === 1 || (selected?.primary && !selected.ambiguous && selected.unitId === r.productId);
+    const sale = unique ? sales.byProduct.get(key) : undefined;
     if (sale) matched.add(key);
+    const book = sale ? costs.byProduct.get(key) : null;
+    const link = unique ? selected : undefined;
+    const current = link ? priceForParts(costs.catalog, linkParts(link, today), today).kopecks : null;
+    const reliable = coverage.salesComplete && (unique || !sales.byProduct.has(key) || (selected?.primary && !selected.ambiguous));
+    const net = book ? book.net : sale ? null : 0;
     const revenueRub = (sale?.gross ?? 0) / 100;
     const direct = assigned.get(r.productId);
     const cpcKopecks = direct?.spend ?? 0;
@@ -268,7 +283,11 @@ async function readProductAnalytics(
       refundsRub: (sale?.refunds ?? 0) / 100,
       returnedUnits: sale?.returnedUnits ?? 0,
       afterRefundsRub: ((sale?.gross ?? 0) - (sale?.refunds ?? 0)) / 100,
-      costRub: Number(r.cost_kopecks ?? 0) / 100,
+      costRub: (link ? current ?? 0 : Number(r.cost_kopecks ?? 0)) / 100,
+      currentCostKnown: link ? current !== null : Number(r.cost_kopecks ?? 0) > 0,
+      costOfSalesRub: reliable && net !== null ? net / 100 : null,
+      soldCostRub: reliable && book && net !== null ? book.sold / 100 : null,
+      costBasis: book?.basis ?? null,
       delivered,
       deliveredFbo: Number(r.delivered_fbo ?? 0),
       deliveredFbs: Number(r.delivered_fbs ?? 0),
@@ -293,11 +312,16 @@ async function readProductAnalytics(
   rows.sort((a, b) => b.revenueRub - a.revenueRub);
   const ad = adsTotals.breakdown;
   const unmatchedAdsRub = (Math.round(ad.cpcRub * 100) + Math.round(ad.cpoRub * 100) - linkedAds) / 100;
-  const productAdsComplete = coverage.adsComplete && !missingCpcDays && unmatchedAdsRub === 0;
   const unmatched = sales.byProduct.size - matched.size;
+  const cpoAllocated = !hasCpoExpense || (coverage.salesComplete && !unmatched &&
+    [...adsTotals.perAccountCpo].every(([id, charge]) => charge === 0 ||
+      [...cpo].some(([key, amount]) => key.startsWith(id + ':') && amount !== 0)));
+  const productAdsComplete = coverage.adsComplete && !missingCpcDays && unmatchedAdsRub === 0 &&
+    ad.absoluteResidualRub === 0 && cpoAllocated;
   for (const row of rows) {
     row.salesComplete = coverage.salesComplete && !unmatched;
     row.adsComplete = productAdsComplete;
+    row.cpoAllocated = cpoAllocated;
     if (!row.salesComplete || !productAdsComplete) row.drrPct = null;
   }
   const payload: OzonAnalyticsResponse = {
@@ -318,6 +342,7 @@ async function readProductAnalytics(
       splitGapRub: ad.splitGapRub,
       correctionRub: ad.correctionRub,
       residualRub: ad.residualRub,
+      absoluteResidualRub: ad.absoluteResidualRub,
       splitGapDays: ad.splitGapDays,
       delivered: active[0].fbo + active[0].fbs,
       deliveredFbo: active[0].fbo,
@@ -329,8 +354,9 @@ async function readProductAnalytics(
     },
     coverage: {
       ...coverage,
-      unmatchedAdsRub, unmatched, missingCpcDays, productAdsComplete,
-      missingCosts: rows.filter((r) => r.soldUnits > 0 && r.costRub <= 0).length,
+      unmatchedAdsRub, unmatched, missingCpcDays, productAdsComplete, cpoAllocated,
+      missingCosts: costs.summary.missing,
+      costs: costs.summary,
     },
     period: resolvedPeriod,
     adsSource: adsTotals.adsSource,

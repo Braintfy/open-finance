@@ -52,8 +52,8 @@ export type CostingDocKind =
   | 'return_in'
   | 'regrade'
   /**
-   * Продажа вне Ozon (WB / Яндекс.Маркет / сайты), заведённая импортом файла
-   * (§12.3). ОТДЕЛЬНЫЙ вид, а не writeoff: §1.8 запрещает смешивать потери и
+   * Продажа с собственного склада, в том числе Ozon FBS.
+   * ОТДЕЛЬНЫЙ вид, а не writeoff: §1.8 запрещает смешивать потери и
    * себестоимость проданного, а «списание» с точки зрения отчётов — потеря.
    */
   | 'sale';
@@ -932,6 +932,17 @@ export interface LotAllocResult {
 /** Дата-заглушка для партий без срока годности: уходят в конец FEFO-очереди. */
 const NO_EXPIRY = '9999-12-31';
 
+/** Общий порядок для разового списания и хронологической очереди реплея. */
+export function compareLots(a: BatchRef, b: BatchRef, policy: LotPolicy): number {
+  if (policy === 'fefo') {
+    const ea = a.expiresAt ?? NO_EXPIRY;
+    const eb = b.expiresAt ?? NO_EXPIRY;
+    if (ea !== eb) return ea < eb ? -1 : 1;
+  }
+  if (a.receivedAt !== b.receivedAt) return a.receivedAt < b.receivedAt ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
 /**
  * Порядок списания ШТУК из партий. FEFO по умолчанию — у БАДов это физика
  * склада, а не предпочтение. Инвариант §4.8.4: Σ batches.qty_left == qty_pool.
@@ -944,15 +955,7 @@ export function allocateLots(
   assertPositiveInt(qty, 'allocateLots.qty');
   const queue = [...batches]
     .filter((b) => b.qtyLeft > 0)
-    .sort((a, b) => {
-      if (policy === 'fefo') {
-        const ea = a.expiresAt ?? NO_EXPIRY;
-        const eb = b.expiresAt ?? NO_EXPIRY;
-        if (ea !== eb) return ea < eb ? -1 : 1;
-      }
-      if (a.receivedAt !== b.receivedAt) return a.receivedAt < b.receivedAt ? -1 : 1;
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-    });
+    .sort((a, b) => compareLots(a, b, policy));
 
   const alloc: LotAllocEntry[] = [];
   let left = qty;

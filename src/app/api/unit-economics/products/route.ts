@@ -3,10 +3,14 @@
 //   include=aggregates uses buyer payments for DRR and sold units for sales/month.
 import { NextResponse, type NextRequest } from 'next/server';
 import { sql } from 'drizzle-orm';
+import { requireStockWrite } from '@/lib/stock/access';
 import { requireTenantRoute } from '@/lib/auth/guards';
 import { analyticsAccountIds } from '@/lib/marketplaces/ozon/analytics-scope';
 import { getProductAnalytics } from '@/lib/marketplaces/ozon/product-analytics';
-import { resolveOzonQueryPeriod, validSalesRequest } from '@/lib/marketplaces/ozon/query-period';
+import { manualProductInput } from '@/lib/unit-economics/product-write';
+import { invalidateOzonAnalyticsCache } from '@/lib/marketplaces/ozon/analytics-cache';
+import { healthWindow, periodLabel } from '@/lib/marketplaces/ozon/stock-analytics';
+import { validSalesRequest } from '@/lib/marketplaces/ozon/query-period';
 import { productKey } from '@/lib/metrics/ozon-sales';
 import { db } from '@/lib/db/client';
 import {
@@ -28,17 +32,20 @@ export async function GET(req: NextRequest) {
     const marketplace =
       mp && (ALLOWED_MP as string[]).includes(mp) ? (mp as UnitMarketplace) : undefined;
     const limitRaw = Number(url.searchParams.get('limit') ?? 200);
-    const limit = Number.isFinite(limitRaw) ? Math.min(500, Math.max(1, limitRaw)) : 200;
+    const limit = Number.isInteger(limitRaw) ? Math.min(500, Math.max(1, limitRaw)) : 200;
     const accountId = url.searchParams.get('accountId');
     const includeAggregates = url.searchParams.get('include') === 'aggregates';
 
-    const period = resolveOzonQueryPeriod('30d');
+    const period = healthWindow(new Date());
     if (!validSalesRequest(period, accountId)) {
       return NextResponse.json({ ok: false, error: 'Некорректный магазин.' }, { status: 400 });
     }
-    const products = await listUnitProducts({ tenantId: session.tenantId, marketplace, limit, accountId });
+    const query = url.searchParams.get('q')?.trim().slice(0, 160);
+    const result = await listUnitProducts({ tenantId: session.tenantId, marketplace, limit: limit + 1, accountId, query });
+    const products = result.slice(0, limit);
+    const hasMore = result.length > limit;
     if (!includeAggregates || marketplace !== 'ozon' || products.length === 0) {
-      return NextResponse.json({ ok: true, products });
+      return NextResponse.json({ ok: true, products, hasMore }, { headers: { 'Cache-Control': 'private, no-store' } });
     }
 
     // Keep the 90-day buyout window separate. An order still in transit has no final outcome.
@@ -68,14 +75,15 @@ export async function GET(req: NextRequest) {
       const row = byProduct.get(p.id);
       return {
         ...p,
-        salesPerMonth: row && metrics.coverage.salesComplete && !metrics.coverage.unmatched ? row.soldUnits : null,
+        salesPerMonth: row && row.soldUnits >= 0 && metrics.coverage.salesComplete && !metrics.coverage.unmatched ? row.soldUnits : null,
         buyoutPct: p.marketplaceAccountId && p.article ?
           byOffer.get(productKey(p.marketplaceAccountId, p.article)) ?? null : null,
         drrPct: row?.drrPct == null ? null : Math.round(row.drrPct * 10) / 10,
       };
     });
 
-    return NextResponse.json({ ok: true, products: enriched });
+    return NextResponse.json({ ok: true, products: enriched, hasMore, periodLabel: periodLabel(period) },
+      { headers: { 'Cache-Control': 'private, no-store' } });
   } catch {
     console.error('[unit-economics] GET /products failed');
     return NextResponse.json(
@@ -87,34 +95,24 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const tenant = await requireTenantRoute();
+    const tenant = await requireStockWrite();
     if (!tenant.ok) return tenant.response;
     const session = tenant.ctx;
-    const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
-    if (!body) return NextResponse.json({ ok: false, error: 'Invalid body' }, { status: 400 });
-    const mp = String(body.marketplace ?? '');
-    if (!(ALLOWED_MP as string[]).includes(mp)) {
-      return NextResponse.json({ ok: false, error: 'Invalid marketplace' }, { status: 400 });
+    const body = manualProductInput.safeParse(await req.json().catch(() => null));
+    if (!body.success) {
+      return NextResponse.json({ ok: false, error: 'Проверьте реквизиты товара. Для подключённого магазина укажите только площадку, магазин, артикул и себестоимость.' }, { status: 400 });
     }
     const product = await upsertUnitProduct({
+      ...body.data,
       tenantId: session.tenantId,
       userId: session.userId,
-      marketplace: mp as UnitMarketplace,
-      article: typeof body.article === 'string' ? body.article : null,
-      sku: typeof body.sku === 'string' ? body.sku : null,
-      barcode: typeof body.barcode === 'string' ? body.barcode : null,
-      name: typeof body.name === 'string' ? body.name : '',
-      status: typeof body.status === 'string' ? body.status : null,
-      visibility: typeof body.visibility === 'string' ? body.visibility : null,
-      stockMarketplace: typeof body.stockMarketplace === 'number' ? body.stockMarketplace : 0,
-      stockOwn: typeof body.stockOwn === 'number' ? body.stockOwn : 0,
-      priceKopecks: typeof body.priceKopecks === 'number' ? body.priceKopecks : 0,
-      costKopecks: typeof body.costKopecks === 'number' ? body.costKopecks : 0,
-      volumeL: typeof body.volumeL === 'number' ? Math.round(body.volumeL * 100) : 0,
-      metadata: (body.metadata && typeof body.metadata === 'object'
-        ? (body.metadata as Record<string, unknown>)
-        : {}),
     });
+    if (!product) {
+      return NextResponse.json({ ok: false, error: 'Проверьте магазин и артикул. Себестоимость из склада редактируется на складе.' }, { status: 409 });
+    }
+    if (product.marketplace === 'ozon') {
+      await invalidateOzonAnalyticsCache(session.tenantId, product.marketplaceAccountId);
+    }
     return NextResponse.json({ ok: true, product });
   } catch {
     console.error('[unit-economics] POST /products failed');

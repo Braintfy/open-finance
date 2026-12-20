@@ -58,7 +58,8 @@ export function OzonSyncButton({
   const [progress, setProgress] = useState(0);
   const [completedMessage, setCompletedMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const pollRef = useRef<number | null>(null);
+  const onCompletedRef = useRef(onCompleted);
+  useEffect(() => { onCompletedRef.current = onCompleted; }, [onCompleted]);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -69,7 +70,7 @@ export function OzonSyncButton({
   }, []);
 
   const activeAccounts = accounts.filter((a) => a.status !== 'disabled');
-  // Резолвим pinned accountId: если он существует — используем, иначе fallback
+  // Do not substitute another shop for a saved account.
   const pinnedAccount = pinnedAccountIdRaw
     ? activeAccounts.find((a) => a.id === pinnedAccountIdRaw) ?? null
     : null;
@@ -90,15 +91,15 @@ export function OzonSyncButton({
         });
         const data = await res.json();
         if (!mountedRef.current) return;
-        if (data.ok) {
+        if (data.ok && data.jobId) {
           setActiveJobId(data.jobId);
         } else {
-          setErrorMessage(data.error ?? 'Ошибка запуска синхронизации');
+          setErrorMessage('Не удалось запустить синхронизацию.');
           setSyncingAccountId(null);
         }
-      } catch (e) {
+      } catch {
         if (!mountedRef.current) return;
-        setErrorMessage(e instanceof Error ? e.message : 'Network error');
+        setErrorMessage('Не удалось запустить синхронизацию.');
         setSyncingAccountId(null);
       }
     },
@@ -109,47 +110,46 @@ export function OzonSyncButton({
   useEffect(() => {
     if (!activeJobId || !syncingAccountId) return;
     let cancelled = false;
+    let timer: number | undefined;
+    let failures = 0;
     const tick = async () => {
       try {
-        const res = await fetch(
-          `/api/marketplaces/accounts/${syncingAccountId}/jobs/${activeJobId}`,
-        );
+        const res = await fetch(`/api/marketplaces/accounts/${syncingAccountId}/jobs/${activeJobId}`, {
+          cache: 'no-store',
+        });
         const data = await res.json();
         if (cancelled) return;
-        if (data.ok) {
-          const job: Job = data.job;
-          setProgress(job.itemsProcessed);
-          if (['success', 'partial', 'error'].includes(job.status)) {
-            setSyncingAccountId(null);
-            setActiveJobId(null);
-            if (job.status === 'error') {
-              setErrorMessage(job.errors?.[0]?.message ?? 'Синхронизация завершилась с ошибкой');
-            } else {
-              setCompletedMessage(
-                job.status === 'partial'
-                  ? `Готово с предупреждениями · ${job.itemsProcessed} элементов`
-                  : `Готово · ${job.itemsProcessed} элементов`,
-              );
-              setTimeout(() => setCompletedMessage(null), 5000);
-            }
-            await onCompleted({
-              accountId: syncingAccountId!,
-              status: job.status,
-            });
+        if (!res.ok || !data.ok || !data.job) throw new Error('Job unavailable');
+        failures = 0;
+        const job: Job = data.job;
+        setProgress(job.itemsProcessed);
+        if (['success', 'partial', 'error'].includes(job.status)) {
+          setSyncingAccountId(null);
+          setActiveJobId(null);
+          if (job.status !== 'success') {
+            setErrorMessage(job.status === 'partial'
+              ? 'Часть данных не обновилась. Проверьте синхронизацию в настройках.'
+              : 'Обновить данные не удалось. Проверьте подключение в настройках.');
+            return;
           }
+          setCompletedMessage(`Обработано · ${job.itemsProcessed}`);
+          void onCompletedRef.current({ accountId: syncingAccountId!, status: job.status });
+          return;
         }
       } catch {
-        // ignore
+        if (cancelled) return;
+        if (++failures >= 3) {
+          setErrorMessage('Статус недоступен. Проверьте синхронизацию в настройках.');
+          setSyncingAccountId(null);
+          setActiveJobId(null);
+          return;
+        }
       }
+      timer = window.setTimeout(tick, 1500);
     };
-    tick();
-    pollRef.current = window.setInterval(tick, 1500);
-    return () => {
-      cancelled = true;
-      if (pollRef.current) window.clearInterval(pollRef.current);
-      pollRef.current = null;
-    };
-  }, [activeJobId, syncingAccountId, onCompleted]);
+    void tick();
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [activeJobId, syncingAccountId]);
 
   const isRunning = Boolean(syncingAccountId);
 
@@ -173,9 +173,11 @@ export function OzonSyncButton({
     );
   }
 
-  // Если задан pinned accountId — синхронизируем только его, dropdown не нужен.
-  // Если pinned потерялся — рендерим обычное поведение (single/multi-account
-  // fallback), плюс показываем warning под кнопкой.
+  if (pinnedAccountMissing) {
+    return <span role="alert" className="text-xs text-amber-700 dark:text-amber-400">
+      Выберите доступный магазин в настройках блока.
+    </span>;
+  }
   if (pinnedAccount) {
     return (
       <div className="flex flex-col items-end gap-0.5">
@@ -219,12 +221,6 @@ export function OzonSyncButton({
           {isRunning ? <Loader2 className="animate-spin" /> : <Cloud />}
           {isRunning ? `${labelRunning} (${progress})` : labelIdle}
         </Button>
-        {pinnedAccountMissing && (
-          <span className="inline-flex items-center gap-1 text-[10px] text-amber-700 dark:text-amber-400">
-            <AlertTriangle className="h-3 w-3" /> Сохранённый магазин удалён —
-            используем {account.name}
-          </span>
-        )}
         {completedMessage && (
           <span className="inline-flex items-center gap-1 text-[10px] text-emerald-700 dark:text-emerald-400">
             <Check className="h-3 w-3" /> {completedMessage}

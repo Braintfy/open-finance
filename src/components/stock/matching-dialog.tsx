@@ -1,368 +1,157 @@
-// PURPOSE: Экран сопоставления «товар ↔ SKU канала» — шаг 3 переноса с бумаги
-// (docs/STOCK_MODULE_DESIGN.md §8). Здесь закрывается дыра «сшивки нет ни у
-// одного из 79 товаров» — один раз, руками, с подтверждением каждой строки.
-//
-// ДВА ПРАВИЛА, КОТОРЫЕ НЕЛЬЗЯ СМЯГЧАТЬ:
-//   1. Автоподбор (src/lib/stock/links.ts) МОЛЧИТ при неоднозначности и при
-//      расхождении дозировки. Пустая строка лучше, чем тихая сшивка
-//      «Спермидин 500 мг» с «Спермидин 250 мг» — она отравит себестоимость навсегда.
-//   2. qty_per_unit спрашивается ЗДЕСЬ и только здесь — это единственный момент,
-//      когда человек помнит, что «3 банки» это набор (§8 шаг 3, §10 риск 6).
-
+// PURPOSE: Link each Ozon shop + offer explicitly. Guesses, hidden rows and dosage mismatches never auto-save.
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link2, Loader2, Plus, Save } from 'lucide-react';
+import { useState } from 'react';
+import { Link2, Plus, Save, Undo2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
-import { Alert, AlertDescription } from '@/components/ui/alert';
-import { stockFetch } from './stock-api';
+import type { MatchingScreenRow } from '@/lib/stock/import-ozon';
+import type { MatchItem } from '@/lib/stock/links';
+import { stockQuantity } from './document-input';
+import { ItemPicker } from './stock-doc-dialog';
+import { stockFetch, type StockSaved } from './stock-api';
+import { Reading, useWarehouseData } from './warehouse-ui';
 
-type Candidate = {
-  itemId: string;
-  source: string;
-  confidence: number;
-  qtyPerUnit: number;
-  reason: string;
-};
+type Props = { open: boolean; onClose: () => void; onDone: (notice: string) => void; initialSearch?: string };
+type Screen = { rows: MatchingScreenRow[]; items: MatchItem[]; truncated?: boolean };
+type Choice = { revision: string; itemId: string; qty: string };
+const key = (row: MatchingScreenRow) => JSON.stringify([row.accountId, row.externalId, row.externalSku]);
+const validQty = (raw: string) => (stockQuantity(raw) ?? 1000) <= 999;
+const common = (row: MatchingScreenRow, qty: string) => ({
+  revision: row.revision, channel: 'ozon', scopeKey: row.accountId, accountId: row.accountId, unitProductId: row.unitProductId,
+  externalId: row.externalId, externalSku: row.externalSku, qtyPerUnit: stockQuantity(qty), matchSource: 'manual',
+});
 
-type ScreenRow = {
-  externalId: string;
-  externalSku: string | null;
-  name: string | null;
-  barcode: string | null;
-  accountId: string | null;
-  channelQty: number;
-  linkedItemId: string | null;
-  suggestion: (Candidate & { ambiguous: boolean }) | null;
-  candidates: Candidate[];
-};
+export function MatchingDialog(props: Props) {
+  return props.open ? <OpenMatching {...props} /> : null;
+}
 
-type ScreenResponse = {
-  rows: ScreenRow[];
-  items: Array<{ id: string; sku: string; name: string }>;
-};
-
-/** Значение «не сопоставлять» в Select — пустая строка в Radix запрещена. */
-const NONE = '__none__';
-
-export function MatchingDialog({
-  open,
-  onClose,
-  onDone,
-}: {
-  open: boolean;
-  onClose: () => void;
-  onDone: () => void;
-}) {
-  const [data, setData] = useState<ScreenResponse | null>(null);
-  const [choice, setChoice] = useState<Record<string, string>>({});
-  const [qtyPerUnit, setQtyPerUnit] = useState<Record<string, number>>({});
-  const [search, setSearch] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    const res = await stockFetch<ScreenResponse>('/api/stock/links?mode=screen');
-    setLoading(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setData(res.data);
-    // Предзаполняем ТОЛЬКО однозначные автоподборы: неоднозначные остаются
-    // пустыми и ждут человека.
-    const nextChoice: Record<string, string> = {};
-    const nextQty: Record<string, number> = {};
-    for (const row of res.data.rows) {
-      if (row.suggestion) {
-        nextChoice[row.externalId] = row.suggestion.itemId;
-        nextQty[row.externalId] = row.suggestion.qtyPerUnit;
-      } else {
-        nextQty[row.externalId] = 1;
-      }
-    }
-    setChoice(nextChoice);
-    setQtyPerUnit(nextQty);
-  }, []);
-
-  useEffect(() => {
-    if (open) {
-      setNotice(null);
-      load();
-    }
-  }, [open, load]);
-
-  const itemById = useMemo(
-    () => new Map((data?.items ?? []).map((i) => [i.id, i])),
-    [data],
-  );
-
-  const visible = useMemo(() => {
-    const rows = data?.rows ?? [];
-    const q = search.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter(
-      (r) =>
-        r.externalId.toLowerCase().includes(q) ||
-        (r.name ?? '').toLowerCase().includes(q),
-    );
-  }, [data, search]);
-
-  const readyCount = useMemo(
-    () => Object.values(choice).filter((v) => v && v !== NONE).length,
-    [choice],
-  );
-
-  async function save() {
-    const links = Object.entries(choice)
-      .filter(([, itemId]) => itemId && itemId !== NONE)
-      .map(([externalId, itemId]) => {
-        const row = data?.rows.find((r) => r.externalId === externalId);
-        return {
-          itemId,
-          channel: 'ozon' as const,
-          scopeKey: row?.accountId ?? '-',
-          externalId,
-          externalSku: row?.externalSku ?? null,
-          qtyPerUnit: Math.max(1, qtyPerUnit[externalId] ?? 1),
-          accountId: row?.accountId ?? null,
-          matchSource: 'manual' as const,
-          matchConfidence: 100,
-        };
-      });
-    if (links.length === 0) return;
-
-    setSaving(true);
-    setError(null);
-    const res = await stockFetch<{ saved: number }>('/api/stock/links', {
-      method: 'POST',
-      body: JSON.stringify({ links }),
+function OpenMatching({ onClose, onDone, initialSearch }: Props) {
+  const [choices, setChoices] = useState<Record<string, Choice>>({});
+  const [query, setQuery] = useState(initialSearch ?? '');
+  const [all, setAll] = useState(Boolean(initialSearch));
+  const [limit, setLimit] = useState(30);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState('');
+  const [notice, setNotice] = useState('');
+  const [create, setCreate] = useState<MatchingScreenRow | null>(null);
+  const [discard, setDiscard] = useState(false);
+  const { data, error, refresh } = useWarehouseData<Screen>('/api/stock/links?mode=screen&includeLinked=1&limit=1000');
+  const products = data?.items ?? [];
+  const rows = data?.rows ?? [];
+  const search = query.trim().toLocaleLowerCase('ru');
+  const matches = rows.filter((r) => (all || !r.linkedItemId || r.needsRepair) &&
+    [r.externalId, r.externalSku, r.name, r.shop].join(' ').toLocaleLowerCase('ru').includes(search));
+  const active = rows.filter((row) => !!choices[key(row)]);
+  const links = active.map((row) => {
+    const choice = choices[key(row)];
+    return { ...common(row, choice.qty), itemId: choice.itemId };
+  });
+  const hidden = active.filter((row) => !matches.slice(0, limit).includes(row)).length;
+  const invalid = active.some((r) => !choices[key(r)].itemId || !validQty(choices[key(r)].qty));
+  const stale = Object.keys(choices).length !== active.length ||
+    active.some((r) => r.revision !== choices[key(r)].revision);
+  const close = () => {
+    if (busy) return;
+    if (create) setCreate(null);
+    else if (active.length) setDiscard(true);
+    else onClose();
+  };
+  const submit = async () => {
+    if (busy || stale || invalid || (!create && !links.length)) return;
+    const payload = create ? { createItem: {
+      sku: create.externalId, name: create.name || create.externalId, barcode: create.barcode, link: common(create, '1'),
+    } } : { links };
+    setBusy(true); setProblem(''); setNotice('');
+    const res = await stockFetch<Pick<StockSaved, 'warehouse'>>('/api/stock/links', {
+      method: 'POST', body: JSON.stringify(payload),
     });
-    setSaving(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setNotice(`Сохранено сшивок: ${res.data.saved}`);
-    onDone();
-    load();
-  }
+    setBusy(false);
+    if (!res.ok) { setProblem(res.error); setCreate(null); return; }
+    const n = res.data.warehouse;
+    const message = 'Сохранено привязок · ' + (create ? 1 : links.length) +
+      (n?.delayed ? '. Сверка отложена.' : n?.sales || n?.returns ? `. Списаний — ${n.sales}, возвратов — ${n.returns}.` : '');
+    setNotice(message);
+    setCreate(null); setChoices({}); onDone(message); refresh();
+  };
 
-  async function createItem(row: ScreenRow) {
-    setSaving(true);
-    setError(null);
-    const res = await stockFetch<{ itemId: string }>('/api/stock/links', {
-      method: 'POST',
-      body: JSON.stringify({
-        createItem: {
-          sku: row.externalId,
-          name: row.name ?? row.externalId,
-          barcode: row.barcode,
-          link: {
-            channel: 'ozon',
-            scopeKey: row.accountId ?? '-',
-            externalId: row.externalId,
-            externalSku: row.externalSku,
-            qtyPerUnit: Math.max(1, qtyPerUnit[row.externalId] ?? 1),
-            accountId: row.accountId,
-            matchSource: 'manual',
-            matchConfidence: 100,
-          },
-        },
-      }),
-    });
-    setSaving(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    onDone();
-    load();
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-5xl">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <Link2 className="h-4 w-4" /> Сопоставление с каналом
-          </DialogTitle>
-          <DialogDescription>
-            Слева — позиции Ozon без сшивки, справа — наша номенклатура. Автоподбор
-            заполнил только те строки, где совпадение однозначно; остальные решает
-            человек.
-          </DialogDescription>
-        </DialogHeader>
-
-        <div className="min-w-0 space-y-3">
-          {error && (
-            <Alert variant="destructive">
-              <AlertDescription>{error}</AlertDescription>
-            </Alert>
-          )}
-          {notice && (
-            <Alert>
-              <AlertDescription>{notice}</AlertDescription>
-            </Alert>
-          )}
-
-          <div className="flex items-center gap-2">
-            <Input
-              placeholder="Поиск по артикулу или названию"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-            <span className="shrink-0 text-[11px] text-muted-foreground">
-              Готово к сохранению: {readyCount}
-            </span>
-          </div>
-
-          <div className="max-h-[50vh] min-w-0 overflow-auto rounded border border-border/60">
-            {loading ? (
-              <div className="flex items-center justify-center gap-2 p-6 text-[12px] text-muted-foreground">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Подбираем кандидатов…
-              </div>
-            ) : visible.length === 0 ? (
-              <div className="p-6 text-center text-[12px] text-muted-foreground">
-                Несопоставленных позиций нет — весь канал сшит.
-              </div>
-            ) : (
-              <table className="w-full text-[12px]">
-                <thead className="sticky top-0 z-10 isolate bg-muted text-[10px] uppercase tracking-wider text-muted-foreground">
-                  <tr>
-                    <th className="px-2 py-1.5 text-left font-medium">Позиция канала</th>
-                    <th className="w-20 px-2 py-1.5 text-right font-medium">Остаток</th>
-                    <th className="w-[38%] px-2 py-1.5 text-left font-medium">Наш товар</th>
-                    <th className="w-20 px-2 py-1.5 text-right font-medium">Ед. в карт.</th>
-                    <th className="w-20 px-2 py-1.5 text-left font-medium">Подбор</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/40">
-                  {visible.map((row) => {
-                    const value = choice[row.externalId] ?? NONE;
-                    const options = row.candidates.length > 0 ? row.candidates : [];
-                    const optionIds = new Set(options.map((c) => c.itemId));
-                    return (
-                      <tr key={row.externalId}>
-                        <td className="min-w-0 px-2 py-1.5">
-                          <div className="line-clamp-1">{row.name ?? row.externalId}</div>
-                          <div className="font-mono text-[10px] text-muted-foreground">
-                            {row.externalId}
-                          </div>
-                        </td>
-                        <td className="px-2 py-1.5 text-right tabular-nums">
-                          {row.channelQty.toLocaleString('ru-RU')}
-                        </td>
-                        <td className="min-w-0 px-2 py-1.5">
-                          <div className="flex min-w-0 items-center gap-1">
-                            <Select
-                              value={value}
-                              onValueChange={(v) => {
-                                setChoice((prev) => ({ ...prev, [row.externalId]: v }));
-                                const cand = options.find((c) => c.itemId === v);
-                                if (cand) {
-                                  setQtyPerUnit((prev) => ({
-                                    ...prev,
-                                    [row.externalId]: cand.qtyPerUnit,
-                                  }));
-                                }
-                              }}
-                            >
-                              <SelectTrigger className="h-7 min-w-0 flex-1 text-[12px]">
-                                <SelectValue placeholder="Не сопоставлено" />
-                              </SelectTrigger>
-                              <SelectContent>
-                                <SelectItem value={NONE}>Не сопоставлять</SelectItem>
-                                {options.map((c) => (
-                                  <SelectItem key={c.itemId} value={c.itemId}>
-                                    {itemById.get(c.itemId)?.name ?? c.itemId} ·{' '}
-                                    {c.confidence}%
-                                  </SelectItem>
-                                ))}
-                                {(data?.items ?? [])
-                                  .filter((i) => !optionIds.has(i.id))
-                                  .slice(0, 200)
-                                  .map((i) => (
-                                    <SelectItem key={i.id} value={i.id}>
-                                      {i.name || i.sku}
-                                    </SelectItem>
-                                  ))}
-                              </SelectContent>
-                            </Select>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              className="h-7 shrink-0 px-1.5"
-                              title="Завести новый товар из этой позиции"
-                              onClick={() => createItem(row)}
-                              disabled={saving}
-                            >
-                              <Plus className="h-3.5 w-3.5" />
-                            </Button>
-                          </div>
-                        </td>
-                        <td className="px-2 py-1.5 text-right">
-                          <input
-                            type="number"
-                            min={1}
-                            max={99}
-                            value={qtyPerUnit[row.externalId] ?? 1}
-                            onChange={(e) =>
-                              setQtyPerUnit((prev) => ({
-                                ...prev,
-                                [row.externalId]: Math.max(1, Number(e.target.value) || 1),
-                              }))
-                            }
-                            className="h-6 w-14 rounded border border-border bg-background px-1 text-right text-[12px] tabular-nums"
-                          />
-                        </td>
-                        <td className="px-2 py-1.5 text-[10px] text-muted-foreground">
-                          {row.suggestion ? row.suggestion.reason : 'решает человек'}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            )}
-          </div>
+  return <Dialog open onOpenChange={(o) => { if (!o) close(); }}>
+    <DialogContent className="grid max-h-[94dvh] w-[calc(100%-1rem)] max-w-4xl grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden rounded-xl p-0">
+      <DialogHeader className="min-w-0 border-b p-4 pr-9 text-left">
+        <DialogTitle className="flex items-center gap-2"><Link2 className="size-4" />Сопоставление с Ozon</DialogTitle>
+        <DialogDescription>Выберите товар и количество на одну продажу. После сохранения склад сверит продажи FBS. Состав комплектов меняется в «Себестоимости».</DialogDescription>
+        <div className="flex min-w-0 flex-wrap items-center gap-3 pt-1" inert={busy || !!create || discard}>
+          <Input aria-label="Найти карточку Ozon" type="search" disabled={busy || !!create || discard} className="min-w-44 flex-1" placeholder="Артикул, SKU или название" value={query}
+            onChange={(e) => { setQuery(e.target.value); setLimit(30); }} />
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" disabled={busy || !!create || discard} checked={all}
+            onChange={(e) => { setAll(e.target.checked); setLimit(30); }} />Включая привязанные</label>
         </div>
-
-        <DialogFooter>
-          <Button variant="ghost" onClick={onClose}>
-            Закрыть
-          </Button>
-          <Button onClick={save} disabled={saving || readyCount === 0}>
-            {saving ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Save className="h-3.5 w-3.5" />
-            )}
-            Сохранить сшивки ({readyCount})
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
+      </DialogHeader>
+      <div className="min-h-24 min-w-0 divide-y overflow-y-auto overscroll-contain" inert={busy || !!create || discard}>
+        {!data ? <Reading error={error} refresh={refresh} /> : <>
+          {!matches.length && <p className="p-6 text-center text-sm text-muted-foreground">
+            {query ? 'Нет совпадений' : all ? 'Карточек Ozon пока нет' : 'Все загруженные карточки привязаны'}
+          </p>}
+          {matches.slice(0, limit).map((r, index) => {
+            const id = key(r);
+            const selected = choices[id];
+            const value = selected?.itemId ?? r.linkedItemId ?? '';
+            const qty = selected?.qty ?? String(r.linkedQty);
+            const patch = (change: Partial<Choice>) => {
+              setProblem(''); setNotice('');
+              setChoices((old) => ({ ...old, [id]: { revision: r.revision, itemId: value, qty, ...change } }));
+            };
+            return <article key={id} inert={busy || !!create || discard} className="grid min-w-0 items-center gap-3 p-4 text-sm sm:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
+              <div className="min-w-0">
+                <h3 className="line-clamp-2 break-words font-medium">{r.name || r.externalId}</h3>
+                <p className="break-words text-xs text-muted-foreground">{r.shop} · {r.externalId} · SKU {r.externalSku ?? '—'} · FBO {r.fbo ?? '—'} · FBS {r.fbs ?? '—'}</p>
+                {r.needsRepair && <p className="text-xs text-amber-700 dark:text-amber-300">Проверьте новый SKU и выберите товар заново</p>}
+              </div>
+              {r.linkedItemId && !r.needsRepair ? <div className="min-w-0 break-words text-xs text-muted-foreground">
+                <div>Связано с {products.find((p) => p.id === r.linkedItemId)?.sku ?? 'товаром склада'}</div>
+                Состав и количество меняются с выбранной даты в «Себестоимости и комплектах».
+              </div> : <div className="min-w-0 space-y-1">
+                <div className="flex items-end gap-2">
+                  <div className="min-w-0 flex-1"><ItemPicker items={products} index={index} value={value}
+                    onChange={(itemId) => patch({ itemId, qty: String(r.candidates.find((c) => c.itemId === itemId)?.qtyPerUnit ?? r.linkedQty) })} /></div>
+                  <label className="grid w-16 shrink-0 gap-1 text-xs text-muted-foreground">Единиц
+                    <Input className="h-8 px-2 text-foreground" value={qty} aria-label={'Единиц для ' + r.externalId} maxLength={3}
+                      inputMode="numeric" aria-invalid={!validQty(qty)} onChange={(e) => patch({ qty: e.target.value })} />
+                  </label>
+                </div>
+                {selected ? <Button variant="link" size="sm" className="h-7 px-0" onClick={() => {
+                  setChoices((old) => { const next = { ...old }; delete next[id]; return next; });
+                }}><Undo2 />Сбросить</Button> : !value && <div className="flex flex-wrap items-center gap-2">
+                  {r.suggestion && !r.suggestion.ambiguous && <Button className="h-auto max-w-full whitespace-normal px-0 text-left" size="sm" variant="link"
+                    onClick={() => patch({ itemId: r.suggestion!.itemId, qty: String(r.suggestion!.qtyPerUnit) })}>
+                    Подставить {products.find((p) => p.id === r.suggestion?.itemId)?.sku} × {r.suggestion.qtyPerUnit}
+                  </Button>}
+                  <Button className="h-7 px-1" size="sm" variant="ghost" disabled={!!active.length || r.externalId.length > 80} title={active.length ? 'Сначала сохраните или сбросьте выбранные привязки' : undefined}
+                    onClick={() => setCreate(r)}><Plus />Создать товар</Button>
+                </div>}
+              </div>}
+            </article>;
+          })}
+          {matches.length > limit && <Button className="w-full" variant="ghost" onClick={() => setLimit(limit + 30)}>Ещё позиции</Button>}
+          {data.truncated && <p className="p-3 text-xs text-muted-foreground">Показаны первые 1 000 карточек. Сначала сопоставьте позиции без привязок.</p>}
+        </>}
+      </div>
+      <DialogFooter className="min-w-0 gap-2 border-t p-4 sm:items-center">
+        <div role="status" className="min-w-0 flex-1 break-words text-xs">
+          {discard ? 'Закрыть без сохранения привязок?' : create ? 'Создать товар ' + create.externalId + ' и учитывать по одной единице на продажу?' :
+            problem || notice || (stale ? 'Список обновился, откройте форму заново.' : invalid ? 'Выберите товар и количество от 1 до 999.' :
+            'Выбрано · ' + active.length + (hidden ? ' · Вне списка ' + hidden : ''))}
+        </div>
+        <div className="flex flex-wrap justify-end gap-2">
+          {discard ? <><Button variant="outline" onClick={() => setDiscard(false)}>Продолжить</Button>
+            <Button variant="destructive" onClick={onClose}>Закрыть</Button></> : <>
+            <Button variant="outline" onClick={close} disabled={busy}>{create ? 'Отмена' : 'Закрыть'}</Button>
+            <Button onClick={submit} disabled={busy || stale || invalid || (!create && !active.length)}><Save />
+              {busy ? 'Сохраняем…' : create ? 'Создать и связать' : 'Сохранить привязки'}</Button>
+          </>}
+        </div>
+      </DialogFooter>
+    </DialogContent>
+  </Dialog>;
 }

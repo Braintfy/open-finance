@@ -1,7 +1,10 @@
 // PURPOSE: Shared period, scoped request, publication and accessible table controls for Ozon ads.
 'use client';
 
+import { selectOzonShop } from '@/lib/marketplaces/ozon/shop-selection';
+
 import { formatAnalyticsPercent } from '@/lib/marketplaces/ozon/analytics-values';
+import { periodDays } from '@/lib/metrics/period';
 import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { useQuery } from '@tanstack/react-query';
@@ -21,7 +24,7 @@ import { useBlockPeriod, type PeriodOverride } from '@/lib/blocks/use-block-peri
 import { ozonPeriodOverride, ozonPeriodPatch } from '@/lib/blocks/analytics-period';
 import { useOzonSyncListener } from '@/lib/blocks/use-ozon-sync-listener';
 import {
-  adFields, adValues, type AdKind, type AdReport, type AdSummary,
+  adFields, adValues, type AdKind, type AdReport, type AdSummary, type CampaignCoverage,
 } from '@/lib/marketplaces/ozon/ads-analytics';
 import {
   describeOzonQueryPeriod, ozonPeriodToSearchParams, resolveOzonQueryPeriod, validSalesRequest,
@@ -92,6 +95,12 @@ function sourceLabel(kind: AdKind, summary: AdSummary | undefined) {
   return 'Performance · рекламный кабинет';
 }
 
+function campaignCoverage(c: CampaignCoverage) {
+  const dates = 'Дней с подтверждённым расходом кабинета ' + c.expenseDays + ' из ' + c.requested +
+    ' · с отчётом по SKU ' + c.attributionDays + ' из ' + c.requested + '.';
+  return c.mixedDays ? dates + ' Дней с пересечением сводки и детализации ' + c.mixedDays + '.' : dates;
+}
+
 function resolveRange(period: PeriodValue) {
   try {
     const range = resolveOzonQueryPeriod(period.preset, period.customFrom, period.customTo);
@@ -113,7 +122,7 @@ export function useAdReport<K extends AdKind>(kind: K, props: BlockRenderProps, 
     onConfigChange: savePeriod,
   });
   const accounts = useMarketplaceAccounts({ marketplace: 'ozon' });
-  const account = accounts.accounts.find((a) => a.id === config.accountId);
+  const account = selectOzonShop(accounts.accounts, config.accountId);
   const range = resolveRange(period.period);
   const url = range && account?.perfConnected ? '/api/marketplaces/ozon/' + kind + '?' +
     ozonPeriodToSearchParams(range, {
@@ -150,13 +159,14 @@ export function useAdReport<K extends AdKind>(kind: K, props: BlockRenderProps, 
   const source = sourceLabel(kind, data?.summary);
   const fields = adFields(kind);
   useBlockValuePublisher(instance.id, {
-    ...adValues(kind, data?.summary ?? null), label: title,
+    ...adValues(kind, data?.summary ?? null, data?.period), label: title,
     __labels: fields.map((f) => f.name + '=' + f.label).join(','),
     __money: fields.filter((f) => f.format === 'money').map((f) => f.name).join(','),
     __periodKey: formatPeriodKey(period.period),
     __aiContext: data ? [
-      title, account?.name, dates, source, 'Дней с данными ' + data.summary.days,
-      'Итоги по всей выборке. Продажи по рекламе и оплаты покупателей могут различаться.',
+      title, account?.name, dates, source, data.summary.coverage ? campaignCoverage(data.summary.coverage)
+        : 'Дней с данными ' + data.summary.days + ' из ' + periodDays(data.period),
+      'Пропуски не означают ноль. Продажи по рекламе и оплаты покупателей могут различаться.',
       kind === 'campaigns' ? 'ДРР и продажи рассчитаны только по отчёту SKU.' : '',
       kind === 'search-phrases' && !data.rows.length ? 'Для поиска Ozon передаёт только показы и клики.' : '',
     ].filter(Boolean).join(' · ') : null,
@@ -174,7 +184,7 @@ export function useAdReport<K extends AdKind>(kind: K, props: BlockRenderProps, 
     data, title, dates, source, kind, period, loading, refresh, message, account,
     showLink: !loading && !accounts.error && (!accounts.accounts.length || (account && !account.perfConnected)),
     canRefresh: enabled || !!accounts.error,
-    requestedDays: range ? (Date.parse(range.toDateExclusive) - Date.parse(range.fromDate)) / 86400000 : 0,
+    requestedDays: range ? periodDays(range) : 0,
   };
 }
 
@@ -182,13 +192,16 @@ function Summary({ kind, total }: { kind: AdKind; total: AdSummary }) {
   const fmt = useAdFormatting();
   const phrases = kind === 'search-phrases';
   const campaign = kind === 'campaigns';
+  const c = total.coverage;
+  const partialExpense = c && c.expenseDays < c.requested;
+  const partialSku = c && c.attributionDays < c.requested && total.ordersKopecks !== null;
   const items = phrases ? [
     ['Запросы', fmt.qty(total.count)], ['Показы', fmt.qty(total.views)],
     ['Клики', fmt.qty(total.clicks)], ['CTR', fmt.pct(total.ctrPct)],
   ] : [
-    [campaign ? 'Общий расход' : 'Расход по SKU', fmt.money(total.expenseKopecks)],
-    ['Из рекламы, шт.', fmt.qty(total.orders)],
-    ['По рекламе', fmt.money(total.ordersKopecks)],
+    [campaign ? (partialExpense ? 'Расход · неполный' : 'Общий расход') : 'Расход по SKU', fmt.money(total.expenseKopecks)],
+    [partialSku ? 'Из рекламы, шт. · часть' : 'Из рекламы, шт.', fmt.qty(total.orders)],
+    [partialSku ? 'По рекламе · часть' : 'По рекламе', fmt.money(total.ordersKopecks)],
     ['ДРР по рекламе', fmt.pct(total.drrPct)],
   ];
   return (
@@ -212,6 +225,7 @@ export function AdFrame({ model, children, controls }: {
   const { title, account, dates, source, data, kind, period, loading, message, requestedDays } = model;
   const { money } = useAdFormatting();
   const summary = data?.summary;
+  const coverage = summary?.coverage;
   const sales = data?.buyerCoverage;
   const noSync = account?.perfStatus === 'error';
   const partial = !!summary && summary.days < requestedDays;
@@ -257,15 +271,21 @@ export function AdFrame({ model, children, controls }: {
               {isCampaign && <p>
                 {summary.moneyKopecks !== null && <>Деньги {money(summary.moneyKopecks)} · Бонусы {money(summary.bonusKopecks)}. </>}
                 {summary.attributionExpenseKopecks !== null
-                  ? <>Продажи и ДРР промо — по отчёту Performance с расходом {money(summary.attributionExpenseKopecks)}. Эти продажи не прибавляются к оплатам покупателей.</>
+                  ? <>Расход в отчёте по SKU {money(summary.attributionExpenseKopecks)}. Продажи по рекламе не прибавляются к оплатам покупателей.</>
                   : 'Нет отчёта по продажам SKU.'}
                 {' '}Статусы и бюджеты на последнюю синхронизацию.
               </p>}
+              {coverage && (coverage.expenseDays < coverage.requested || coverage.attributionDays < coverage.requested) && (
+                <p className="text-amber-800 dark:text-amber-300">{campaignCoverage(coverage)}
+                  {coverage.attributionDays < coverage.requested && <> Общая ДРР промо недоступна.</>}
+                  {' '}Неполные суммы в формулы не передаются.
+                </p>
+              )}
               {isTop && <p>«Все оплаты» — деньги покупателей до возвратов. Performance отдельно показывает продажи, которые Ozon связал с рекламой. В выручку они повторно не входят.</p>}
               {kind === 'search-phrases' && <p>Поиск с оплатой за клик. Ozon передаёт показы и клики без сумм продаж и расходов.</p>}
               {!isCampaign && summary.count !== null && data.rows.length < summary.count &&
                 <p>Показано {data.rows.length} из {summary.count} {isTop ? 'по расходу' : 'по кликам'}. Итоги по всем строкам.</p>}
-              {partial && <p className="text-amber-800 dark:text-amber-300">Дней с данными Performance — {summary.days} из {requestedDays}
+              {!coverage && partial && <p className="text-amber-800 dark:text-amber-300">Дней с данными Performance — {summary.days} из {requestedDays}
                 {summary.through && <>, по {summary.through.split('-').reverse().join('.')}</>}.</p>}
               {sales && (sales.days < sales.requested || sales.rejected > 0) &&
                 <p className="text-amber-800 dark:text-amber-300">Дней с начислениями — {sales.days} из {sales.requested}.

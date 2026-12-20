@@ -29,6 +29,7 @@ export type OzonAdsBreakdown = {
   corrections: Array<{ date: string; kopecks: number }>;
   correctionRub: number;
   residualRub: number | null;
+  absoluteResidualRub: number | null;
   cpcRub: number;
   cpoRub: number;
   moneyRub: number;
@@ -189,6 +190,7 @@ export async function getOzonAdsTotals(args: {
       missingCpcDays: Math.max(missing.size, perf.missingCpcDays),
       corrections,
       correctionRub: correction / 100,
+      absoluteResidualRub: perf.absoluteResidual === null ? null : perf.absoluteResidual / 100,
       residualRub: perf.splitGap === null ? null : (perf.splitGap + correction) / 100,
       cpcRub: perf.cpc / 100,
       cpoRub: perf.cpo / 100,

@@ -17,7 +17,7 @@ async function fetchAccounts(marketplace?: MarketplaceKind): Promise<AccountPubl
   const data = await res.json();
   if (!data.ok) throw new Error(data.error ?? 'Failed to load accounts');
   const accounts = data.accounts as AccountPublic[];
-  // Ozon dashboards pick the first store. Never replace it with a transfer-only source.
+  // Analytics and calculators cannot select transfer-only credentials.
   return marketplace === 'ozon' ? accounts.filter((a) => !isTransferOnly(a.syncSettings)) : accounts;
 }
 

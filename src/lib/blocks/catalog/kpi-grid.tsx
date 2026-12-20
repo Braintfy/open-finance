@@ -37,7 +37,7 @@ import { useBlockPeriod } from '../use-block-period';
 import { useEffectiveSource } from '../page-source-context';
 import { useBlockValuePublisher } from '../values';
 import { useCashflowKpiLite } from '../virtual-sources';
-import { useBoundTxFilters, type BoundFilters } from '../use-bound-tx-filters';
+import { useBoundTxFilters } from '../use-bound-tx-filters';
 import { EmptySourcePlaceholder } from '@/components/blocks/empty-source-placeholder';
 import { DEFAULT_SOURCE_BINDING } from '../source-binding';
 import { KpiGridSettings } from './kpi-grid-settings';
@@ -257,50 +257,20 @@ function KpiCellRender({
     cell.sourceOverride === undefined ? undefined : cell.sourceOverride,
   );
 
-  // Резолвинг binding: 'empty' → skipFetch, 'block' → period+source из источника,
-  // 'global' → page-level. ПРИМЕЧАНИЕ: kpi.grid использует `useCashflowKpiLite`,
-  // который не поддерживает counterparty/categoryName-фильтры — поэтому из
-  // bound фильтров используются только period и source.
-  const isBoundMissing =
-    effectiveBinding.mode === 'block' && boundFilters?.kind === 'missing';
+  const filters = boundFilters?.kind === 'filters' ? boundFilters.filters : null;
+  const isBoundMissing = effectiveBinding.mode === 'block' && !filters;
   const skipFetch = effectiveBinding.mode === 'empty' || isBoundMissing;
-  let period = pagePeriod;
-  let source: string | null = pageSource;
-  if (
-    effectiveBinding.mode === 'block' &&
-    boundFilters &&
-    boundFilters.kind === 'filters'
-  ) {
-    const f: BoundFilters = boundFilters.filters;
-    period = f.period ?? pagePeriod;
-    source = f.source === undefined ? pageSource : f.source;
-  }
-  const liteSource = skipFetch ? null : source;
-
-  // Загружаем все 3 lite-KPI без условий (стабильный порядок hooks).
-  // По cell.metric — берём нужное значение из них.
-  const incomeKpi = useCashflowKpiLite('income', period, liteSource);
-  const expenseKpi = useCashflowKpiLite('expense', period, liteSource);
-  const balanceKpi = useCashflowKpiLite('balance', period, liteSource);
-
-  // ВНИМАНИЕ: API возвращает money-метрики в КОПЕЙКАХ.
-  // Внутри храним «как есть» (для bindings → __money convention),
-  // а делим на 100 только в момент display через formatValue(... isMoney).
-  let value: number | null = null;
-  let previous: number | null = null;
-  if (cell.metric === 'income') {
-    value = incomeKpi?.current ?? null;
-    previous = incomeKpi?.previous ?? null;
-  } else if (cell.metric === 'expense') {
-    value = expenseKpi?.current ?? null;
-    previous = expenseKpi?.previous ?? null;
-  } else if (cell.metric === 'balance') {
-    value = balanceKpi?.current ?? null;
-    previous = balanceKpi?.previous ?? null;
-  } else if (cell.metric === 'count') {
-    value = (incomeKpi?.count ?? 0) + (expenseKpi?.count ?? 0);
-    previous = (incomeKpi?.prevCount ?? 0) + (expenseKpi?.prevCount ?? 0);
-  }
+  const period = filters?.period ?? pagePeriod;
+  const source = filters?.source === undefined ? pageSource : filters.source;
+  // Balance already includes both transaction counts. A single response cannot mix two periods.
+  const metric = cell.metric === 'count' ? (filters?.type ?? 'balance') : cell.metric;
+  const kpi = useCashflowKpiLite(metric, period, source, {
+    disabled: skipFetch,
+    counterparty: filters?.counterparty,
+    categoryName: filters?.categoryName,
+  });
+  const value = (cell.metric === 'count' ? kpi?.count : kpi?.current) ?? null;
+  const previous = (cell.metric === 'count' ? kpi?.prevCount : kpi?.previous) ?? null;
 
   const defaults = METRIC_DEFAULTS[cell.metric];
   const label = cell.label ?? defaults.label;
@@ -473,7 +443,7 @@ function RenderKpiGrid({ instance }: BlockRenderProps) {
     const out: Record<string, number | string | null> = {};
     const moneyKeys: string[] = [];
     config.cells.forEach((cell) => {
-      const v = cellValues[cell.id];
+      const v = allCellsInheritEmpty ? undefined : cellValues[cell.id];
       if (!v) return;
       const key = `cells.${cell.id}.value`;
       const labelKey = `cells.${cell.id}.label`;
@@ -485,14 +455,15 @@ function RenderKpiGrid({ instance }: BlockRenderProps) {
     });
     out.label = config.title;
     // value по умолчанию — первая ячейка (для удобства бинда).
-    if (config.cells[0] && cellValues[config.cells[0].id]) {
+    if (!allCellsInheritEmpty && config.cells[0] && cellValues[config.cells[0].id]) {
       out.value = cellValues[config.cells[0].id].value;
       // Если первая ячейка — money, добавим алиас `value` в __money.
       if (cellValues[config.cells[0].id].isMoney) moneyKeys.push('value');
     }
     out.__money = moneyKeys.join(',');
+    if (!Object.hasOwn(out, 'value')) out.value = null;
     return out;
-  }, [config.cells, config.title, cellValues]);
+  }, [allCellsInheritEmpty, config.cells, config.title, cellValues]);
 
   useBlockValuePublisher(instance.id, published);
 

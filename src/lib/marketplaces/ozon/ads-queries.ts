@@ -53,21 +53,22 @@ function storedBudget(raw: string | null, fallback: number | null) {
 
 async function campaigns(scope: Scope): Promise<AdReport<'campaigns'>> {
   const c = ozonPerfCampaigns;
-  const [daily, directory] = await Promise.all([
+  const [daily, directory, shops] = await Promise.all([
     db.execute<CampaignDay>(sql`
       WITH stats AS (${skuStats(scope, false)})
       SELECT account_id AS "accountId", date::text AS date, campaign_id AS "campaignId",
              'sku' AS source, sum(expense_kopecks) AS expense, sum(orders_kopecks) AS ordered,
              sum(orders) AS orders, sum(views) AS views, sum(clicks) AS clicks, sum(cart_adds) AS carts,
-             NULL::bigint AS money, NULL::bigint AS bonus
+             NULL::bigint AS money, NULL::bigint AS bonus, NULL::text AS "advObjectType", false AS mixed
       FROM stats GROUP BY account_id, date, campaign_id
       UNION ALL
       SELECT s.account_id, s.date::text, s.campaign_id, 'expense', s.total_spent_kopecks,
-             NULL, NULL, NULL, NULL, NULL, s.money_spent_kopecks, s.bonus_spent_kopecks
+             NULL, NULL, NULL, NULL, NULL, s.money_spent_kopecks, s.bonus_spent_kopecks,
+             s.adv_object_type, s.has_summary AND s.has_detail
       FROM ${performanceExpenseRows(filter(scope))} s
       UNION ALL
       SELECT s.account_id, s.date::text, NULL, 'cpo', s.expense_kopecks,
-             NULL, NULL, NULL, NULL, NULL, NULL, NULL
+             NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false
       FROM ${ozonPerfCpoDaily} s WHERE ${filter(scope)}
     `),
     db.select({
@@ -78,12 +79,15 @@ async function campaigns(scope: Scope): Promise<AdReport<'campaigns'>> {
     }).from(c).where(and(
       eq(c.tenantId, scope.tenantId), sql`${c.accountId} IN (${analyticsAccountIds(scope.tenantId, scope.accountId)})`,
     )),
+    scope.accountId ? 1 : db.execute<{ count: number }>(sql`
+      SELECT count(*)::int AS count FROM (${analyticsAccountIds(scope.tenantId, null)}) shops
+    `).then((rows) => rows[0].count),
   ]);
   return campaignReport(scope.period, daily, directory.map(({ rawDaily, rawBudget, ...row }) => ({
     ...row,
     dailyBudgetKopecks: storedBudget(rawDaily, row.dailyBudgetKopecks),
     budgetKopecks: storedBudget(rawBudget, row.budgetKopecks),
-  })));
+  })), shops);
 }
 
 // Group by store before ranking. Window totals always describe the entire selection,
@@ -169,7 +173,7 @@ export async function getOzonAdValues(
   const scope = { tenantId, accountId, period };
   const summary = kind === 'campaigns' ? (await campaigns(scope)).summary
     : rankedSummary(kind, (await ranking(scope, kind, 1))[0]);
-  return adValues(kind, summary);
+  return adValues(kind, summary, period);
 }
 
 export async function adResponse(kind: AdKind, req: NextRequest) {

@@ -14,6 +14,8 @@
 'use client';
 
 import { useContext, useEffect, useState } from 'react';
+import { useBlockSources } from './use-block-sources';
+import { usePagePeriod } from './page-period-context';
 import { BlockValuesContext } from './values';
 import type { SourceBinding } from './types';
 import type { PeriodPreset } from '@/lib/blocks/period-resolver';
@@ -75,9 +77,7 @@ export function parseTxFilters(raw: string | number | null | undefined): BoundFi
  *
  * - Подписывается на BlockValues store и реактивно реагирует на изменения
  *   `__txFilters` целевого блока.
- * - Для cross-page bindings — fallback к null (mid-term `/api/blocks/sources`
- *   расширение в Phase 6 даст серверный fetch фильтров; пока возвращаем null
- *   и UI рендерит «источник не найден» в placeholder).
+ * - Для внешней страницы берём только её сохранённые фильтры из доступных источников.
  *
  * Возвращает:
  *   - `null`             — binding не block-mode (consumer должен сам решить).
@@ -91,6 +91,9 @@ export type BoundResolveResult =
   | { kind: 'missing'; pageKey?: string; blockId: string };
 
 export function useBoundTxFilters(binding: SourceBinding | undefined): BoundResolveResult {
+  const { pageKey } = usePagePeriod();
+  const remote = binding?.mode === 'block' && !!binding.pageKey && binding.pageKey !== pageKey;
+  const { pages } = useBlockSources(remote);
   const api = useContext(BlockValuesContext);
   const [tick, setTick] = useState(0);
 
@@ -101,14 +104,10 @@ export function useBoundTxFilters(binding: SourceBinding | undefined): BoundReso
 
   void tick;
   if (!binding || binding.mode !== 'block') return null;
-  if (!api) {
-    return { kind: 'missing', blockId: binding.blockId, pageKey: binding.pageKey };
-  }
-  const output = api.get().values.get(binding.blockId);
-  if (!output) {
-    return { kind: 'missing', blockId: binding.blockId, pageKey: binding.pageKey };
-  }
-  const raw = output.__txFilters;
+  const raw = remote
+    ? pages.find((page) => page.pageKey === binding.pageKey)?.blocks
+      .find((block) => block.blockId === binding.blockId)?.fields.find((field) => field.name === '__txFilters')?.value
+    : api?.get().values.get(binding.blockId)?.__txFilters;
   const filters = parseTxFilters(raw as string | undefined);
   if (!filters) {
     return { kind: 'missing', blockId: binding.blockId, pageKey: binding.pageKey };

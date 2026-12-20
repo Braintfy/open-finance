@@ -1,5 +1,7 @@
 // PURPOSE: Offline regression for missing Ozon links, scoped formulas, money and both XLSX exports.
 import assert from 'node:assert/strict';
+import { stockSource } from '../src/lib/blocks/stock-sources';
+import { configuredInput, configuredStockTotal, liveOnly } from '../src/lib/blocks/source-values';
 import { read } from 'xlsx';
 import { sourcePeriodLabel, previewSourceValue } from '../src/components/blocks/settings/source-field-label';
 import type { SourcePage } from '../src/components/blocks/settings/types';
@@ -16,6 +18,47 @@ import { excelCellAdapter } from '../src/lib/blocks/import-export/adapters/excel
 import { customDataAdapter } from '../src/lib/blocks/import-export/adapters/custom-data';
 import { evaluateAllCells, type FormulaEvalContext } from '../src/lib/blocks/custom-data-formulas';
 import { formulaSheet, sheetAdapter } from '../src/lib/blocks/import-export/adapters/sheet';
+
+const configured = { inputs: { stock: 5, price: 3.25 }, bindings: { price: { mode: 'block_ref' } } };
+assert.equal(configuredInput(configured, 'price'), null);
+assert.equal(configuredInput(configured, 'stock'), 5);
+assert.equal(configuredStockTotal([configured, {}], 'inputs'), null);
+assert.equal(configuredStockTotal([{ values: { stock: '=A1' } }], 'values'), null);
+assert.equal(configuredStockTotal([{ values: { stock: 0 } }], 'values'), 0);
+
+// Warehouse amounts are raw kopecks. Current and cross-page publishers share units and missing markers.
+for (const key of ['balances', 'docs', 'gaps', 'quick-entry', 'expiry']) {
+  const entry = stockSource('stock.' + key, null);
+  assert.ok(entry.fields.length > 1);
+  for (const field of entry.fields) {
+    assert.equal(field.value, null);
+    assert.equal(entry.values[field.name], field.value);
+    assert.equal(entry.published.__money.split(',').includes(field.name), field.format === 'money');
+    assert.ok(entry.published.__labels.split(',').includes(field.name + '=' + field.label));
+  }
+  assert.equal(liveOnly('warehouse:default-stock-' + key + '.value'), true);
+}
+const balances = { rows: [{ totalQty: 3, ledgerQty: 2 }], totals: { totalQty: 3, totalValueKopecks: 12345, ledgerValueKopecks: 8230, unmatchedCount: 0, noCostCount: 0 } };
+assert.equal(stockSource('stock.balances', balances).values.value, 12345);
+for (const data of [
+  { ...balances, truncated: true }, { ...balances, rows: [{ ledgerQty: -1, totalQty: 2 }] },
+  { ...balances, totals: { ...balances.totals, noCostCount: 1 } },
+  { ...balances, totals: { ...balances.totals, unmatchedCount: 1 } },
+]) assert.equal(stockSource('stock.balances', data).values.value, null);
+const expiry = stockSource('stock.expiry', { totals: { valueKopecks: 340, noCostCount: 2, expiredCount: 1 } });
+assert.equal(expiry.values.value, null);
+assert.equal(expiry.values.expiredCount, 1);
+const docs = { totals: { purchasesKopecks: 0, docsCount: 0, lossKopecks: 600, mpShortageKopecks: 175 }, rows: [{ status: 'draft' }, { status: 'posted', reversesDocId: 'doc' }] };
+assert.equal(stockSource('stock.docs', docs).values.otherLossKopecks, 425);
+assert.equal(stockSource('stock.docs', docs, { showReversals: false }).values.rowsCount, 1);
+assert.equal(stockSource('stock.quick-entry', docs).values.draftsCount, 1);
+assert.equal(stockSource('stock.quick-entry', { ...docs, rows: Array(200).fill(docs.rows[0]) }).values.draftsCount, null);
+assert.equal(stockSource('stock.quick-entry', docs).values.value, 0);
+const gaps = { totals: { gapsCount: 2, quarantineRevenueKopecks: -404, unlinkedCount: 1 } };
+assert.equal(stockSource('stock.gaps', gaps).values.value, null);
+assert.equal(stockSource('stock.gaps', { ...gaps, salesComplete: false }).values.gapsCount, null);
+assert.equal(stockSource('stock.gaps', { ...gaps, salesComplete: true }).values.value, -404);
+assert.equal(stockSource('stock.gaps', { ...gaps, salesComplete: true, truncated: { unmatched: true } }).values.gapsCount, null);
 
 assert.equal(sourcePeriodLabel('custom:2026-02-01:2026-02-28'), '01.02.2026 – 28.02.2026');
 assert.equal(sourcePeriodLabel('custom::'), 'Период не задан');
@@ -385,6 +428,18 @@ const self = source('third', 'self');
 const repeated = source('other', 'local-sales-100');
 const virtual: ServerSource = { ...source('__virtual', '__virtual:cashflow.kpi.income', 'cashflow.virtual-kpi'),
   fields: [{ name: 'current', label: 'Income', value: 350, format: 'money' }] };
+{
+  const localMoney = { ...virtual, fields: [{ name: 'current', label: 'Income', value: 0, format: 'money' as const }] };
+  const first = source('dashboard', 'cash-in');
+  const last = source('warehouse', 'cash-in');
+  const stalePage = source('other', 'cash-in');
+  const results = formulaSourceFields([first, last, stalePage, virtual],
+    new Map([first, last, stalePage].map((s) => [s, { value: '=@' + cash }])),
+    new Map([['dashboard', [localMoney]], ['warehouse', [virtual]]]));
+  assert.equal(results.get(first)?.[0].value, 0);
+  assert.equal(results.get(last)?.[0].value, 350);
+  assert.equal(results.get(stalePage)?.[0].value, null);
+}
 const customView = source('dashboard', 'orders-view', 'custom.data');
 const fromCustom = source('dashboard', 'linked-result');
 const missingCustom = source('dashboard', 'missing-view', 'custom.data');

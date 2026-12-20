@@ -1,7 +1,8 @@
 // PURPOSE: API сохранённых расчётов unit_calculations.
 
 import { NextResponse, type NextRequest } from 'next/server';
-import { auth } from '@/lib/auth';
+import { z } from 'zod';
+import { requireTenantRoute } from '@/lib/auth/guards';
 import {
   listUnitCalculations,
   saveUnitCalculation,
@@ -22,41 +23,41 @@ const ALLOWED_MODES: UnitCalculationMode[] = [
 ];
 
 export async function GET(req: NextRequest) {
-  const session = await auth();
-  if (!session?.tenantId) {
-    return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-  }
+  const tenant = await requireTenantRoute();
+  if (!tenant.ok) return tenant.response;
   const url = new URL(req.url);
   const mp = url.searchParams.get('marketplace');
   const marketplace = mp && (ALLOWED_MP as string[]).includes(mp) ? (mp as UnitMarketplace) : undefined;
   const calculations = await listUnitCalculations({
-    tenantId: session.tenantId,
+    tenantId: tenant.ctx.tenantId,
     marketplace,
   });
   return NextResponse.json({ ok: true, calculations });
 }
 
 export async function POST(req: NextRequest) {
-  const session = await auth();
-  if (!session?.tenantId || !session.userId) {
-    return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
-  }
+  const tenant = await requireTenantRoute();
+  if (!tenant.ok) return tenant.response;
   const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!body) return NextResponse.json({ ok: false, error: 'Invalid body' }, { status: 400 });
 
-  const mp = String(body.marketplace ?? '');
-  if (!(ALLOWED_MP as string[]).includes(mp)) {
+  const mp = body.marketplace;
+  if (typeof mp !== 'string' || !(ALLOWED_MP as string[]).includes(mp)) {
     return NextResponse.json({ ok: false, error: 'Invalid marketplace' }, { status: 400 });
   }
-  const mode = String(body.mode ?? '');
-  if (!(ALLOWED_MODES as string[]).includes(mode)) {
+  const mode = body.mode;
+  if (typeof mode !== 'string' || !(ALLOWED_MODES as string[]).includes(mode) || !mode.startsWith(`${mp}_`)) {
     return NextResponse.json({ ok: false, error: 'Invalid mode' }, { status: 400 });
+  }
+  const productId = z.string().uuid().nullish().safeParse(body.productId);
+  if (!productId.success) {
+    return NextResponse.json({ ok: false, error: 'Invalid product ID' }, { status: 400 });
   }
 
   const calc = await saveUnitCalculation({
-    tenantId: session.tenantId,
-    userId: session.userId,
-    productId: typeof body.productId === 'string' ? body.productId : null,
+    tenantId: tenant.ctx.tenantId,
+    userId: tenant.ctx.userId,
+    productId: productId.data ?? null,
     marketplace: mp as UnitMarketplace,
     mode: mode as UnitCalculationMode,
     tariffVersion: typeof body.tariffVersion === 'string' ? body.tariffVersion : 'unknown',
@@ -71,5 +72,8 @@ export async function POST(req: NextRequest) {
       : {}),
   });
 
+  if (!calc) {
+    return NextResponse.json({ ok: false, error: 'Товар не найден.' }, { status: 404 });
+  }
   return NextResponse.json({ ok: true, calculation: calc });
 }

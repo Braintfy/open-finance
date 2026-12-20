@@ -18,6 +18,7 @@
 
 'use client';
 
+import { useCashflowRevision } from './use-cashflow-revision';
 import { useEffect, useState } from 'react';
 import { useBlockValuePublisher } from './values';
 import { useEffectivePeriod } from './page-period-context';
@@ -50,17 +51,24 @@ export function useCashflowKpiLite(
   metric: VirtualCashflowMetric,
   period: { preset: PeriodPreset; customFrom: string | null; customTo: string | null },
   source: string | null,
+  filters: { disabled?: boolean; counterparty?: string | null; categoryName?: string | null } = {},
 ): Kpi | null {
   const [data, setData] = useState<(Kpi & { cacheKey: string }) | null>(null);
-  const cacheKey = `${metric}|${period.preset}|${period.customFrom}|${period.customTo}|${source ?? ''}`;
+  const revision = useCashflowRevision();
+  const params = new URLSearchParams({ metric, preset: period.preset });
+  if (period.customFrom) params.set('customFrom', period.customFrom);
+  if (period.customTo) params.set('customTo', period.customTo);
+  if (source) params.set('source', source);
+  if (filters.counterparty) params.set('counterparty', filters.counterparty);
+  if (filters.categoryName) params.set('categoryName', filters.categoryName);
+  const search = filters.disabled ? null : params.toString();
+  const cacheKey = JSON.stringify([revision, search]);
   useEffect(() => {
+    setData(null);
+    if (!search) return;
     let cancelled = false;
     const controller = new AbortController();
-    const params = new URLSearchParams({ metric, preset: period.preset });
-    if (period.customFrom) params.set('customFrom', period.customFrom);
-    if (period.customTo) params.set('customTo', period.customTo);
-    if (source) params.set('source', source);
-    fetch(`/api/cashflow/kpi?${params.toString()}`, { signal: controller.signal })
+    fetch(`/api/cashflow/kpi?${search}`, { signal: controller.signal, cache: 'no-store' })
       .then((r) => r.json())
       .then((json) => {
         if (cancelled) return;
@@ -80,8 +88,7 @@ export function useCashflowKpiLite(
       cancelled = true;
       controller.abort();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cacheKey]);
+  }, [cacheKey, search]);
   return data?.cacheKey === cacheKey ? data : null;
 }
 

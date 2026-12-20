@@ -48,7 +48,7 @@ export type StockPlaceAuthority = 'ledger' | 'external';
 export type StockChannel = 'ozon' | 'wb' | 'yandex' | 'site';
 
 /** Как получена сшивка товар ↔ SKU канала (см. src/lib/stock/links.ts). */
-export type StockMatchSource = 'manual' | 'barcode' | 'name' | 'sku';
+export type StockMatchSource = 'primary' | 'manual' | 'barcode' | 'name' | 'sku';
 
 /**
  * Базис себестоимости (§12.2 — ДВА режима, переключаемых):

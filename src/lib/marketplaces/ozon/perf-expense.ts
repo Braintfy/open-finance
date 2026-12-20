@@ -50,12 +50,13 @@ export type PerfSpendRow = {
   kopecks: number | string;
   money: number | string;
   bonus: number | string;
+  correction?: number | string;
 };
 
 /** Для неполных окон сверяем отчёты отдельно по каждому аккаунту и дню.
  * Расход кабинета уже включает CPO, CPC и бонусы. Отчёты его только детализируют. */
 export function summarizePerformance(rows: readonly PerfSpendRow[]) {
-  type Day = { date: string; parts: ExpensePart[]; cpc?: number; cpo?: number };
+  type Day = { date: string; correction: number; parts: ExpensePart[]; cpc?: number; cpo?: number };
   const days = new Map<string, Day>();
   const byType = new Map<string | null, number>();
   let expense = 0;
@@ -63,13 +64,14 @@ export function summarizePerformance(rows: readonly PerfSpendRow[]) {
   let bonus = 0;
   for (const row of rows) {
     const key = `${row.accountId}:${row.date}`;
-    const day: Day = days.get(key) ?? { date: row.date, parts: [] };
+    const day: Day = days.get(key) ?? { date: row.date, parts: [], correction: 0 };
     const kopecks = Number(row.kopecks);
     if (row.source === 'expense') {
       const type = normalizeType(row.advObjectType);
       day.parts.push({ advObjectType: type, kopecks });
       byType.set(type, (byType.get(type) ?? 0) + kopecks);
       expense += kopecks;
+      day.correction += Number(row.correction ?? 0);
       money += Number(row.money);
       bonus += Number(row.bonus);
     } else if (row.source === 'cpc') {
@@ -88,6 +90,7 @@ export function summarizePerformance(rows: readonly PerfSpendRow[]) {
   const missingCpc = new Set<string>();
   const discrepantDates = new Set<string>();
   let absoluteSplitGap = 0;
+  let absoluteResidual = 0;
   const byDate = new Map<string, number>();
   for (const day of days.values()) {
     const resolved = resolveCpoDay(day.parts, day.cpo)?.kopecks ?? 0;
@@ -103,6 +106,7 @@ export function summarizePerformance(rows: readonly PerfSpendRow[]) {
       // Never let overstatement in one shop or on another day offset a shortfall.
       if (report !== spent) discrepantDates.add(day.date);
       absoluteSplitGap += Math.abs(report - spent);
+      absoluteResidual += Math.abs(report - spent + day.correction);
       comparableCpc += clicks;
       comparableCpo += resolved;
     }
@@ -116,6 +120,7 @@ export function summarizePerformance(rows: readonly PerfSpendRow[]) {
     missingCpcDays: missingCpc.size,
     comparableCpo,
     splitGap: byType.size ? comparable - expense : null,
+    absoluteResidual: byType.size ? absoluteResidual : null,
     absoluteSplitGap: byType.size ? absoluteSplitGap : null,
     splitGapDays: discrepantDates.size,
     hasExpense: byType.size > 0,

@@ -165,6 +165,11 @@ const offsetDays = summarizePerformance([
 ]);
 assert.equal(offsetDays.splitGap, 0);
 assert.equal(offsetDays.absoluteSplitGap, 20);
+assert.equal(offsetDays.absoluteResidual, 20);
+assert.equal(summarizePerformance([
+  { ...paid, correction: 10 }, { ...paid, source: 'cpc', kopecks: 40 },
+  { ...paid, accountId: 'B', correction: -10 }, { ...paid, accountId: 'B', source: 'cpc', kopecks: 60 },
+]).absoluteResidual, 0);
 assert.equal(offsetDays.splitGapDays, 2);
 assert.equal(offsetDays.reconciliationGapPct, 20);
 assert.equal(noCpc.absoluteSplitGap, 100);

@@ -51,13 +51,32 @@ export function inheritPagePeriod(blocks: BlockInstance[], usesPeriod: (type: st
 }
 
 /** Derive a one-column tablet/phone layout, leaving the desktop geometry untouched. */
-export function narrowOzonLayout(
+// Shared boards and the home page may contain exactly the same data-heavy tiles.
+export function needsNarrowLayout(pageKey: string, blocks: Pick<BlockInstance, 'type'>[]) {
+  return pageKey === OZON_DASHBOARD || pageKey === 'warehouse' || pageKey.startsWith('unit-economics-')
+    || blocks.some(({ type }) => type.startsWith('unit.') || type.startsWith('stock.') || type === 'cashflow.transactions' || type === 'inbox.channel-feed');
+}
+
+export function narrowGridLayout(
   blocks: Pick<BlockInstance, 'id' | 'type'>[],
   desktop: Layout[],
   columns: number,
 ): Layout[] {
   const phone = columns === 2;
   const minRows: Record<string, number> = {
+    'inbox.channel-feed': phone ? 16 : 14,
+    'cashflow.transactions': phone ? 10 : 8,
+    'cashflow.top-categories': 5,
+    'chart.cashflow': 6,
+    'stock.quick-entry': phone ? 6 : 5,
+    'stock.expiry': phone ? 7 : 6,
+    'stock.gaps': phone ? 10 : 8,
+    'stock.balances': phone ? 12 : 10,
+    'stock.docs': phone ? 12 : 10,
+    'unit.ozon-calculator': phone ? 15 : 13,
+    'unit.yandex-calculator': phone ? 14 : 12,
+    'unit.my-store-table': phone ? 16 : 13,
+    'unit.ozon-multi-table': phone ? 15 : 13,
     'unit.ozon-kpi': phone ? 13 : 9,
     'unit.ozon-chart': phone ? 9 : 8,
     'unit.ozon-analytics': phone ? 16 : 12,

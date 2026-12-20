@@ -1,8 +1,8 @@
 // PURPOSE: Tenant-scoped запросы к таблицам юнит-экономики (продукты,
 // расчёты, импорты). Все запросы обязательно с tenant_id фильтром.
 
-import { and, desc, eq, sql } from 'drizzle-orm';
-import { db } from '@/lib/db/client';
+import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { db, type DB } from '@/lib/db/client';
 import {
   unitProducts,
   unitCalculations,
@@ -19,6 +19,7 @@ export type ListProductsArgs = {
   accountId?: string | null;
   tenantId: string;
   marketplace?: UnitMarketplace;
+  query?: string;
   limit?: number;
   offset?: number;
 };
@@ -27,58 +28,93 @@ export async function listUnitProducts(args: ListProductsArgs): Promise<UnitProd
   const conds = [eq(unitProducts.tenantId, args.tenantId)];
   if (args.marketplace) conds.push(eq(unitProducts.marketplace, args.marketplace));
   if (args.accountId) conds.push(eq(unitProducts.marketplaceAccountId, args.accountId));
+  if (args.query) conds.push(sql`(
+    strpos(lower(coalesce(${unitProducts.article}, '')), lower(${args.query})) > 0
+    OR strpos(lower(${unitProducts.name}), lower(${args.query})) > 0
+    OR strpos(lower(coalesce(${unitProducts.sku}, '')), lower(${args.query})) > 0
+    OR strpos(lower(coalesce(${unitProducts.metadata}->>'ozonSku', '')), lower(${args.query})) > 0
+  )`);
   return db
     .select()
     .from(unitProducts)
     .where(and(...conds))
-    .orderBy(desc(unitProducts.updatedAt))
+    .orderBy(desc(unitProducts.updatedAt), unitProducts.id)
     .limit(args.limit ?? 200)
     .offset(args.offset ?? 0);
 }
 
-/**
- * Upsert по уникальному ключу (tenant_id + marketplace + article).
- * Если article отсутствует — вставляем как новую запись.
- */
-export async function upsertUnitProduct(input: NewUnitProduct): Promise<UnitProduct> {
-  if (!input.article) {
-    const [row] = await db.insert(unitProducts).values(input).returning();
+// Import has no account identity. An article alone must never update a linked product.
+// Keep the guards in the SQL statement so a concurrent Seller sync/writeback cannot defeat them.
+async function saveUnlinked(dbOrTx: Pick<DB, 'insert'>, input: NewUnitProduct, fromFile: boolean) {
+  if (input.marketplaceAccountId) throw new Error('Expected an unlinked product');
+  const now = new Date();
+  const hasCost = input.costKopecks !== undefined;
+  const fillCost = and(eq(unitProducts.costSource, 'manual'), eq(unitProducts.costKopecks, 0));
+  const values = { ...input, costUpdatedAt: hasCost ? now : undefined };
+  if (!input.article?.trim()) {
+    if (fromFile) throw new Error('Import requires an article');
+    const [row] = await dbOrTx.insert(unitProducts).values(values).returning();
     return row;
   }
-  const [row] = await db
+  const [row] = await dbOrTx
     .insert(unitProducts)
-    .values(input)
+    .values(values)
     .onConflictDoUpdate({
       target: [unitProducts.tenantId, unitProducts.marketplace, unitProducts.article],
+      setWhere: and(
+        eq(unitProducts.tenantId, input.tenantId),
+        isNull(unitProducts.marketplaceAccountId),
+        hasCost && !fromFile ? eq(unitProducts.costSource, 'manual') : undefined,
+      ),
       set: {
-        sku: input.sku ?? sql`unit_products.sku`,
-        barcode: input.barcode ?? sql`unit_products.barcode`,
-        name: input.name ?? sql`unit_products.name`,
-        status: input.status ?? sql`unit_products.status`,
-        visibility: input.visibility ?? sql`unit_products.visibility`,
-        stockMarketplace: input.stockMarketplace ?? sql`unit_products.stock_marketplace`,
-        stockOwn: input.stockOwn ?? sql`unit_products.stock_own`,
-        priceKopecks: input.priceKopecks ?? sql`unit_products.price_kopecks`,
-        costKopecks: input.costKopecks ?? sql`unit_products.cost_kopecks`,
-        volumeL: input.volumeL ?? sql`unit_products.volume_l_x100`,
-        metadata: input.metadata ?? sql`unit_products.metadata`,
-        updatedAt: new Date(),
+        sku: input.sku ?? undefined,
+        barcode: input.barcode ?? undefined,
+        name: input.name || undefined,
+        status: input.status ?? undefined,
+        visibility: input.visibility ?? undefined,
+        stockMarketplace: input.stockMarketplace,
+        stockOwn: input.stockOwn,
+        priceKopecks: input.priceKopecks,
+        volumeL: input.volumeL,
+        metadata: input.metadata
+          ? sql`${unitProducts.metadata} || ${JSON.stringify(input.metadata)}::jsonb` : undefined,
+        costKopecks: fromFile && hasCost
+          ? sql`CASE WHEN ${fillCost} THEN excluded.cost_kopecks ELSE ${unitProducts.costKopecks} END`
+          : input.costKopecks,
+        costUpdatedAt: fromFile && hasCost
+          ? sql`CASE WHEN ${fillCost} THEN excluded.cost_updated_at ELSE ${unitProducts.costUpdatedAt} END`
+          : values.costUpdatedAt,
+        updatedAt: now,
       },
     })
     .returning();
-  return row;
+  return row ?? null;
 }
 
-export async function bulkUpsertUnitProducts(
-  rows: NewUnitProduct[],
-): Promise<{ inserted: number }> {
-  if (rows.length === 0) return { inserted: 0 };
-  let inserted = 0;
-  for (const row of rows) {
-    await upsertUnitProduct(row);
-    inserted += 1;
-  }
-  return { inserted };
+export async function upsertUnitProduct(input: NewUnitProduct): Promise<UnitProduct | null> {
+  if (!input.marketplaceAccountId) return saveUnlinked(db, input, false);
+  if (!input.article || input.costKopecks === undefined) return null;
+  const now = new Date();
+  const [row] = await db.update(unitProducts)
+    .set({ costKopecks: input.costKopecks, costUpdatedAt: now, updatedAt: now })
+    .where(and(
+      eq(unitProducts.tenantId, input.tenantId),
+      eq(unitProducts.marketplaceAccountId, input.marketplaceAccountId),
+      eq(unitProducts.marketplace, input.marketplace),
+      eq(unitProducts.article, input.article),
+      eq(unitProducts.costSource, 'manual'),
+    )).returning();
+  return row ?? null;
+}
+
+export async function bulkUpsertUnitProducts(rows: Array<NewUnitProduct & { article: string }>) {
+  return db.transaction(async tx => {
+    let inserted = 0;
+    for (const row of rows) {
+      if (await saveUnlinked(tx, row, true)) inserted += 1;
+    }
+    return { inserted, skippedLinked: rows.length - inserted };
+  });
 }
 
 export async function deleteUnitProduct(args: {
@@ -111,9 +147,23 @@ export async function listUnitCalculations(
 
 export async function saveUnitCalculation(
   input: NewUnitCalculation,
-): Promise<UnitCalculation> {
-  const [row] = await db.insert(unitCalculations).values(input).returning();
-  return row;
+): Promise<UnitCalculation | null> {
+  return db.transaction(async tx => {
+    if (input.productId != null) {
+      // The FK checks only the ID. Keep the matching tenant and marketplace stable until insert.
+      const [product] = await tx.select({ id: unitProducts.id }).from(unitProducts)
+        .where(and(
+          eq(unitProducts.tenantId, input.tenantId),
+          eq(unitProducts.marketplace, input.marketplace),
+          eq(unitProducts.id, input.productId),
+        ))
+        .limit(1)
+        .for('share');
+      if (!product) return null;
+    }
+    const [row] = await tx.insert(unitCalculations).values(input).returning();
+    return row;
+  });
 }
 
 export async function deleteUnitCalculation(args: {

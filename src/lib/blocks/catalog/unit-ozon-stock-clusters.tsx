@@ -88,7 +88,7 @@ export function StockAccountSetting({ value, onChange }: {
 }) {
   return (
     <div className="space-y-1">
-      <OzonAccountSelector value={value} onChange={onChange} />
+      <OzonAccountSelector aggregate value={value} onChange={onChange} />
       <p className="text-[11px] text-muted-foreground">Без выбора учитываются все активные магазины Ozon.</p>
     </div>
   );

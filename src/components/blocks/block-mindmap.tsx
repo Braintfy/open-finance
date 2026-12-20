@@ -23,7 +23,7 @@ import type { BlockInstance } from '@/lib/blocks/types';
 import { collectBlockRelationEdges, type BlockRelationEdge } from '@/lib/blocks/relations';
 import { useCrossPageRelations, type CrossPageLink } from '@/lib/blocks/use-cross-page-relations';
 import {
-  MINDMAP_SNAP,
+  MINDMAP_SNAP, mapNodeFrame,
   blockMindmapPosition,
   computeInitialPositions,
   isBlockCollapsed,
@@ -61,9 +61,9 @@ function edgeColor(kind: BlockRelationEdge['kind']): string {
  * резервировала место и раскрытые узлы не наезжали на соседей).
  */
 const sizeOf = (block: BlockInstance): { w: number; h: number } =>
-  isBlockCollapsed(block)
+  mapNodeFrame(isBlockCollapsed(block)
     ? getMapPreviewSize(block.type)
-    : getMapExpandedSize(getBlockDef(block.type), block.type);
+    : getMapExpandedSize(getBlockDef(block.type), block.type));
 
 export type BlockMindmapProps = {
   blocks: BlockInstance[];

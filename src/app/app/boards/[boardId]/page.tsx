@@ -1,9 +1,10 @@
 // PURPOSE: /boards/[boardId] — отдельная доска с BlockGrid + таб-бар
 import { redirect } from 'next/navigation';
+import { isUuid, pageWorkspaceScope } from '@/lib/workspaces/scope';
 import { auth } from '@/lib/auth';
 import { listBoards, getBoard, boardPageKey } from '@/lib/boards/queries';
 import { loadLayout } from '@/lib/blocks/queries';
-import { getPageWorkspaceScope } from '@/lib/workspaces/active';
+import { getWorkspaceScope } from '@/lib/workspaces/active';
 import { BoardClient } from './board-client';
 
 export default async function BoardPage({
@@ -15,6 +16,7 @@ export default async function BoardPage({
   if (!session?.tenantId || !session.userId) redirect('/login');
 
   const { boardId } = await params;
+  if (!isUuid(boardId)) redirect('/app/boards');
 
   const [board, allBoards] = await Promise.all([
     getBoard({
@@ -36,7 +38,8 @@ export default async function BoardPage({
   // Доски ОБЩИЕ между кабинетами → раскладка всегда из default-кабинета
   // (isSharedPageKey('board-*') === true).
   const pageKey = boardPageKey(boardId);
-  const scope = await getPageWorkspaceScope(session.tenantId, session.userId, pageKey);
+  const workspace = await getWorkspaceScope(session.tenantId, session.userId);
+  const scope = pageWorkspaceScope(workspace, pageKey);
   const layout = await loadLayout({
     tenantId: session.tenantId,
     userId: session.userId,
@@ -47,6 +50,8 @@ export default async function BoardPage({
 
   return (
     <BoardClient
+      key={`${workspace.activeId}:${boardId}`}
+      activeWorkspaceId={workspace.activeId}
       tenantId={session.tenantId}
       board={board}
       allBoards={allBoards}

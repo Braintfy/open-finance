@@ -8,7 +8,9 @@ import { listTabs } from '@/lib/unit-economics/tabs-queries';
 import { getActiveWorkspacePageScope } from '@/lib/workspaces/active';
 import { UnitEconomicsClient, type ClientTab } from './unit-economics-client';
 
-export default async function UnitEconomicsPage() {
+export default async function UnitEconomicsPage({ searchParams }: {
+  searchParams: Promise<{ tab?: string | string[] }>;
+}) {
   const session = await auth();
   if (!session?.userId) redirect('/login');
   if (!session.tenantId) redirect('/app/onboarding');
@@ -19,8 +21,10 @@ export default async function UnitEconomicsPage() {
     tenantId: session.tenantId,
     userId: session.userId,
     workspace,
+    includeHidden: true,
   });
 
+  const { tab } = await searchParams;
   const tabsWithLayouts: ClientTab[] = await Promise.all(
     tabs.map(async (t) => {
       const layout = await loadLayout({
@@ -39,15 +43,18 @@ export default async function UnitEconomicsPage() {
         kind: t.kind,
         defaultKey: t.defaultKey,
         blocks: layout.blocks,
+        hidden: t.hidden,
       };
     }),
   );
 
   return (
     <UnitEconomicsClient
+      key={workspace.workspaceId}
       tenantId={session.tenantId}
       workspaceId={workspace.workspaceId}
       initialTabs={tabsWithLayouts}
+      initialTab={typeof tab === 'string' && tab.length <= 96 ? tab : undefined}
     />
   );
 }

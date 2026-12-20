@@ -374,6 +374,11 @@ export const stockMoves = pgTable(
       .notNull()
       .default(sql`'[]'::jsonb`),
     reversesMoveId: uuid('reverses_move_id'),
+    /** Exact outbound movement for a physical (possibly partial) return, distinct from void. */
+    returnOfMoveId: uuid('return_of_move_id'),
+    /** Weighted pool before dispatch / after receipt, replayed with the value. Null on legacy rows. */
+    basisAtMove: varchar('basis_at_move', { length: 5 }).$type<'gross' | 'net' | 'mixed'>(),
+    estimatedAtMove: boolean('estimated_at_move'),
     /**
      * ПАРНАЯ НОГА (Релиз 2, §4.5): у ПРИХОДНОГО движения — id расходного, чью
      * пересчитанную стоимость оно забирает. Ровно так стоимость ПЕРЕНОСИТСЯ
@@ -396,6 +401,7 @@ export const stockMoves = pgTable(
     index('stock_moves_kind_date_idx').on(t.tenantId, t.kind, t.docDate),
     // Замыкание пересчёта: по этому индексу recalcItemsInTx находит товары,
     // связанные парными ногами (regrade), и переигрывает их ОДНИМ проходом.
+    index('stock_moves_return_idx').on(t.tenantId, t.returnOfMoveId).where(sql`"return_of_move_id" is not null`),
     index('stock_moves_pair_idx').on(t.pairMoveId).where(sql`"pair_move_id" is not null`),
   ],
 );

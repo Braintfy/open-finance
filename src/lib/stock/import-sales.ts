@@ -23,7 +23,7 @@
 // выгрузки перекрываются, и ключ по файлу задваивал бы пересечение.
 
 import { moscowDateString } from '@/lib/marketplaces/ozon/sync/perf-period';
-import { parseSignedQty, rublesToKopecks } from './money';
+import { formatMoney, parseSignedQty, rublesToKopecks } from './money';
 
 /** Канал, для которого есть файловый импорт продаж. */
 export type SalesChannel = 'wb' | 'yandex';
@@ -388,6 +388,16 @@ export function parseSalesSheet(
   if (parsed.length === 0 && skipped.length > 0) {
     warnings.push('Ни одной строки не разобрано — проверьте, те ли колонки выбраны.');
   }
+  if (parsed.some((r) => r.qty < 0)) {
+    const adjustments = groupedSales(parsed).filter((r) => r.qty === 0 && r.revenueKopecks !== 0);
+    if (adjustments.length) {
+      const amount = adjustments.reduce((sum, r) => sum + r.revenueKopecks, 0);
+      warnings.push(
+        `У продаж и возвратов за один день совпало количество, но различаются суммы. Таких позиций — ${adjustments.length}. ` +
+        `Движений по ним нет. Разница ${formatMoney(amount, true)} ₽ не входит в выручку по складским документам.`,
+      );
+    }
+  }
 
   return {
     ok: true,
@@ -417,15 +427,8 @@ export interface SalesAggregate {
   sourceRows: number;
 }
 
-/**
- * Свёртка построчных продаж в «день × позиция».
- *
- * Возвраты гасятся продажами ТОГО ЖЕ дня и той же позиции — так документ дня
- * отражает фактическое движение склада, а не бухгалтерскую ленту. Если нетто
- * вышло нулевым, позиция выпадает: движение на 0 штук не имеет смысла, но
- * оно и не потеряно — продажа и возврат взаимно погасились.
- */
-export function aggregateSales(rows: readonly ParsedSaleRow[]): SalesAggregate[] {
+/** Свёртка «день × позиция» до отбора физических движений. */
+function groupedSales(rows: readonly ParsedSaleRow[]): SalesAggregate[] {
   const byKey = new Map<string, SalesAggregate>();
   for (const row of rows) {
     // Ключ через JSON, а не склейку: артикул может содержать любой разделитель.
@@ -449,7 +452,12 @@ export function aggregateSales(rows: readonly ParsedSaleRow[]): SalesAggregate[]
       });
     }
   }
-  return Array.from(byKey.values())
+  return Array.from(byKey.values());
+}
+
+/** Нетто-количество ноль не создаёт движения. Денежное расхождение показываем в превью. */
+export function aggregateSales(rows: readonly ParsedSaleRow[]): SalesAggregate[] {
+  return groupedSales(rows)
     .filter((a) => a.qty !== 0)
     .sort((a, b) =>
       a.date !== b.date
@@ -547,13 +555,14 @@ export function buildSalesDocPlans(
     }
     const target = agg.qty > 0 ? bucket.sale : bucket.ret;
     const qty = Math.abs(agg.qty);
-    const revenue = Math.abs(agg.revenueKopecks);
+    // Направление движения определяют штуки. Знак денежного итога сохраняем из файла.
+    const revenue = agg.revenueKopecks;
     target.lines.push({
       externalId: agg.externalId,
       externalSku: agg.externalSku,
       name: agg.name,
       qty,
-      unitPriceKopecks: qty > 0 ? Math.round(revenue / qty) : 0,
+      unitPriceKopecks: qty > 0 ? Math.round(Math.abs(revenue) / qty) : 0,
       revenueKopecks: revenue,
     });
     target.qtyTotal += qty;

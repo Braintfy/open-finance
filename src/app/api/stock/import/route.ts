@@ -9,17 +9,20 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 import { requireTenantRoute } from '@/lib/auth/guards';
+import { requireStockWrite } from '@/lib/stock/access';
 import { ensureStockSetup } from '@/lib/stock/queries';
 import {
   getOpeningTemplate,
   previewOzonImport,
   runOzonImport,
 } from '@/lib/stock/import-ozon';
+import { reconcileAfterStockChange } from '@/lib/stock/ozon-sync';
 import { stockErrorResponse } from '@/lib/stock/http';
 
 const BodySchema = z.object({
   unitProductIds: z.array(z.string().uuid()).min(1).max(2000),
-  qtyPerUnit: z.record(z.string(), z.number().int().min(1).max(999)).optional(),
+  qtyPerUnit: z.record(z.string().uuid(), z.number().int().min(1).max(999)),
+  revisions: z.record(z.string().uuid(), z.string().regex(/^[a-f0-9]{64}$/)),
 });
 
 export async function GET(req: NextRequest) {
@@ -43,7 +46,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const t = await requireTenantRoute();
+    const t = await requireStockWrite();
     if (!t.ok) return t.response;
     const ctx = { tenantId: t.ctx.tenantId, userId: t.ctx.userId };
 
@@ -52,8 +55,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           ok: false,
-          error:
-            'Нужен явный список карточек для импорта: автосоздание номенклатуры из канала запрещено (§10 риск 6)',
+          error: 'Проверьте выбранные карточки и количество единиц на продажу.',
         },
         { status: 400 },
       );
@@ -62,7 +64,8 @@ export async function POST(req: NextRequest) {
     // Импортированные товары сразу попадут в блок остатков — местам надо быть.
     await ensureStockSetup(ctx);
     const result = await runOzonImport(ctx, parsed.data);
-    return NextResponse.json({ ok: true, ...result });
+    const warehouse = result.linksCreated ? await reconcileAfterStockChange(ctx) : null;
+    return NextResponse.json({ ok: true, ...result, warehouse });
   } catch (error) {
     return stockErrorResponse('import', error);
   }

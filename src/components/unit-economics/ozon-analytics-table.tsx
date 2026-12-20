@@ -68,7 +68,8 @@ export const COLUMN_DEFS: ColumnDef[] = [
   column('afterRefundsRub', 'После возвратов, ₽', 'rub', 148, 'Оплаты минус возвраты. Услуги, закупки и налоги ещё не вычтены.'),
   column('sellerPriceRub', 'Цена сейчас, ₽', 'rub', 124, 'Цена продавца в карточке на момент последнего обновления.'),
   column('costRub', 'Себестоимость сейчас, ₽', 'rub', 145, 'Текущая себестоимость одной штуки. На дату продажи она могла быть другой.'),
-  column('marginRub', 'Цена − себест., ₽', 'rub', 130, 'Цена покупки минус текущая себестоимость за штуку. До возвратов, услуг, рекламы и налогов.'),
+  column('costOfSalesRub', 'Себестоимость продаж, ₽', 'rub', 152, 'Стоимость проданного за вычетом возвратов по исходной продаже. Для FBS приоритет у проведённого списания. Прочерк означает, что расчёт неполный.'),
+  column('marginRub', 'После себест., ₽/шт.', 'rub', 138, 'Оплаты минус себестоимость на дату продажи в расчёте на штуку. До возвратов, услуг, рекламы и налогов.'),
   column('delivered', 'Отправления', 'number', 126, 'Активные отправления по дате заказа, включая товары в пути. Отправление с несколькими SKU учитывается в каждой строке.'),
   column('deliveredFbo', 'FBO', 'number', 85, 'Активные отправления со склада Ozon.'),
   column('deliveredFbs', 'FBS', 'number', 85, 'Активные отправления со склада продавца.'),
@@ -133,7 +134,9 @@ export function computeAnalyticsTotals(rows: OzonAnalyticsRow[]) {
   const refundsRub = rub((r) => r.refundsRub);
   const buyouts = rows.flatMap((r) => r.buyoutPct === null ? [] : [r.buyoutPct]);
   return {
-    count: rows.length, revenueRub, refundsRub,
+    count: rows.length, revenueRub, refundsRub, cpoAllocated: rows.every((row) => row.cpoAllocated !== false),
+    costOfSalesRub: rows.every((r) => r.salesComplete !== false && r.costOfSalesRub != null) &&
+      new Set(rows.map((r) => r.costBasis).filter(Boolean)).size <= 1 ? rub((r) => r.costOfSalesRub ?? 0) : null,
     soldUnits: sum((r) => r.soldUnits),
     returnedUnits: rows.every((r) => r.returnedUnits != null) ? sum((r) => r.returnedUnits ?? 0) : null,
     afterRefundsRub: (money(revenueRub) - money(refundsRub)) / 100,
@@ -150,9 +153,11 @@ export type AnalyticsTotals = ReturnType<typeof computeAnalyticsTotals>;
 
 export function getTotalValue(t: AnalyticsTotals, key: TableColumnKey, context: AnalyticsContext) {
   if (!present(key, context)) return null;
+  if (!t.cpoAllocated && (key === 'adsRub' || key === 'adsCpoAllocRub' || key === 'drrPct')) return null;
   switch (key) {
     case 'name': case 'sku': case 'article': case 'costRub': case 'marginRub':
     case 'sellerPriceRub': case 'daysOfStock': return null;
+    case 'costOfSalesRub': return context.salesComplete === false ? null : t.costOfSalesRub;
     case 'priceRub': return ratio(t.revenueRub, t.soldUnits);
     case 'returnPct': return ratio(t.returned, t.delivered + t.returned, 100);
     case 'drrPct': return ratio(t.adsRub, t.revenueRub, 100);

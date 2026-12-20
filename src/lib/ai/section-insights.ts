@@ -289,7 +289,7 @@ export function buildBlocksContext(
 
 function fmtReportDate(iso: string): string {
   const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('ru-RU');
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' }) + ' МСК';
 }
 
 /** Один источник кросс-разделного контекста (resolved). */
@@ -306,18 +306,23 @@ export function buildExternalSourcesContext(sources: ExternalSourceContext[]): s
   const parts: string[] = ['## Контекст из других разделов'];
   for (const s of sources) {
     if (s.mode === 'report' && s.report) {
-      const block: string[] = [`### ${s.label} — ИИ-отчёт ${fmtReportDate(s.report.createdAt)}`.trim()];
+      const block: string[] = [`### ${s.label} — архивный ИИ-отчёт ${fmtReportDate(s.report.createdAt)}. Дата создания не определяет период данных.`];
       if (s.report.summary) block.push(`Резюме: ${trimText(s.report.summary, 600)}`);
       for (const ins of s.report.insights.slice(0, 6)) {
         block.push(`- [${ins.type}] ${ins.title}: ${trimText(ins.description, 200)}`);
       }
       parts.push(block.join('\n'));
     } else if (s.blocks && s.blocks.length) {
+      // На другой странице сервер видит сохранённый config, но не текущие
+      // остатки, магазин и период. Не передаём настройки как фактический отчёт.
+      const live = liveFinancialBlockIds(s.blocks);
       const limited = s.blocks.slice(0, 12);
       const block: string[] = [`### ${s.label} — блоки (${limited.length} из ${s.blocks.length})`];
       for (const b of limited) {
         const lines: string[] = [`- ${b.title} (${b.type})`];
-        if (b.aiContext && b.aiContext.trim()) {
+        if (live.has(b.blockId)) {
+          lines.push('  Актуальные показатели доступны только на странице этого блока.');
+        } else if (b.aiContext && b.aiContext.trim()) {
           lines.push('  ' + trimText(b.aiContext.trim(), 800));
         } else {
           const fields = formatOutputFields(b.output);
@@ -452,33 +457,125 @@ export function assembleBlockContext(args: {
 
 export type SectionBlockSource = 'reports' | 'raw';
 
-export type BlockReportLite = { summary: string; insights: SectionInsight[] };
+export type BlockReportLite = {
+  blockType?: string | null;
+  createdAt?: string;
+  summary: string;
+  insights: SectionInsight[];
+};
 
 /** Компактный текст ИИ-отчёта блока (для подмешивания вместо сырых данных). */
 function buildBlockReportText(r: BlockReportLite): string {
-  const lines: string[] = [];
-  if (r.summary) lines.push(`ИИ-отчёт блока: ${trimText(r.summary, 600)}`);
+  const lines = [`Сохранённый отчёт блока от ${fmtReportDate(r.createdAt ?? '')}.`];
+  if (r.summary) lines.push(trimText(r.summary, 600));
   for (const ins of r.insights.slice(0, 6)) {
     lines.push(`- [${ins.type}] ${ins.title}: ${trimText(ins.description, 200)}`);
   }
   return lines.join('\n');
 }
 
-/**
- * Для mode='reports' заменяет у блоков, по которым есть сохранённый ИИ-отчёт,
- * сырой контент (aiContext/output) на текст отчёта. Единая логика для
- * клиент-счётчика и сервер-промпта — держит паритет токенов.
- */
+/** У сохранённого отчёта нет версии оценки, периода и магазина. Даже свежий
+ * отчёт может относиться к другой выборке. Это касается и зависимых блоков. */
+export function liveFinancialBlockIds(blocks: readonly SectionBlockSnapshot[]): Set<string> {
+  const ids = new Set<string>();
+  const targets = new Map<string, string[]>();
+  for (const b of blocks) {
+    if (b.type.startsWith('stock.') || b.type.startsWith('unit.')) ids.add(b.blockId);
+    for (const source of b.sources ?? []) {
+      if (/^(warehouse|marketplaces-ozon-dashboard|unit-economics-[^:]+):/.test(source)) ids.add(b.blockId);
+      if (!targets.has(source)) targets.set(source, []);
+      targets.get(source)!.push(b.blockId);
+    }
+  }
+  // Set перечисляет добавленные элементы, повторные ссылки и циклы безвредны.
+  for (const id of ids) {
+    for (const target of targets.get(id) ?? []) ids.add(target);
+  }
+  return ids;
+}
+
+// В режиме отчётов замена архивного текста не даёт разрешения передавать
+// исходные строки, реквизиты, SKU, имена, свободный текст или настройки.
+// Выбираем только опубликованные агрегаты с известным смыслом и единицей.
+// Даже поля с суффиксом Rub в BlockOutput содержат КОПЕЙКИ.
+type Aggregate = [key: string, label: string, unit?: '₽' | 'шт.' | '%'];
+const payments: Aggregate[] = [
+  ['revenue', 'Оплаты до возвратов', '₽'], ['refundsRub', 'Возвраты денег', '₽'],
+  ['afterRefundsRub', 'Оплаты после возвратов', '₽'], ['returnedUnits', 'Возвращено', 'шт.'],
+  ['ads', 'Расход на рекламу', '₽'], ['drr', 'ДРР магазина', '%'],
+];
+const overview: Aggregate[] = [...payments, ['orders', 'Продано', 'шт.']];
+const ads: Aggregate[] = [
+  ['totalExpenseRub', 'Расход на продвижение', '₽'], ['totalClicks', 'Клики'],
+  ['totalViews', 'Показы'], ['avgCtrPct', 'CTR', '%'],
+];
+const aggregates: Record<string, Aggregate[]> = {
+  'stock.balances': [
+    ['itemsCount', 'Позиций'], ['totalQty', 'Остаток', 'шт.'], ['lowCount', 'Заканчиваются'],
+    ['stockValueKopecks', 'Оценка запасов', '₽'], ['noCostCount', 'Без оценки'], ['unmatchedCount', 'Без связи'],
+  ],
+  'stock.docs': [
+    ['docsCount', 'Документов'], ['purchasesKopecks', 'Закупки', '₽'],
+    ['salesCogsKopecks', 'Себестоимость проданного по журналу', '₽'],
+    ['lossKopecks', 'Потери всего', '₽'], ['mpShortageKopecks', 'Из них недостача при приёмке', '₽'],
+  ],
+  'stock.quick-entry': [
+    ['purchasedTodayKopecks', 'Закупки сегодня', '₽'], ['docsToday', 'Документов сегодня'], ['draftsCount', 'Черновиков'],
+  ],
+  'stock.gaps': [
+    ['gapsCount', 'Пробелов'], ['unmatchedCount', 'Без связи'], ['noCostItemsCount', 'Без оценки'],
+    ['negativeCount', 'Отрицательные остатки'], ['uncoveredQty', 'Без покрытия', 'шт.'],
+  ],
+  'stock.expiry': [
+    ['expiringValueKopecks', 'Оценка под риском с просрочкой', '₽'], ['expiredCount', 'Просроченных партий'],
+    ['criticalCount', 'Критичный срок'], ['noCostCount', 'Партий без оценки'],
+  ],
+  'unit.ozon-kpi': overview,
+  'unit.ozon-chart': overview,
+  'unit.ozon-analytics': [...payments, ['soldUnits', 'Продано', 'шт.'], ['orders', 'Активных отправлений']],
+  'unit.ozon-top-ads': ads,
+  'unit.ozon-campaigns': ads,
+  'unit.ozon-search-phrases': [['totalClicks', 'Клики'], ['totalViews', 'Показы']],
+  'unit.ozon-abc': [['aRevenue', 'Оплаты A', '₽'], ['bRevenue', 'Оплаты B', '₽'], ['cRevenue', 'Оплаты C', '₽']],
+  'unit.ozon-warehouse-clusters': [
+    ['ordersInPeriod', 'Отправления по дате создания'], ['revenueInPeriod', 'Сумма заказов по дате создания', '₽'],
+  ],
+  'unit.ozon-multi-table': [['rowsCount', 'Товаров в модели']],
+  'unit.my-store-table': [['rowsCount', 'Строк в таблице']],
+};
+
+function aggregateSnapshot(block: SectionBlockSnapshot): SectionBlockSnapshot {
+  const { blockId, type, title, output } = block;
+  const facts: string[] = [];
+  for (const [key, label, unit] of Object.hasOwn(aggregates, type) ? aggregates[type] : []) {
+    const n = output?.[key];
+    if (typeof n !== 'number' || !Number.isFinite(n)) continue;
+    if (unit === '₽' && !Number.isSafeInteger(n)) continue;
+    const value = unit === '₽' ? (n / 100).toFixed(2) : n;
+    facts.push(`${label} — ${value}${unit ? ' ' + unit : ''}`);
+  }
+  const aiContext = facts.length
+    ? 'Итоги текущего блока. Период и магазин не подтверждены для сопоставления.\n' + facts.join('\n')
+    : 'Проверенных итогов текущего блока нет. Значения неизвестны.';
+  return { blockId, type, title, aiContext };
+}
+
+/** Единая логика для клиентского счётчика и серверного сообщения. */
 export function applyBlockReports(
   blocks: SectionBlockSnapshot[],
   reportMap: Record<string, BlockReportLite>,
   mode: SectionBlockSource,
 ): SectionBlockSnapshot[] {
   if (mode === 'raw') return blocks;
+  const live = liveFinancialBlockIds(blocks);
   return blocks.map((b) => {
-    const r = reportMap[b.blockId];
-    if (!r || (!r.summary && r.insights.length === 0)) return b;
-    return { ...b, aiContext: buildBlockReportText(r), output: undefined };
+    if (live.has(b.blockId)) return aggregateSnapshot(b);
+    const r = Object.hasOwn(reportMap, b.blockId) ? reportMap[b.blockId] : undefined;
+    if (!r) return b;
+    const compatible = r.blockType === b.type && r.createdAt && fmtReportDate(r.createdAt) &&
+      (r.summary || r.insights.length > 0);
+    const aiContext = compatible ? buildBlockReportText(r) : 'Нет проверенного отчёта для этого блока.';
+    return { blockId: b.blockId, type: b.type, title: b.title, aiContext };
   });
 }
 

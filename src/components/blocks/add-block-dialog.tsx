@@ -127,7 +127,7 @@ export function AddBlockDialog({
         }
       }}
     >
-      <DialogContent className="max-w-2xl">
+      <DialogContent className="max-h-[94dvh] max-w-2xl grid-cols-[minmax(0,1fr)] overflow-y-auto">
         {step === 'pick' ? (
           <PickStep
             onPick={pickBlock}
@@ -445,7 +445,7 @@ function ConfigureStep({
     <>
       <DialogHeader>
         <div className="flex items-center gap-2">
-          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={onBack}>
+          <Button variant="ghost" size="icon" aria-label="Вернуться к выбору блока" className="h-7 w-7" onClick={onBack}>
             <ChevronLeft className="h-4 w-4" />
           </Button>
           <DialogTitle>{def.displayName}</DialogTitle>
@@ -453,15 +453,15 @@ function ConfigureStep({
         <DialogDescription>{def.description}</DialogDescription>
       </DialogHeader>
 
-      <div className="-mx-6 border-b px-6">
-        <div className="flex gap-1">
+      <div className="-mx-5 border-b px-5">
+        <div className="flex flex-wrap gap-1">
           {tabs.map((t) => (
             <button
               key={t.key}
               type="button"
               onClick={() => onTabChange(t.key)}
               className={cn(
-                'border-b-2 px-3 py-2 text-sm font-medium transition',
+                'border-b-2 px-2 py-2 text-sm font-medium transition sm:px-3',
                 tab === t.key
                   ? 'border-primary text-foreground'
                   : 'border-transparent text-muted-foreground hover:text-foreground'
@@ -473,7 +473,7 @@ function ConfigureStep({
         </div>
       </div>
 
-      <div className="max-h-[55vh] space-y-4 overflow-y-auto pt-2">
+      <div className="max-h-[55dvh] min-w-0 space-y-4 overflow-y-auto pt-2">
         {tab === 'params' && def.SettingsForm && (
           <def.SettingsForm config={config} onChange={onConfigChange} />
         )}

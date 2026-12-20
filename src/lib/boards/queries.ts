@@ -1,9 +1,11 @@
 // PURPOSE: CRUD запросы для досок (boards) — персональные рабочие пространства с BlockGrid
 import { and, asc, eq } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
+import { blockLayouts } from '@/lib/db/schema/block-layouts';
 import { boards } from '@/lib/db/schema/boards';
 import type { Board } from '@/lib/db/schema/boards';
-export { boardPageKey } from './utils';
+import { boardPageKey } from './utils';
+export { boardPageKey };
 
 /** Получить все доски пользователя в порядке sortOrder */
 export async function listBoards(args: {
@@ -98,23 +100,32 @@ export async function updateBoard(args: {
   return updated;
 }
 
-/** Удалить доску (блоки удалятся отдельно через deleteLayout) */
+/** Удалить доску и её раскладку в общем для досок default-кабинете. */
 export async function deleteBoard(args: {
   tenantId: string;
   userId: string;
   boardId: string;
+  workspaceId: string;
 }): Promise<boolean> {
-  const result = await db
-    .delete(boards)
-    .where(
-      and(
+  return db.transaction(async tx => {
+    const [deleted] = await tx.delete(boards)
+      .where(and(
         eq(boards.id, args.boardId),
         eq(boards.tenantId, args.tenantId),
         eq(boards.userId, args.userId),
-      ),
-    )
-    .returning();
-  return result.length > 0;
+      ))
+      .returning({ id: boards.id });
+    if (!deleted) return false;
+
+    // Новая доска может ещё не иметь сохранённой раскладки.
+    await tx.delete(blockLayouts).where(and(
+      eq(blockLayouts.tenantId, args.tenantId),
+      eq(blockLayouts.userId, args.userId),
+      eq(blockLayouts.workspaceId, args.workspaceId),
+      eq(blockLayouts.pageKey, boardPageKey(deleted.id)),
+    ));
+    return true;
+  });
 }
 
 /** Обновить порядок досок */

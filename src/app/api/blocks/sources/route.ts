@@ -1,20 +1,17 @@
 // PURPOSE: GET /api/blocks/sources — каталог доступных источников для cross-block формул.
-import { NextResponse } from 'next/server';
-import { and, eq, gte, ilike, inArray, sql } from 'drizzle-orm';
-import { requireTenantRoute } from '@/lib/auth/guards';
+import { selectOzonShop } from '@/lib/marketplaces/ozon/shop-selection';
 import { db } from '@/lib/db/client';
-import { getWorkspaceScope } from '@/lib/workspaces/active';
-import { workspaceScopeCondition } from '@/lib/workspaces/queries';
-import {
-  activeWorkspaceScope,
-  isSharedPageKey,
-  pageWorkspaceScope,
-} from '@/lib/workspaces/scope';
-import { blockLayouts } from '@/lib/db/schema/block-layouts';
-import { unitEconomicsTabs } from '@/lib/db/schema/unit-economics-tabs';
-import { transactions } from '@/lib/db/schema/transactions';
-import { loadLayout } from '@/lib/blocks/queries';
-import { getCashflowSummary, getCashflowKpi } from '@/lib/cashflow/queries';
+import { marketplaceAccounts } from '@/lib/db/schema/marketplaces';
+import { analyticsAccountPredicate } from '@/lib/marketplaces/ozon/analytics-scope';
+import { NextResponse } from 'next/server';
+import { requireTenantRoute } from '@/lib/auth/guards';
+import { configuredInput, configuredStockTotal } from '@/lib/blocks/source-values';
+import { sourcePages } from '@/lib/blocks/source-pages';
+import { titleOf, typeMeta } from '@/lib/blocks/page-links';
+import { cashflowFields, cashflowSelection, transactionSelection, type CashflowRequest } from '@/lib/blocks/cashflow-sources';
+import { resolvePeriod } from '@/lib/blocks/period-resolver';
+import { applySourceBindingMigration } from '@/lib/blocks/source-binding';
+import { getCashflowKpi } from '@/lib/cashflow/queries';
 import { listInboxChannels, listInboxMessages } from '@/lib/inbox/queries';
 import { getCurrencyRates } from '@/lib/currency/queries';
 import type { CurrencyRate } from '@/lib/currency/types';
@@ -33,6 +30,7 @@ import { healthLabels, healthValues } from '@/lib/marketplaces/ozon/health-value
 import { getAggregateForRange } from '@/lib/marketplaces/ozon/analytics-range';
 import { overviewFields } from '@/lib/marketplaces/ozon/analytics-values';
 import { OzonAnalyticsBlockConfigSchema } from '@/lib/blocks/catalog/unit-ozon-analytics-types';
+import { createStockReader } from '@/lib/blocks/stock-source-queries';
 import { formulaSourceFields } from '@/lib/blocks/formula-sources';
 
 type SourceField = {
@@ -75,73 +73,6 @@ type SourceBlock = {
   periodKey: string | null;
 };
 
-const DEFAULT_PAGE_KEYS = [
-  'dashboard',
-  'cashflow',
-  'inbox',
-  'marketplaces-ozon-dashboard',
-  'unit-economics-ozon',
-  'unit-economics-ozon-multi',
-  'unit-economics-yandex',
-  'unit-economics-my-store',
-  'warehouse',
-];
-
-const PAGE_LABELS: Record<string, string> = {
-  dashboard: 'Главная',
-  cashflow: 'Кэшфлоу',
-  inbox: 'Входящие',
-  deadlines: 'Дедлайны',
-  taxes: 'Налоги',
-  settings: 'Настройки',
-  'marketplaces-ozon-dashboard': 'Аналитика Ozon',
-  'unit-economics-ozon': 'Юнит-экономика · Ozon',
-  'unit-economics-ozon-multi': 'Юнит-экономика · Ozon мульти',
-  'unit-economics-yandex': 'Юнит-экономика · Яндекс',
-  'unit-economics-my-store': 'Юнит-экономика · Мой магазин',
-  warehouse: 'Склад',
-};
-
-const TYPE_LABELS: Record<string, { label: string; category: string }> = {
-  'stat.income': { label: 'Доходы', category: 'KPI' },
-  'stat.expense': { label: 'Списания', category: 'KPI' },
-  'stat.balance': { label: 'Баланс', category: 'KPI' },
-  'stat.custom': { label: 'Кастомный KPI', category: 'KPI' },
-  sheet: { label: 'Таблица', category: 'Таблицы' },
-  'excel.cell': { label: 'Excel-ячейка', category: 'Таблицы' },
-  'custom.data': { label: 'Данные', category: 'Данные' },
-  'computed.sum': { label: 'Вычисление', category: 'Вычисления' },
-  'inbox.channel-feed': { label: 'Каналы входящих', category: 'Входящие' },
-  'cashflow.top-categories': { label: 'Топ категорий', category: 'Кэшфлоу' },
-  'cashflow.transactions': { label: 'Операции', category: 'Кэшфлоу' },
-  'cashflow.chart': { label: 'График', category: 'Графики' },
-  'navigate.card': { label: 'Навигация', category: 'Навигация' },
-  'ai.micro-agent': { label: 'AI агент', category: 'AI' },
-  'unit.ozon-calculator': { label: 'Ozon · калькулятор', category: 'Юнит-экономика' },
-  'unit.ozon-multi-table': { label: 'Ozon · юнит-таблица', category: 'Юнит-экономика' },
-  // Все аналитические Ozon-блоки объединены под общую категорию «Аналитика Ozon»
-  // для удобной группировки/сортировки в модалке привязок.
-  'unit.ozon-analytics': { label: 'Ozon · аналитика', category: 'Аналитика Ozon' },
-  'unit.ozon-kpi': { label: 'Ozon · KPI', category: 'Аналитика Ozon' },
-  'unit.ozon-chart': { label: 'Ozon · Динамика', category: 'Аналитика Ozon' },
-  'unit.ozon-top-ads': { label: 'Ozon · Топ рекламы', category: 'Аналитика Ozon' },
-  'unit.ozon-stock-clusters': { label: 'Ozon · Остатки по типу склада', category: 'Аналитика Ozon' },
-  'unit.ozon-warehouse-clusters': { label: 'Ozon · Остатки по кластерам', category: 'Аналитика Ozon' },
-  'unit.ozon-search-phrases': { label: 'Ozon · Поисковые фразы', category: 'Аналитика Ozon' },
-  'unit.ozon-campaigns': { label: 'Ozon · Кампании', category: 'Аналитика Ozon' },
-  'unit.ozon-data-health': { label: 'Ozon · Состояние данных', category: 'Аналитика Ozon' },
-  'unit.ozon-abc': { label: 'Ozon · ABC-анализ', category: 'Аналитика Ozon' },
-  'unit.ozon-ai-insights': { label: 'Ozon · AI инсайты', category: 'Аналитика Ozon' },
-  'unit.yandex-calculator': { label: 'Яндекс · калькулятор', category: 'Юнит-экономика' },
-  'unit.my-store-table': { label: 'Мой магазин · таблица', category: 'Юнит-экономика' },
-  'currency.rates': { label: 'Курсы валют', category: 'Финансы' },
-  'stock.balances': { label: 'Склад · Остатки', category: 'Склад' },
-  'stock.docs': { label: 'Склад · Документы', category: 'Склад' },
-  'stock.quick-entry': { label: 'Склад · Быстрый ввод', category: 'Склад' },
-  'stock.expiry': { label: 'Склад · Сроки годности', category: 'Склад' },
-  'stock.gaps': { label: 'Склад · Пробелы', category: 'Склад' },
-};
-
 /**
  * Порядок категорий блоков в модалке привязок: аналитика впереди (это самое
  * интересное для пользователя при настройке формул), затем юнит-экономика,
@@ -168,27 +99,6 @@ const CATEGORY_ORDER: readonly string[] = [
 function categoryRank(cat: string): number {
   const i = CATEGORY_ORDER.indexOf(cat);
   return i === -1 ? CATEGORY_ORDER.length : i;
-}
-
-function pageLabel(pageKey: string, customLabels?: Record<string, string>): string {
-  if (customLabels?.[pageKey]) return customLabels[pageKey];
-  if (PAGE_LABELS[pageKey]) return PAGE_LABELS[pageKey];
-  if (pageKey.startsWith('board-')) return 'Доска';
-  // v0.22.0: custom unit-economics-вкладки. Если label не найден в БД —
-  // fallback на "Юнит-экономика · <hash>".
-  if (pageKey.startsWith('unit-economics-custom-')) {
-    return `Юнит-экономика · ${pageKey.slice('unit-economics-custom-'.length)}`;
-  }
-  return pageKey;
-}
-
-function typeMeta(type: string): { label: string; category: string } {
-  return TYPE_LABELS[type] ?? { label: type, category: 'Другое' };
-}
-
-function titleOf(block: BlockInstance): string {
-  const cfg = block.config ?? {};
-  return String(block.appearance?.title ?? cfg.title ?? typeMeta(block.type).label);
 }
 
 /** Pretty label для periodPreset из cfg Ozon-блока. Используется в L1. */
@@ -319,121 +229,65 @@ function buildInstanceLabel(args: {
   return `${args.label} — ${args.pageLabel}`;
 }
 
-function periodStart(period: string | undefined): Date | undefined {
-  if (!period || period === 'all_time') return undefined;
-  const now = new Date();
-  if (period === 'month') return new Date(now.getFullYear(), now.getMonth(), 1);
-  if (period === 'quarter') return new Date(now.getFullYear(), Math.floor(now.getMonth() / 3) * 3, 1);
-  if (period === 'year') return new Date(now.getFullYear(), 0, 1);
-  return undefined;
-}
-
-async function aggregateCashflow(args: {
-  tenantId: string;
-  metric: 'income' | 'expense' | 'balance' | 'count';
-  period?: string;
-  counterparty?: string;
-  source?: string;
-}): Promise<{ value: number; count: number }> {
-  const conds = [eq(transactions.tenantId, args.tenantId)];
-  const from = periodStart(args.period);
-  if (from) conds.push(gte(transactions.occurredAt, from));
-  if (args.counterparty) conds.push(ilike(transactions.counterparty, `%${args.counterparty}%`));
-  if (args.source) conds.push(eq(transactions.source, args.source));
-  if (args.metric === 'income' || args.metric === 'expense') conds.push(eq(transactions.type, args.metric));
-
-  const rows = await db
-    .select({
-      type: transactions.type,
-      total: sql<number>`coalesce(sum(${transactions.amount}), 0)::bigint`,
-      count: sql<number>`count(*)::int`,
-    })
-    .from(transactions)
-    .where(and(...conds))
-    .groupBy(transactions.type);
-
-  const income = rows.find((r) => r.type === 'income');
-  const expense = rows.find((r) => r.type === 'expense');
-  const incomeTotal = Number(income?.total ?? 0);
-  const expenseTotal = Number(expense?.total ?? 0);
-  const totalCount = (income?.count ?? 0) + (expense?.count ?? 0);
-
-  if (args.metric === 'income') return { value: incomeTotal, count: income?.count ?? 0 };
-  if (args.metric === 'expense') return { value: expenseTotal, count: expense?.count ?? 0 };
-  if (args.metric === 'balance') return { value: incomeTotal - expenseTotal, count: totalCount };
-  return { value: totalCount, count: totalCount };
+function cashflowReader(tenantId: string) {
+  type Read = Awaited<ReturnType<typeof getCashflowKpi>> | null;
+  const cache = new Map<string, Promise<Read>>();
+  const lanes = [Promise.resolve(), Promise.resolve()];
+  return (selection: CashflowRequest | null): Promise<Read> => {
+    if (!selection) return Promise.resolve(null);
+    const key = JSON.stringify(selection);
+    const hit = cache.get(key);
+    if (hit) return hit;
+    if (cache.size >= 24) return Promise.resolve(null);
+    const { metric, period, source, categoryName, counterparty } = selection;
+    const lane = cache.size % lanes.length;
+    const read = lanes[lane].then(() => {
+      const { from, to } = resolvePeriod(period.preset, period.customFrom, period.customTo);
+      return getCashflowKpi({ tenantId, metric, from, to, source: source ?? undefined, categoryName, counterparty });
+    }).catch(() => {
+      console.error('[blocks/sources] Cashflow data unavailable');
+      return null;
+    });
+    lanes[lane] = read.then(() => undefined);
+    cache.set(key, read);
+    return read;
+  };
 }
 
 async function fieldsForBlock(
   block: BlockInstance,
   tenantId: string,
-  monthlySummary: Awaited<ReturnType<typeof getCashflowSummary>>,
   currencyRatesByCode: Map<string, CurrencyRate>,
+  singleShop: string | null,
 ): Promise<SourceField[]> {
-  if (block.type === 'stat.income') {
-    return [
-      { name: 'value', label: 'Сумма', value: monthlySummary.incomeTotal, format: 'money' },
-      { name: 'count', label: 'Количество операций', value: monthlySummary.incomeCount },
-    ];
-  }
-  if (block.type === 'stat.expense') {
-    return [
-      { name: 'value', label: 'Сумма', value: monthlySummary.expenseTotal, format: 'money' },
-      { name: 'count', label: 'Количество операций', value: monthlySummary.expenseCount },
-    ];
-  }
-  if (block.type === 'stat.balance') {
-    return [
-      { name: 'value', label: 'Баланс', value: monthlySummary.balance, format: 'money' },
-      { name: 'count', label: 'Количество операций', value: monthlySummary.incomeCount + monthlySummary.expenseCount },
-    ];
-  }
-  if (block.type === 'stat.custom') {
-    const cfg = block.config ?? {};
-    const metric = ['income', 'expense', 'balance', 'count'].includes(String(cfg.metric))
-      ? String(cfg.metric) as 'income' | 'expense' | 'balance' | 'count'
-      : 'income';
-    const result = await aggregateCashflow({
-      tenantId,
-      metric,
-      period: typeof cfg.period === 'string' ? cfg.period : 'month',
-      counterparty: typeof cfg.counterparty === 'string' ? cfg.counterparty : undefined,
-      source: typeof cfg.source === 'string' ? cfg.source : undefined,
-    });
-    return [
-      { name: 'value', label: metric === 'count' ? 'Количество операций' : 'Сумма', value: result.value, format: metric === 'count' ? 'number' : 'money' },
-      { name: 'count', label: 'Количество операций', value: result.count },
-    ];
-  }
   if (block.type === 'unit.ozon-calculator' || block.type === 'unit.yandex-calculator') {
-    const inputs = (block.config?.inputs ?? {}) as Record<string, unknown>;
-    const price = Number(inputs.price ?? inputs.sellerPrice ?? 0);
-    const stock = Number(inputs.stock ?? 0);
+    const ozon = block.type === 'unit.ozon-calculator';
+    const price = configuredInput(block.config ?? {}, ozon ? 'price' : 'sellerPrice');
+    const priceKopecks = price == null || !Number.isSafeInteger(Math.round(price * 100)) ? null : Math.round(price * 100);
+    const stock = configuredInput(block.config ?? {}, 'stock');
     return [
-      { name: 'value', label: 'Цена', value: Math.round(price * 100), format: 'money' },
-      { name: 'price', label: 'Цена', value: Math.round(price * 100), format: 'money' },
+      { name: 'value', label: ozon ? 'Плановая цена до скидки' : 'Цена продавца', value: priceKopecks, format: 'money' },
+      { name: 'price', label: ozon ? 'Плановая цена до скидки' : 'Цена продавца', value: priceKopecks, format: 'money' },
+      ...(ozon ? [{ name: 'priceWithSpp', label: 'Плановая цена с СПП', value: null, format: 'money' as const }] : []),
       { name: 'stock', label: 'Остаток', value: stock, format: 'number' },
-      { name: 'profitPerUnit', label: 'Прибыль / ед', value: null, format: 'money' },
-      { name: 'profitPerMonth', label: 'Прибыль / мес', value: null, format: 'money' },
-      { name: 'margin', label: 'Маржа', value: null, format: 'number' },
-      { name: 'roi', label: 'ROI', value: null, format: 'number' },
+      { name: 'profitPerUnit', label: 'Плановая прибыль за единицу', value: null, format: 'money' },
+      { name: 'profitPerMonth', label: 'Плановая прибыль за месяц', value: null, format: 'money' },
+      { name: 'margin', label: 'Плановая маржа (%)', value: null, format: 'number' },
+      { name: 'roi', label: 'Плановый ROI (%)', value: null, format: 'number' },
     ];
   }
   if (block.type === 'unit.ozon-multi-table') {
     const rows = Array.isArray(block.config?.rows) ? (block.config.rows as Array<Record<string, unknown>>) : [];
-    const stockTotal = rows.reduce((acc, row) => {
-      const inputs = (row.inputs ?? {}) as Record<string, unknown>;
-      return acc + Number(inputs.stock ?? 0);
-    }, 0);
+    const stockTotal = configuredStockTotal(rows, 'inputs');
     return [
       { name: 'value', label: 'Товаров', value: rows.length, format: 'number' },
       { name: 'rowsCount', label: 'Товаров', value: rows.length, format: 'number' },
       { name: 'stockTotal', label: 'Сумма остатков', value: stockTotal, format: 'number' },
       // Live-вычисляемые на клиенте; здесь — только метки для cross-page picker.
-      { name: 'totalProfitMonth', label: 'Прибыль / мес', value: null, format: 'money' },
+      { name: 'totalProfitMonth', label: 'Плановая прибыль за месяц', value: null, format: 'money' },
       { name: 'totalMoneyInGoods', label: 'Деньги в товаре', value: null, format: 'money' },
       { name: 'totalStockValue', label: 'Себестоимость остатка', value: null, format: 'money' },
-      { name: 'avgMargin', label: 'Средняя маржа', value: null, format: 'number' },
+      { name: 'avgMargin', label: 'Средняя плановая маржа (%)', value: null, format: 'number' },
       { name: 'avgRoi', label: 'Средний ROI', value: null, format: 'number' },
       { name: 'profitableCount', label: 'Прибыльных', value: null, format: 'number' },
       { name: 'lossCount', label: 'Убыточных', value: null, format: 'number' },
@@ -449,10 +303,11 @@ async function fieldsForBlock(
     const period = validSalesRequest(range, accountId) ? range : null;
     const kind = block.type.slice('unit.ozon-'.length);
     if (kind === 'analytics') {
-      // Unlike the overview, an unconfigured product block never selects all shops.
+      // A single-shop block may auto-select only the sole active store.
+      const shop = accountId ?? singleShop;
       const cfg = OzonAnalyticsBlockConfigSchema.safeParse(config);
-      const report = cfg.success && accountId && period
-        ? await getProductAnalytics(tenantId, accountId, period, true).catch(() => null) : null;
+      const report = cfg.success && shop && period
+        ? await getProductAnalytics(tenantId, shop, period, true).catch(() => null) : null;
       return productFields(report);
     }
     if (kind === 'kpi' || kind === 'chart') {
@@ -471,7 +326,7 @@ async function fieldsForBlock(
     }
     if (kind === 'campaigns' || kind === 'top-ads' || kind === 'search-phrases') {
       const type: AdKind = kind;
-      const values = period ? await getOzonAdValues(type, tenantId, accountId, period).catch(() => null) : null;
+      const values = period ? await getOzonAdValues(type, tenantId, accountId ?? singleShop, period).catch(() => null) : null;
       return adFields(type).map((field) => ({ ...field, value: values?.[field.name] ?? null }));
     }
     if (kind === 'abc') return abcFields(period ? await getOzonAbc(tenantId, accountId, period).catch(() => null) : null);
@@ -517,17 +372,14 @@ async function fieldsForBlock(
   }
   if (block.type === 'unit.my-store-table') {
     const rows = Array.isArray(block.config?.rows) ? (block.config.rows as Array<Record<string, unknown>>) : [];
-    const stockTotal = rows.reduce((acc, row) => {
-      const values = (row.values ?? {}) as Record<string, unknown>;
-      return acc + Number(values.stock ?? 0);
-    }, 0);
+    const stockTotal = configuredStockTotal(rows, 'values');
     return [
       { name: 'value', label: 'Товаров', value: rows.length, format: 'number' },
       { name: 'rowsCount', label: 'Товаров', value: rows.length, format: 'number' },
       { name: 'stockTotal', label: 'Сумма остатков', value: stockTotal, format: 'number' },
-      { name: 'totalRevenue', label: 'Выручка / мес', value: null, format: 'money' },
-      { name: 'totalProfit', label: 'Прибыль / мес', value: null, format: 'money' },
-      { name: 'avgMargin', label: 'Средняя маржа', value: null, format: 'number' },
+      { name: 'totalRevenue', label: 'Плановая выручка за месяц', value: null, format: 'money' },
+      { name: 'totalProfit', label: 'Плановая прибыль за месяц', value: null, format: 'money' },
+      { name: 'avgMargin', label: 'Средняя плановая маржа (₽/шт.)', value: null, format: 'money' },
     ];
   }
   if (block.type === 'currency.rates') {
@@ -567,167 +419,6 @@ async function fieldsForBlock(
     }
     return fields;
   }
-  if (block.type === 'stock.balances') {
-    // Синхронизированы с useBlockValuePublisher в catalog/stock-balances.tsx.
-    // Значения приходят от run-time publisher'а (они зависят от сшивки и
-    // остатков Ozon) — здесь только метки и форматы для модалки привязок.
-    return [
-      { name: 'value', label: 'Деньги в товаре (всего)', value: null, format: 'money' },
-      { name: 'stockValueKopecks', label: 'Деньги в товаре (всего)', value: null, format: 'money' },
-      { name: 'ledgerValueKopecks', label: 'Деньги на своём складе', value: null, format: 'money' },
-      { name: 'itemsCount', label: 'Позиций', value: null, format: 'number' },
-      { name: 'totalQty', label: 'Штук всего', value: null, format: 'number' },
-      { name: 'lowCount', label: 'Заканчивается', value: null, format: 'number' },
-      { name: 'noCostCount', label: 'Без себестоимости', value: null, format: 'number' },
-      { name: 'unmatchedCount', label: 'Не сопоставлено', value: null, format: 'number' },
-    ];
-  }
-  if (block.type === 'stock.docs') {
-    // Зависят от периода блока → значения от run-time publisher'а.
-    return [
-      { name: 'value', label: 'Закуплено за период', value: null, format: 'money' },
-      { name: 'purchasesKopecks', label: 'Закуплено за период', value: null, format: 'money' },
-      { name: 'docsCount', label: 'Приходных документов', value: null, format: 'number' },
-      { name: 'rowsCount', label: 'Документов в ленте', value: null, format: 'number' },
-      // mpShortageKopecks ВХОДИТ в lossKopecks (обе ноги — kind='writeoff'):
-      // подписи обязаны это показывать, иначе в KPI их сложат и задвоят
-      // недостачу. Непересекающаяся пара — otherLossKopecks + mpShortageKopecks.
-      {
-        name: 'lossKopecks',
-        label: 'Потери за период (всего)',
-        value: null,
-        format: 'money',
-      },
-      {
-        name: 'mpShortageKopecks',
-        label: 'в том числе съедено маркетплейсом',
-        value: null,
-        format: 'money',
-      },
-      {
-        name: 'otherLossKopecks',
-        label: 'Потери без маркетплейса',
-        value: null,
-        format: 'money',
-      },
-      {
-        name: 'salesCogsKopecks',
-        label: 'Себестоимость проданного (WB/ЯМ)',
-        value: null,
-        format: 'money',
-      },
-    ];
-  }
-  if (block.type === 'stock.quick-entry') {
-    // Синхронизированы с useBlockValuePublisher в catalog/stock-quick-entry.tsx.
-    return [
-      { name: 'value', label: 'Закуплено сегодня', value: null, format: 'money' },
-      { name: 'purchasedTodayKopecks', label: 'Закуплено сегодня', value: null, format: 'money' },
-      { name: 'docsToday', label: 'Документов за сегодня', value: null, format: 'number' },
-      { name: 'draftsCount', label: 'Черновиков', value: null, format: 'number' },
-    ];
-  }
-  if (block.type === 'stock.expiry') {
-    // Синхронизированы с useBlockValuePublisher в catalog/stock-expiry.tsx.
-    return [
-      // «Деньги под риском» ВКЛЮЧАЮТ просрочку — иначе в kpi.grid эти две суммы
-      // складывают и получают двойной счёт просроченного товара.
-      {
-        name: 'value',
-        label: 'Деньги под риском (с просрочкой)',
-        value: null,
-        format: 'money',
-      },
-      {
-        name: 'expiringValueKopecks',
-        label: 'Деньги под риском (с просрочкой)',
-        value: null,
-        format: 'money',
-      },
-      {
-        name: 'expiredValueKopecks',
-        label: 'в том числе в просрочке',
-        value: null,
-        format: 'money',
-      },
-      { name: 'expiredCount', label: 'Просроченных партий', value: null, format: 'number' },
-      { name: 'criticalCount', label: 'Партий горит', value: null, format: 'number' },
-      { name: 'soonCount', label: 'Партий на радаре', value: null, format: 'number' },
-      {
-        name: 'noCostCount',
-        label: 'Партий без себестоимости',
-        value: null,
-        format: 'number',
-      },
-    ];
-  }
-  if (block.type === 'stock.gaps') {
-    // Зависят от периода блока → значения от run-time publisher'а.
-    return [
-      { name: 'value', label: 'Выручка мимо себестоимости', value: null, format: 'money' },
-      {
-        name: 'quarantineRevenueKopecks',
-        label: 'Выручка мимо себестоимости',
-        value: null,
-        format: 'money',
-      },
-      {
-        name: 'unlinkedRevenueKopecks',
-        label: 'Выручка продаж без сшивки',
-        value: null,
-        format: 'money',
-      },
-      {
-        name: 'withoutCostRevenueKopecks',
-        label: 'Выручка продаж без себестоимости',
-        value: null,
-        format: 'money',
-      },
-      { name: 'gapsCount', label: 'Всего пробелов', value: null, format: 'number' },
-      { name: 'unmatchedCount', label: 'Позиций без товара', value: null, format: 'number' },
-      { name: 'noCostItemsCount', label: 'Товаров без себестоимости', value: null, format: 'number' },
-      { name: 'negativeCount', label: 'Отрицательных остатков', value: null, format: 'number' },
-      {
-        name: 'uncoveredCount',
-        label: 'Движений без покрытия',
-        value: null,
-        format: 'number',
-      },
-      { name: 'uncoveredQty', label: 'Штук без покрытия', value: null, format: 'number' },
-    ];
-  }
-  if (block.type === 'cashflow.transactions') {
-    // Источник для cashflow-консьюмеров (KPI/chart/top-categories/kpi.grid).
-    // Возвращаем (а) сериализованный txFilters — это «view» блока: period +
-    // type + source + counterparty + categoryName. Используется cross-page
-    // bindings: консьюмер на другой странице, привязанный к этому tx-блоку,
-    // читает эти фильтры и применяет к своему запросу.
-    const cfg = (block.config ?? {}) as Record<string, unknown>;
-    const txFilters = JSON.stringify({
-      period: cfg.defaultPeriodOverride ?? null,
-      type:
-        cfg.defaultType === 'income' ||
-        cfg.defaultType === 'expense'
-          ? cfg.defaultType
-          : null,
-      source:
-        cfg.defaultSourceOverride === undefined
-          ? null
-          : (cfg.defaultSourceOverride ?? null),
-      counterparty:
-        typeof cfg.defaultCounterparty === 'string' && cfg.defaultCounterparty
-          ? cfg.defaultCounterparty
-          : null,
-      categoryName:
-        typeof cfg.defaultCategoryName === 'string' && cfg.defaultCategoryName
-          ? cfg.defaultCategoryName
-          : null,
-    });
-    return [
-      { name: 'value', label: 'txFilters (JSON)', value: txFilters, format: 'text' },
-      { name: '__txFilters', label: 'txFilters (для cross-page binding)', value: txFilters, format: 'text' },
-    ];
-  }
   if (block.type === 'inbox.channel-feed') {
     const [channels, latest] = await Promise.all([
       listInboxChannels(tenantId, block.id),
@@ -752,92 +443,66 @@ export async function GET(req: Request) {
   try {
     const tenant = await requireTenantRoute();
     if (!tenant.ok) return tenant.response;
-    const selectPeriod = dashboardPeriodSelector(new URL(req.url).search, OZON_DASHBOARD);
+    const params = new URL(req.url).searchParams;
+    const selected = params.get('cashPage') ?? 'cashflow';
+    const cashSource = params.get('cashSource');
+    if (params.getAll('cashPage').length > 1 || params.getAll('cashSource').length > 1 ||
+      !/^[a-zA-Z0-9_-]{1,100}$/.test(selected) || (cashSource !== null && (!cashSource || cashSource.length > 50))) {
+      return NextResponse.json({ ok: false, error: 'Некорректный источник операций.' }, { status: 400 });
+    }
+    params.delete('cashPage');
+    params.delete('cashSource');
+    const sourceFor = (page: string) => page === 'cashflow' ? cashSource : null;
+    const selectPeriod = dashboardPeriodSelector(params.toString(), OZON_DASHBOARD);
     if (!selectPeriod) return NextResponse.json({ ok: false, error: 'Некорректный период Ozon.' }, { status: 400 });
     const { tenantId, userId } = tenant.ctx;
 
-    // Изоляция кабинетов: источники — только страницы АКТИВНОГО воркспейса
-    // (+ ОБЩИЕ 'board-*' из default-кабинета). Cross-workspace @-ссылки запрещены.
-    const scope = await getWorkspaceScope(tenantId, userId);
-    const activeScope = activeWorkspaceScope(scope);
-
-    const savedRows = await db
-      .select({ pageKey: blockLayouts.pageKey, workspaceId: blockLayouts.workspaceId })
-      .from(blockLayouts)
-      .where(
-        and(
-          eq(blockLayouts.tenantId, tenantId),
-          eq(blockLayouts.userId, userId),
-          inArray(blockLayouts.workspaceId, [scope.activeId, scope.defaultId]),
-        ),
-      );
-    const saved = savedRows.filter(
-      (r) => r.workspaceId === scope.activeId || isSharedPageKey(r.pageKey),
-    );
-
-    // v0.22.0: custom unit-economics-вкладки — динамические pageKeys + labels.
-    // Вкладки per-workspace (Этап 3) → берём только вкладки активного кабинета.
-    const unitTabsList = await db
-      .select({
-        pageKey: unitEconomicsTabs.pageKey,
-        label: unitEconomicsTabs.label,
-      })
-      .from(unitEconomicsTabs)
-      .where(
-        and(
-          eq(unitEconomicsTabs.tenantId, tenantId),
-          eq(unitEconomicsTabs.userId, userId),
-          workspaceScopeCondition(unitEconomicsTabs.workspaceId, activeScope),
-        ),
-      );
-    const customLabels: Record<string, string> = {};
-    for (const t of unitTabsList) {
-      customLabels[t.pageKey] = t.label;
-    }
-
-    const pageKeys: string[] = Array.from(
-      new Set([
-        ...DEFAULT_PAGE_KEYS,
-        ...unitTabsList.map((t) => t.pageKey),
-        ...saved.map((r) => r.pageKey),
-      ]),
-    );
-    const now = new Date();
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const [monthlySummary, currencyRatesList] = await Promise.all([
-      getCashflowSummary(tenantId, monthStart),
-      getCurrencyRates().catch(() => {
-        console.error('[blocks/sources] Currency rates unavailable');
-        return [] as CurrencyRate[];
-      }),
-    ]);
+    const availablePages = (await sourcePages(tenantId, userId)).map((page) => ({
+      ...page, blocks: applySourceBindingMigration(page.blocks),
+    }));
+    const active = await db.select({ id: marketplaceAccounts.id, status: marketplaceAccounts.status })
+      .from(marketplaceAccounts).where(analyticsAccountPredicate(tenantId, null)).limit(2);
+    const singleShop = selectOzonShop(active, null)?.id ?? null;
+    const cashReader = cashflowReader(tenantId);
+    const currencyRatesList = await getCurrencyRates().catch(() => {
+      console.error('[blocks/sources] Currency rates unavailable');
+      return [] as CurrencyRate[];
+    });
     const currencyRatesByCode = new Map(currencyRatesList.map((r) => [r.code, r]));
 
     // Виртуальная страница `__virtual` — содержит cashflow KPI как «псевдо-блоки»
     // (income/expense/balance). Любой блок на любой странице может биндиться
     // на них по refs `@__virtual:cashflow.kpi.{metric}.{field}`.
-    const virtualPage = await buildVirtualCashflowPage(tenantId);
+    const virtualFor = (page: string) => buildVirtualCashflowPage(cashReader, selectPeriod(page), sourceFor(page));
+    const virtualPage = await virtualFor(availablePages.some((page) => page.pageKey === selected) ? selected : 'cashflow');
 
+    const stockReader = createStockReader({ tenantId, userId });
     const formulas = new Map<SourceBlock, Record<string, unknown>>();
-    const pages = await Promise.all(pageKeys.map(async (pageKey) => {
-      const pageScope = pageWorkspaceScope(scope, pageKey);
-      const layout = await loadLayout({
-        tenantId,
-        userId,
-        pageKey,
-        workspaceId: pageScope.workspaceId,
-        workspaceTemplate: pageScope.template,
-      });
-      const blocks = await Promise.all(layout.blocks.map(async (original) => {
+    const pages = await Promise.all(availablePages.map(async ({ pageKey, label: pLabel, blocks: originals }) => {
+      const blocks = await Promise.all(originals.map(async (original) => {
         const block = { ...original, config: effectiveOzonConfig(
           original.type, original.config ?? {}, selectPeriod(pageKey),
         ) };
         const meta = typeMeta(block.type);
         const label = titleOf(block);
-        const pLabel = pageLabel(pageKey, customLabels);
         const deferred = block.type === 'sheet' || block.type === 'excel.cell' ||
           block.type === 'custom.data' || block.type === 'computed.sum';
-        const fields = deferred ? [] : await fieldsForBlock(block, tenantId, monthlySummary, currencyRatesByCode);
+        let fields: SourceField[] = [];
+        if (block.type.startsWith('stock.')) {
+          fields = await stockReader(block, selectPeriod(pageKey));
+        } else if (block.type.startsWith('stat.')) {
+          const selection = cashflowSelection(block, pageKey, availablePages, selectPeriod, sourceFor);
+          fields = cashflowFields(await cashReader(selection), block.type === 'stat.custom' && block.config.metric === 'count');
+        } else if (block.type === 'cashflow.transactions') {
+          const view = transactionSelection(block, pageKey, selectPeriod, sourceFor);
+          const value = view ? JSON.stringify(view) : null;
+          fields = [
+            { name: 'value', label: 'Фильтры операций (JSON)', value, format: 'text' },
+            { name: '__txFilters', label: 'Фильтры источника', value, format: 'text' },
+          ];
+        } else if (!deferred) {
+          fields = await fieldsForBlock(block, tenantId, currencyRatesByCode, singleShop);
+        }
         const allFields: SourceField[] = [
           ...fields,
           { name: 'label', label: 'Название', value: label },
@@ -876,11 +541,18 @@ export async function GET(req: Request) {
         if (r !== 0) return r;
         return a.label.localeCompare(b.label, 'ru');
       });
-      return { pageKey, pageLabel: pageLabel(pageKey, customLabels), blocks };
+      return { pageKey, pageLabel: pLabel, blocks };
     }));
 
     const allPages = [virtualPage, ...pages];
-    const calculated = formulaSourceFields(allPages.flatMap((page) => page.blocks), formulas);
+    // A virtual metric is relative to the formula's own page, even when another page is open.
+    const usingVirtual = new Set<string>();
+    for (const [block, cfg] of formulas) {
+      if (JSON.stringify(cfg).includes('__virtual:cashflow.')) usingVirtual.add(block.pageKey);
+    }
+    const virtuals = new Map<string, SourceBlock[]>();
+    await Promise.all([...usingVirtual].map(async (key) => virtuals.set(key, (await virtualFor(key)).blocks)));
+    const calculated = formulaSourceFields(allPages.flatMap((page) => page.blocks), formulas, virtuals);
     for (const [source, fields] of calculated) source.fields.unshift(...fields);
     return NextResponse.json({ ok: true, pages: allPages }, { headers: { 'Cache-Control': 'private, no-store' } });
   } catch {
@@ -893,20 +565,15 @@ export async function GET(req: Request) {
 // Виртуальные источники cashflow.kpi.* для bindings (@__virtual:cashflow.kpi.income.current)
 // ============================================================================
 
-async function buildVirtualCashflowPage(tenantId: string): Promise<{
+async function buildVirtualCashflowPage(
+  read: ReturnType<typeof cashflowReader>,
+  period: CashflowRequest['period'] | null,
+  source: string | null,
+): Promise<{
   pageKey: string;
   pageLabel: string;
   blocks: SourceBlock[];
 }> {
-  // Период по умолчанию для виртуальных значений — MTD. Для cross-page
-  // bindings без явного period параметра используем MTD как baseline.
-  // (Когда блок-потребитель на cashflow-странице — он на клиенте получит
-  // актуальные значения через VirtualSourcesBridge, который слушает
-  // page-level period+source.)
-  const now = new Date();
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-  const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 1);
-
   const metrics: Array<{ metric: 'income' | 'expense' | 'balance'; label: string }> = [
     { metric: 'income', label: 'Доходы (Cashflow KPI)' },
     { metric: 'expense', label: 'Расходы (Cashflow KPI)' },
@@ -915,18 +582,7 @@ async function buildVirtualCashflowPage(tenantId: string): Promise<{
 
   const blocks: SourceBlock[] = await Promise.all(
     metrics.map(async ({ metric, label }) => {
-      let kpi: Awaited<ReturnType<typeof getCashflowKpi>> | null;
-      try {
-        kpi = await getCashflowKpi({
-          tenantId,
-          metric,
-          from: monthStart,
-          to: monthEnd,
-        });
-      } catch {
-        console.error('[blocks/sources] Cashflow data unavailable');
-        kpi = null;
-      }
+      const kpi = await read(period && { period, metric, source });
       const blockId = `__virtual:cashflow.kpi.${metric}`;
       const fields: SourceField[] = [
         { name: 'value', label: 'Сумма', value: kpi?.current ?? null, format: 'money' },
@@ -954,7 +610,7 @@ async function buildVirtualCashflowPage(tenantId: string): Promise<{
 
   return {
     pageKey: '__virtual',
-    pageLabel: 'Cashflow (виртуальные источники)',
+    pageLabel: 'Движение денег · итоги',
     blocks,
   };
 }

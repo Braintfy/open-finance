@@ -25,6 +25,14 @@ Begin with a failing synthetic example and a hand-calculated expectation. Specif
 2. Keep pool value as a sum in `costing.ts`. Consume a proportional share and exhaust residual value on the last unit. Test partial receipts, transfers, reversals, replay, duplicate imports and missing links.
 3. Run `python -X utf8 tools/run_tests.py stock-costing` and relevant `stock-cost-series`, `stock-doc-plan`, `stock-money`, `stock-replay` and `stock-sales-import` cases.
 
+## Ozon ledger and sales cost
+
+1. Follow [Ozon](ozon.md) and trace `cost-editor` → `cost-catalog` → `ozon-plan` → `ozon-operations` → `ozon-posting` under `src/lib/stock/`. Resolve by tenant, account, SKU and effective day. Verify one primary offer, components shared across kits, free versus missing prices, a price on a depleted day and mixed VAT. Changing today's recipe must preserve booked sales.
+2. Require every component's first positive own opening or purchase. Include that day. Check shortages before booking a whole kit and replay in transaction. Keep FBO and own stock separate, exclude the FBS mirror. Check both directions of a transfer. For a selected expiry batch revalidate quantity and loss under the ledger lock.
+3. Reconcile financial reversal, financial refund, physical receipt and later resale independently. Restore original component quantities, lots and proportional value. Test conflicts, concurrent retries, changed prices, version collisions, missing receipt evidence and partial refunds across months. Check quarter and midnight boundaries in Moscow.
+4. Trace `cost-of-sales.ts` into `settlement-query.ts`, product table, XLSX, linked fields, unit economics and My Store. Block incomplete sums. Result after goods requires reconciled documents, gross cost, no estimates and no outstanding FBS returns. Check units, RUB/kopecks, stale writes and protected manual choices.
+5. Run `python -X utf8 tools/run_tests.py stock-ozon stock-replay stock-sales-import analytics-products analytics-period source-binding`. On an isolated disposable PostgreSQL with the migrated schema, Moscow time and loopback `DATABASE_URL` for `openfinance_warehouse_test`, run `pnpm exec tsx scripts/check-stock-ozon-db.ts --local-test`. It writes two synthetic tenants. Test browser permissions and money pagination across 100 rows with equal timestamps. Never run it against the Mac.
+
 ## Unit economics
 
 1. Follow [calculator rules](../../.cursor/rules/unit-economics.mdc). In `src/lib/unit-economics/` add a dated tariff pack and freeze prior versions. Verify source date and reference examples. Update engine, version, migration, FBS selectors and UI labels together. Grep old imports and check discount signs.

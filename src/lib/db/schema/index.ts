@@ -21,4 +21,5 @@ export * from './block-ai-reports';
 export * from './account-deletion';
 export * from './stock';
 export * from './stock-ledger';
+export * from './stock-ozon';
 export * from './metrics';

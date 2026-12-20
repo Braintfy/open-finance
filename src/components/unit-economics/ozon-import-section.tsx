@@ -97,6 +97,9 @@ export function OzonImportSection({ onImportCommitted }: OzonImportSectionProps)
         </button>
       </div>
 
+      <p className="text-xs text-muted-foreground">
+        Импорт обновит товары без привязки к магазину. Уже заданная себестоимость сохранится.
+      </p>
       <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
         {/* Импорт цен */}
         <div className="rounded-md border border-border/60 bg-background p-2.5">

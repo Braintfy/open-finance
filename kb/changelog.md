@@ -16,6 +16,13 @@ Read-only catalog and review ZIP, CSV fallback and offline website drafts. Added
 - Checked 72 offline scripts, 46 harness tests, verified post-migration host backup, production build, authenticated synthetic tenancy/CSRF, ZIP CRC and range, startup expiry and interrupted jobs, cancellation, private-only reviews, 403 and CSV, Chrome 375/768/1400 on app and unpacked pages. Real seller read checked separately. Review API access is subscription-dependent. No WB writes.
 - Recovery · Wait for active exports, then use the release runbook to revert application code to 0.61.0. Keep completed private files inaccessible from public paths and enforce expiry before disabling the cache maintenance hook.
 
+## 2026-12-20 · Warehouse, FBS and dated cost of sales · 0.64.0
+
+Migration 0019 adds dated prices and recipes, seller receipt evidence and immutable stock references. Own FBS starts per component. Refresh returns even on verified days without sales. Updated settlement, XLSX, connected blocks, unit economics, navigation, inbox and cashflow. No seller stock writes.
+
+- Checked 83 baseline and 84 resulting offline suites, 53 tooling tests, typecheck, lint, production build, local tenant isolation and PostgreSQL with two tenants. Migrated a disposable schema, ran the mirror twice and checked tables, indexes, keys and nullable columns. Verified Chrome at 375, 768 and 1400 px, mixed boards, roles, partial returns, batch selection, paged transactions and workbook totals. Mac gates in the release runbook.
+- Recovery · Preserve the database and all journal entries. Prefer a reviewed forward fix. Before any application reversion, suspend competing jobs, inspect pending receipts and check whether new ledger movements already exist. Legacy replay cannot interpret return links. Never drop 0019 or restore without a separate data decision.
+
 ## 2026-12-20 · Product transfer · 0.61.0
 
 Mac main advanced 7ff737a → f995f68 after approval. Migration 0018 added product_transfer_drafts and product_transfers.

@@ -3,6 +3,8 @@
 // Тащится только за шапку (.block-node-drag-handle); сокеты слева (in) / справа (out).
 'use client';
 
+import { mapPublisherSize } from '@/lib/blocks/mindmap-layout';
+
 import { createContext, useContext, type CSSProperties } from 'react';
 import { Box, ChevronDown, ChevronUp, Settings2, Sparkles } from 'lucide-react';
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
@@ -60,7 +62,8 @@ function HiddenPublisher({
     <div
       aria-hidden
       className="pointer-events-none absolute left-[-99999px] top-0 overflow-hidden opacity-0"
-      style={{ width: 300, height: 200 }}
+      inert
+      style={mapPublisherSize(def.minContentSize)}
     >
       <BlockSizeProvider minContent={def.minContentSize}>
         <def.Render instance={block} tenantId={tenantId} />
@@ -90,16 +93,16 @@ export function BlockNode({ data }: NodeProps<BlockFlowNode>) {
 
   return (
     <div
-      className="block-node group relative rounded-xl border border-slate-200 bg-white shadow-md ring-1 ring-black/5"
+      className="block-node group relative rounded-xl border border-border bg-card text-card-foreground shadow-md ring-1 ring-black/5"
       style={cardStyle}
     >
       <Handle type="target" position={Position.Left} id="in" className="block-node-handle" />
       <Handle type="source" position={Position.Right} id="out" className="block-node-handle" />
 
-      <header className="block-node-drag-handle flex cursor-move items-center gap-1.5 rounded-t-xl border-b border-slate-100 bg-slate-50/80 px-2.5 py-1.5">
+      <header className="block-node-drag-handle flex cursor-move items-center gap-1.5 rounded-t-xl border-b border-border bg-muted/80 px-2.5 py-1.5">
         <span aria-hidden className="h-3.5 w-1 shrink-0 rounded-full" style={{ background: accent }} />
         <Icon className="h-3.5 w-3.5 shrink-0" style={{ color: accent }} />
-        <span className="min-w-0 flex-1 truncate text-xs font-semibold text-slate-800" title={title}>
+        <span className="min-w-0 flex-1 truncate text-xs font-semibold text-foreground" title={title}>
           {title}
         </span>
 
@@ -108,7 +111,7 @@ export function BlockNode({ data }: NodeProps<BlockFlowNode>) {
             <>
               <button
                 type="button"
-                className="flex h-6 w-6 items-center justify-center rounded-md text-primary transition hover:bg-slate-200/70"
+                className="flex h-6 w-6 items-center justify-center rounded-md text-primary transition hover:bg-accent"
                 title="ИИ Микроагент"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -119,7 +122,7 @@ export function BlockNode({ data }: NodeProps<BlockFlowNode>) {
               </button>
               <button
                 type="button"
-                className="flex h-6 w-6 items-center justify-center rounded-md text-slate-500 transition hover:bg-slate-200/70"
+                className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition hover:bg-accent"
                 title="Настройки блока"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -130,7 +133,7 @@ export function BlockNode({ data }: NodeProps<BlockFlowNode>) {
               </button>
               <button
                 type="button"
-                className="flex h-6 w-6 items-center justify-center rounded-md text-slate-500 transition hover:bg-slate-200/70"
+                className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition hover:bg-accent"
                 title={collapsed ? 'Развернуть блок' : 'Свернуть в превью'}
                 onClick={(e) => {
                   e.stopPropagation();

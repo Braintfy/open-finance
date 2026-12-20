@@ -134,6 +134,13 @@
       "when": 1797760400366,
       "tag": "0018_product_transfers",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1797793535398,
+      "tag": "0019_warehouse_ozon",
+      "breakpoints": true
     }
   ]
 }

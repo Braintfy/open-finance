@@ -57,11 +57,10 @@ import {
 } from '@/components/blocks/period-picker';
 import { resolveOzonPeriod } from '@/lib/blocks/period-resolver';
 import { shiftIsoDate } from '@/lib/marketplaces/ozon/sync/perf-period';
-import { useReportBlockLoading } from '@/components/blocks/use-block-loading';
-import {
-  emitStockChanged,
-  useStockChangedListener,
-} from '@/lib/blocks/use-stock-changed';
+import { useStockRead } from '@/lib/blocks/use-stock-read';
+import { useStockAccess } from '@/lib/blocks/use-stock-access';
+import { stockSource } from '@/lib/blocks/stock-sources';
+import { emitStockChanged } from '@/lib/blocks/use-stock-changed';
 import {
   KopecksRow,
   SettingsSection,
@@ -119,6 +118,7 @@ function parseConfig(raw: unknown): StockDocsConfig {
 }
 
 type DocRow = {
+  source?: string;
   id: string;
   kind: string;
   status: 'draft' | 'posted' | 'void';
@@ -127,6 +127,7 @@ type DocRow = {
   supplier: string;
   docNumber: string | null;
   totalKopecks: number;
+  movementKopecks: number | null;
   linesCount: number;
   qtyTotal: number;
   reversesDocId: string | null;
@@ -142,7 +143,7 @@ type DocsResponse = {
     lossKopecks: number;
     /** Из них съедено маркетплейсом при приёмке — отдельная статья (§1.8, §5). */
     mpShortageKopecks: number;
-    /** Себестоимость проданного по каналам с журналом (WB/ЯМ/сайты). */
+    /** Себестоимость по движениям журнала за вычетом связанных возвратов. */
     salesCogsKopecks: number;
   };
 };
@@ -171,7 +172,8 @@ const STATUS_LABEL: Record<string, string> = {
   void: 'сторнирован',
 };
 
-function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
+function RenderStockDocs({ instance, tenantId, onConfigChange }: BlockRenderProps) {
+  const { canEdit, retryAccess } = useStockAccess(tenantId);
   const config = useMemo(() => parseConfig(instance.config), [instance.config]);
   const { settings: globalSettings } = useFormatSettings();
 
@@ -217,10 +219,6 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
     [setPeriodOverride],
   );
 
-  const [data, setData] = useState<DocsResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  useReportBlockLoading(loading);
-  const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [createKind, setCreateKind] = useState<StockDocKindUi | null>(null);
   const [confirm, setConfirm] = useState<
@@ -279,38 +277,20 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
     };
   }, [period.preset, period.customFrom, period.customTo]);
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    const params = new URLSearchParams({
-      from: range.from,
-      to: range.to,
-      limit: '200',
-    });
-    if (kind !== 'all') params.set('kind', kind);
-    if (status !== 'all') params.set('status', status);
-    const res = await stockFetch<DocsResponse>(`/api/stock/docs?${params}`);
-    if (!mountedRef.current) return;
-    setLoading(false);
-    if (!res.ok) {
-      setError(res.error);
-      setData(null);
-      return;
-    }
-    setData(res.data);
-  }, [range.from, range.to, kind, status]);
-
-  useEffect(() => {
-    if (!periodReady) return;
+  const params = new URLSearchParams({ ...range, limit: '200' });
+  if (kind !== 'all') params.set('kind', kind);
+  if (status !== 'all') params.set('status', status);
+  const { data, loading, error, setError, fetchData } = useStockRead<DocsResponse>(
+    periodReady ? `/api/stock/docs?${params}` : null, instance.id,
+  );
+  const onSaved = useCallback(() => {
     fetchData();
-  }, [fetchData, periodReady]);
-
-  // Документ мог появиться из соседнего блока (быстрый ввод, импорт продаж,
-  // списание из сроков годности) — лента обязана его показать без F5.
-  useStockChangedListener(fetchData, instance.id);
+    emitStockChanged(instance.id);
+  }, [fetchData, instance.id]);
 
   const runAction = useCallback(
     async (docId: string, action: 'post' | 'void') => {
+      if (!canEdit || busyId) return;
       setBusyId(docId);
       setError(null);
       const res = await stockFetch(`/api/stock/docs`, {
@@ -323,16 +303,14 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
         setError(res.error);
         return;
       }
-      fetchData();
-      // Проводка и сторно меняют остатки и себестоимость — это видят остальные
-      // блоки страницы, а не только лента.
-      emitStockChanged(instance.id);
+      onSaved();
     },
-    [fetchData, instance.id],
+    [canEdit, busyId, onSaved, setError],
   );
 
   const removeDraft = useCallback(
     async (docId: string) => {
+      if (!canEdit || busyId) return;
       setBusyId(docId);
       setError(null);
       const res = await stockFetch(`/api/stock/docs?id=${docId}`, { method: 'DELETE' });
@@ -342,9 +320,9 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
         setError(res.error);
         return;
       }
-      fetchData();
+      onSaved();
     },
-    [fetchData],
+    [canEdit, busyId, onSaved, setError],
   );
 
   const rows = useMemo(() => {
@@ -359,21 +337,20 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
    * как равноправные, любой KPI-плитке хватало сложить их — и недостача
    * считалась дважды.
    */
-  const otherLossKopecks = Math.max(
-    0,
-    (data?.totals.lossKopecks ?? 0) - (data?.totals.mpShortageKopecks ?? 0),
-  );
+  const source = useMemo(() => stockSource('stock.docs', data, { showReversals: config.showReversals }), [data, config.showReversals]);
+  const otherLossKopecks = source.values.otherLossKopecks;
 
   // Снимок для ИИ: ровно то, что блок реально знает (лента уже загружена).
   // Skill-промпт в prompts/block-skills/stock.ts обещает анализ только по этим
   // полям — обещание без данных превращает ассистента в генератор догадок.
   const aiContext = useMemo(() => {
+    if (!data) return null;
     const bySupplier = new Map<string, { kopecks: number; docs: number }>();
     let draftsCount = 0;
     for (const row of rows) {
       if (row.status === 'draft') draftsCount += 1;
       if (row.status !== 'posted') continue;
-      if (row.kind === 'purchase' || row.kind === 'opening' || row.kind === 'return_in') {
+      if (row.kind === 'purchase' && !row.reversesDocId) {
         const key = row.supplier || 'без поставщика';
         const acc = bySupplier.get(key) ?? { kopecks: 0, docs: 0 };
         acc.kopecks += row.totalKopecks;
@@ -386,9 +363,11 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
       block: 'stock.docs',
       periodFrom: range.from,
       periodTo: range.to,
-      purchasesKopecks: data?.totals.purchasesKopecks ?? 0,
-      docsCount: data?.totals.docsCount ?? 0,
-      draftsCount,
+      purchasesKopecks: data.totals.purchasesKopecks,
+      docsCount: data.totals.docsCount,
+      draftsCount: data.rows.length >= 200 ? null : draftsCount,
+      rowsCapped: data.rows.length >= 200,
+      suppliersBasis: 'shown_posted_purchases',
       // «Сумма списаний» БОЛЬШЕ не берётся из шапок документов: у списания
       // total_kopecks структурно нулевой (это не платёж, деньги живут в ленте
       // движений — costing.ts CostedDoc), и в снапшот уходил вечный ноль при
@@ -397,11 +376,11 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
       // mpShortage — ЧАСТЬ loss (обе ноги проводятся kind='writeoff'), поэтому
       // рядом лежит и разность: без неё ассистент складывает их в «итого потери»
       // и задваивает недостачу приёмки.
-      lossKopecks: data?.totals.lossKopecks ?? 0,
-      mpShortageKopecks: data?.totals.mpShortageKopecks ?? 0,
+      lossKopecks: data.totals.lossKopecks,
+      mpShortageKopecks: data.totals.mpShortageKopecks,
       mpShortageIsPartOfLoss: true,
       otherLossKopecks,
-      salesCogsKopecks: data?.totals.salesCogsKopecks ?? 0,
+      salesCogsKopecks: data.totals.salesCogsKopecks,
       topSuppliers: Array.from(bySupplier.entries())
         .sort((a, b) => b[1].kopecks - a[1].kopecks)
         .slice(0, 5)
@@ -409,35 +388,10 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
     });
   }, [rows, data, otherLossKopecks, range.from, range.to]);
 
-  // Publisher ВЫШЕ early-returns (rules-of-hooks).
   useBlockValuePublisher(instance.id, {
-    value: data?.totals.purchasesKopecks ?? 0,
-    purchasesKopecks: data?.totals.purchasesKopecks ?? 0,
-    docsCount: data?.totals.docsCount ?? 0,
-    rowsCount: rows.length,
-    // Потери держатся ОТДЕЛЬНО от закупки и от себестоимости проданного (§1.8):
-    // «сколько товара съел маркетплейс» — самостоятельная строка отчёта, ради
-    // которой в приёмке вообще вводится «принято фактически» (§5).
-    //
-    // ВНИМАНИЕ на подписи: mpShortageKopecks — ПОДМНОЖЕСТВО lossKopecks (обе
-    // ноги проводятся kind='writeoff'). Складывать их нельзя, поэтому рядом
-    // публикуется непересекающаяся пара «прочие потери» + «съедено
-    // маркетплейсом», а в названиях стоит «в том числе».
-    lossKopecks: data?.totals.lossKopecks ?? 0,
-    mpShortageKopecks: data?.totals.mpShortageKopecks ?? 0,
-    otherLossKopecks,
-    salesCogsKopecks: data?.totals.salesCogsKopecks ?? 0,
+    ...source.published,
     label: instance.appearance?.title ?? 'Склад · Документы',
-    __money:
-      'value,purchasesKopecks,lossKopecks,mpShortageKopecks,otherLossKopecks,salesCogsKopecks',
     __periodKey: formatPeriodKey(period),
-    __labels:
-      'value=Закуплено за период,purchasesKopecks=Закуплено за период,' +
-      'docsCount=Приходных документов,rowsCount=Документов в ленте,' +
-      'lossKopecks=Потери за период (всего),' +
-      'mpShortageKopecks=в том числе съедено маркетплейсом,' +
-      'otherLossKopecks=Потери без маркетплейса,' +
-      'salesCogsKopecks=Себестоимость проданного (WB/ЯМ)',
     __aiContext: aiContext,
   });
 
@@ -448,6 +402,7 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
     <Card className="flex h-full min-w-0 flex-col overflow-hidden p-0">
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/40 px-3 py-2">
         <PeriodPicker
+          maxDays={400}
           value={{
             preset: period.preset as PeriodPreset,
             customFrom: period.customFrom,
@@ -497,31 +452,28 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
           </SelectContent>
         </Select>
 
-        <div className="ml-auto flex shrink-0 items-center gap-1">
+        <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1">
           <span className="mr-1 text-[11px] tabular-nums text-muted-foreground">
-            Закуплено: {formatMoney(data?.totals.purchasesKopecks ?? 0, showKopecks)} ₽
+            Все закупки: {source.values.value == null ? '—' : `${formatMoney(source.values.value, showKopecks)} ₽`}
           </span>
-          <Button size="sm" variant="ghost" className="h-6 px-1.5" onClick={fetchData}>
+          <Button size="sm" variant="ghost" className="h-6 px-1.5" onClick={fetchData} title="Обновить документы">
             <RefreshCw className={'h-3 w-3' + (loading ? ' animate-spin' : '')} />
           </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-6 px-2 text-[11px]"
-            onClick={() => setCreateKind('writeoff')}
-          >
-            <PackageMinus className="h-3 w-3" /> Списать
-          </Button>
-          <Button
-            size="sm"
-            className="h-6 px-2 text-[11px]"
-            onClick={() => setCreateKind('purchase')}
-          >
-            <PackagePlus className="h-3 w-3" /> Поставка
-          </Button>
+          {canEdit && <>
+            <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => setCreateKind('writeoff')}>
+              <PackageMinus className="h-3 w-3" /> Списать
+            </Button>
+            <Button size="sm" className="h-6 px-2 text-[11px]" onClick={() => setCreateKind('purchase')}>
+              <PackagePlus className="h-3 w-3" /> Поставка
+            </Button>
+          </>}
         </div>
       </div>
 
+      {retryAccess}
+      {data && data.rows.length >= 200 && (
+        <p className="px-3 py-1 text-[11px] text-muted-foreground">Лента ограничена 200 документами. Итоги закупок за весь период.</p>
+      )}
       {error && (
         <div className="shrink-0 border-b border-border/40 bg-rose-50 px-3 py-1.5 text-[11px] text-rose-700 dark:bg-rose-950 dark:text-rose-300">
           {error}
@@ -536,12 +488,11 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
         ) : rows.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
             <p className="text-[12px] text-muted-foreground">
-              За период документов нет. Введите первую поставку — на это уходит меньше
-              минуты, и бумага для закупок больше не нужна.
+              По выбранным фильтрам документов нет.
             </p>
-            <Button size="sm" onClick={() => setCreateKind('purchase')}>
+            {canEdit && <Button size="sm" onClick={() => setCreateKind('purchase')}>
               <PackagePlus className="h-3.5 w-3.5" /> Новая поставка
-            </Button>
+            </Button>}
           </div>
         ) : (
           <table className="w-full text-[12px]">
@@ -557,7 +508,7 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
                 <th className="px-2 py-1.5 text-right font-medium">Штук</th>
                 <th className="px-2 py-1.5 text-right font-medium">Сумма</th>
                 <th className="px-2 py-1.5 text-left font-medium">Статус</th>
-                <th className="w-20 px-2 py-1.5" />
+                {canEdit && <th className="w-20 px-2 py-1.5" />}
               </tr>
             </thead>
             <tbody className="divide-y divide-border/40">
@@ -570,6 +521,9 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
                     <div className="truncate">
                       {KIND_LABEL[row.kind] ?? row.kind}
                       {row.reversesDocId && ' · сторно'}
+                      {row.source === 'ozon-auto' && (
+                        <span className="ml-1 text-[10px] text-muted-foreground">Ozon · автоматически</span>
+                      )}
                     </div>
                     <div className="truncate font-mono text-[10px] text-muted-foreground">
                       {row.number ?? '—'}
@@ -582,7 +536,11 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
                   <td className="px-2 py-1.5 text-right tabular-nums">{row.linesCount}</td>
                   <td className="px-2 py-1.5 text-right tabular-nums">{row.qtyTotal}</td>
                   <td className="px-2 py-1.5 text-right tabular-nums">
-                    {formatMoney(row.totalKopecks, showKopecks)}
+                    {row.movementKopecks != null
+                      ? <span title="По движениям товаров">{formatMoney(row.movementKopecks, showKopecks)}</span>
+                      : row.status === 'draft' && ['sale', 'writeoff', 'transfer', 'accept', 'adjust'].includes(row.kind)
+                        ? <span title="Стоимость определится при проведении">—</span>
+                        : formatMoney(row.totalKopecks, showKopecks)}
                   </td>
                   <td className="px-2 py-1.5">
                     <span
@@ -594,13 +552,14 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
                       {STATUS_LABEL[row.status] ?? row.status}
                     </span>
                   </td>
-                  <td className="px-2 py-1.5 text-right">
-                    {busyId === row.id ? (
+                  {canEdit && <td className="px-2 py-1.5 text-right">
+                    {row.source === 'ozon-auto' ? null : busyId === row.id ? (
                       <Loader2 className="ml-auto h-3.5 w-3.5 animate-spin text-muted-foreground" />
                     ) : row.status === 'draft' ? (
                       <div className="flex items-center justify-end gap-1">
                         <button
                           type="button"
+                          disabled={busyId !== null}
                           className="text-[11px] text-primary hover:underline"
                           onClick={() => runAction(row.id, 'post')}
                         >
@@ -608,6 +567,7 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
                         </button>
                         <button
                           type="button"
+                          disabled={busyId !== null}
                           className="text-muted-foreground transition hover:text-destructive"
                           title="Удалить черновик"
                           onClick={() => setConfirm({ mode: 'delete', doc: row })}
@@ -618,6 +578,7 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
                     ) : row.status === 'posted' && !row.reversesDocId ? (
                       <button
                         type="button"
+                        disabled={busyId !== null}
                         className="inline-flex items-center gap-1 text-[11px] text-muted-foreground transition hover:text-destructive"
                         title="Сторнировать: появится обратный документ, этот останется в истории"
                         onClick={() => setConfirm({ mode: 'void', doc: row })}
@@ -625,7 +586,7 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
                         <Undo2 className="h-3.5 w-3.5" /> Сторно
                       </button>
                     ) : null}
-                  </td>
+                  </td>}
                 </tr>
               ))}
             </tbody>
@@ -634,13 +595,13 @@ function RenderStockDocs({ instance, onConfigChange }: BlockRenderProps) {
       </div>
 
       <StockDocDialog
-        open={createKind !== null}
+        open={canEdit && createKind !== null}
         kind={createKind ?? 'purchase'}
         onClose={() => setCreateKind(null)}
-        onSaved={fetchData}
+        onSaved={onSaved}
       />
 
-      <AlertDialog open={confirm !== null} onOpenChange={(o) => !o && setConfirm(null)}>
+      <AlertDialog open={canEdit && confirm !== null} onOpenChange={(o) => !o && setConfirm(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
@@ -710,7 +671,7 @@ export const StockDocsBlock: BlockDef = {
   icon: ClipboardList,
   defaultSize: { w: 12, h: 8 },
   minSize: { w: 5, h: 4 },
-  minContentSize: { w: 420, h: 180 },
+  minContentSize: { w: 280, h: 180 },
   pages: ['warehouse', '*'],
   usesPeriod: true,
   configSchema: StockDocsConfigSchema,
