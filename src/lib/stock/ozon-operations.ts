@@ -74,13 +74,14 @@ export async function readStockHistory(ctx: StockShop, tx: StockDb, from: string
 // The mapping is committed in the same transaction as its movements. A crash cannot leave a half-written kit.
 export async function applyStockOperations(
   ctx: StockShop, tx: StockDb, operations: Operation[], preview?: { lockedThrough: string | null; ledgerStartDate: string | null },
+  disputedReceipts?: ReadonlySet<string>,
 ) {
   const out: Outcome[] = [];
   const { tenantId, accountId } = ctx;
   const results = await postOzonBatch(ctx, tx, operations.map((e) => ({
     day: e.day, ref: saleRef(accountId, e), kind: e.returnId ? 'return_in' : 'sale', lines: e.lines,
     returnOfRef: e.pendingSale ? saleRef(accountId, { ...e, returnId: '' }) : undefined,
-  })), preview);
+  })), preview, disputedReceipts);
   const rows: (typeof stockOzonPostings.$inferInsert)[] = [];
   for (const [index, saved] of results.entries()) {
     const { sku, posting, qty, day, returnId, lines } = operations[index];

@@ -8,6 +8,9 @@ import { productKey } from '@/lib/metrics/ozon-sales';
 import { addDays, isIsoDate } from '@/lib/metrics/period';
 import { itemPrice, linkParts, loadCostCatalog, preserveLegacyPrices, priceForParts, type CostCatalog } from './cost-catalog';
 import { activeVersion, kitAvailable, PRICE_LIMIT, sameParts, validParts, type Part } from './cost-plan';
+import { getCostOfSales } from './cost-of-sales';
+import { costWindow, type CostQuery } from './cost-window';
+import { stockShops } from './ozon-sync';
 import { StockError } from './errors';
 import { lockStockLedger } from './ledger-lock';
 import { getStockSettings, todayIsoDate, type StockCtx, type StockDb } from './queries';
@@ -15,7 +18,10 @@ import { applyCostWriteback } from './writeback';
 
 type EditPrice = { itemId: string; kopecks: number | null; rev: string; basis: StockCostBasis };
 type EditRecipe = { linkId: string; rev: string; parts: Part[] };
-export type CostEdit = { day: string; prices: EditPrice[]; recipe?: EditRecipe };
+export type CostEdit = {
+  day: string; prices: EditPrice[]; recipe?: EditRecipe;
+  priceLink?: Pick<EditRecipe, 'linkId' | 'rev'>;
+};
 
 function assertOpen(day: string, locked: string | null) {
   if (!isIsoDate(day) || day > todayIsoDate() || day < '2000-01-01') {
@@ -91,6 +97,14 @@ export async function saveStockCosts(ctx: StockCtx, edit: CostEdit) {
     const settings = await getStockSettings(ctx, tx);
     assertOpen(day, settings.lockedThrough);
     const catalog = await loadCostCatalog(ctx.tenantId, tx);
+    if (edit.priceLink) {
+      const original = catalog.links.get(edit.priceLink.linkId);
+      assertCurrent(original, edit.priceLink.rev);
+      const members = new Set(linkParts(original, day).map(part => part.itemId));
+      if (recipe || !members.size || prices.some(price => !members.has(price.itemId))) {
+        throw new StockError('wrong_status', 'Состав изменился. Обновите карточку и проверьте цены компонентов.');
+      }
+    }
     const affected = new Set<string>();
     for (const price of prices) {
       const item = catalog.items.get(price.itemId);
@@ -135,36 +149,64 @@ export async function choosePrimaryOffer(ctx: StockCtx, selection: { linkId: str
   });
 }
 
-export async function getStockCosts(ctx: StockCtx) {
+export async function getStockCosts(ctx: StockCtx, query: CostQuery = {}) {
   const today = todayIsoDate();
-  const fromDate = addDays(today, -30);
+  const period = costWindow(today, query);
   const { tenantId } = ctx;
+  const { fromDate, through, historical } = period;
+  const accountId = query.accountId?.toLowerCase() ?? null;
   const settings = await getStockSettings(ctx);
   return db.transaction(async (tx) => {
-    const [catalog, sales] = await Promise.all([
-      loadCostCatalog(tenantId, tx, true),
-      getOzonSales({ tenantId, accountId: null, fromDate, toDateExclusive: today }, tx),
-    ]);
+    const shops = await stockShops(ctx, tx);
+    if (accountId !== null && !shops.some((shop) => shop.id === accountId)) {
+      throw new StockError('not_found', 'Активный магазин Ozon не найден.');
+    }
+    const sales = await getOzonSales({ tenantId, accountId, fromDate, toDateExclusive: addDays(through, 1) }, tx);
+    const costs = historical ? await getCostOfSales(tenantId, sales, tx) : null;
+    const catalog = costs?.catalog ?? await loadCostCatalog(tenantId, tx, true);
     const own = new Map([...catalog.items.values()].map((i) => [i.id, i.own]));
-    const links = [...catalog.links.values()].map((link) => {
-      const parts = linkParts(link, today);
-      const sale = link.sku && !link.ambiguous && !link.shadowed ? sales.byProduct.get(productKey(link.account, link.sku)) : null;
-      const price = priceForParts(catalog, parts, today);
+    const priceGaps = new Map<string, string>();
+    const links = [...catalog.links.values()].filter(l => !accountId || l.account === accountId).map((link) => {
+      // Show an unresolved duplicate once in the period, but keep both offers available for matching.
+      const key = link.sku ? productKey(link.account, link.sku) : null;
+      const primary = key && catalog.bySku.get(key)?.id === link.id;
+      const sale = key && primary && !link.ambiguous ? sales.byProduct.get(key) : null;
+      const cost = key && primary ? costs?.byProduct.get(key) : null;
+      const gaps = cost ? [...cost.gapDays].sort() : [];
+      const day = gaps[0] ?? cost?.firstSaleDay ?? (historical ? fromDate : today);
+      const parts = linkParts(link, day);
+      for (const gap of gaps) {
+        for (const { itemId } of linkParts(link, gap)) {
+          if (itemPrice(catalog.items.get(itemId), gap)?.kopecks != null) continue;
+          const old = priceGaps.get(itemId);
+          if (!old || old > gap) priceGaps.set(itemId, gap);
+        }
+      }
+      const price = priceForParts(catalog, parts, day);
       return {
-        ...link, parts, price, available: kitAvailable(parts, own),
-        units: sale?.units ?? 0, paidKopecks: sale?.gross ?? 0,
-        effective: activeVersion(link.recipes, today)?.day ?? null,
+        ...link, parts, price, day, available: kitAvailable(parts, own),
+        cost: cost ? {
+          net: cost.net, basis: cost.basis, estimated: cost.estimated, mixed: cost.mixed,
+          unresolved: cost.unresolvedReturns, conflict: cost.conflict, gaps,
+        } : null,
+        units: sale?.units ?? 0, paidKopecks: sale?.gross ?? 0, returnedUnits: sale?.returnedUnits ?? 0,
+        effective: activeVersion(link.recipes, day)?.day ?? null,
       };
     }).sort((a, b) => b.paidKopecks - a.paidKopecks || a.offer.localeCompare(b.offer, 'ru'));
+    const unmatched = costs ? [...costs.byProduct.keys()] : [...sales.byProduct].filter(([, s]) => s.units > 0).map(([key]) => key);
+    const unlinked = unmatched.filter(key => !catalog.bySku.has(key) || catalog.bySku.get(key)?.ambiguous);
     return {
-      today, fromDate, through: addDays(today, -1),
+      today, ...period, shops, accountId, summary: costs?.summary ?? null,
       lockedThrough: settings.lockedThrough, basis: settings.costBasis,
-      salesDays: sales.coverage.days, salesComplete: sales.coverage.days === sales.coverage.requested,
-      items: [...catalog.items.values()].map((i) => ({ ...i, current: itemPrice(i, today) })),
-      links,
-      unlinked: [...sales.byProduct].filter(([key, s]) => s.units > 0 &&
-        (!catalog.bySku.has(key) || catalog.bySku.get(key)?.ambiguous)).length,
+      salesDays: sales.coverage.days, requested: sales.coverage.requested, rejected: sales.coverage.rejected,
+      salesComplete: sales.coverage.days === sales.coverage.requested && !sales.coverage.rejected,
+      items: [...catalog.items.values()].map((i) => ({
+        ...i, current: itemPrice(i, today), gap: priceGaps.get(i.id) ?? null,
+      })),
+      links, unlinked: unlinked.length,
+      unmapped: unlinked.filter(key => !catalog.bySku.has(key)).map(key => key.slice(key.indexOf(':') + 1)),
     };
   }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
 }
+
 export type CostView = Awaited<ReturnType<typeof getStockCosts>>;

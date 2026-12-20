@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { addDays, isIsoDate } from '@/lib/metrics/period';
-import { activeVersion, editorItems, effectiveParts, kitPrice, MAX_PARTS, MAX_UNITS, sameParts, validParts, type Part } from '@/lib/stock/cost-plan';
+import { activeVersion, editorItems, effectiveParts, kitPrice, MAX_PARTS, MAX_UNITS, missingAfterDateChange, nextVersionDay, sameParts, validParts, type Part } from '@/lib/stock/cost-plan';
 import type { CostEdit, CostView } from '@/lib/stock/cost-editor';
 import { stockPrice, stockQuantity } from './document-input';
 import { ItemPicker } from './stock-doc-dialog';
@@ -41,17 +41,19 @@ export function PriceDay({ today, day, locked, setDay }: {
   </div>;
 }
 
-export function ConfirmPriceDate({ next, cancel, accept }: {
-  next: string; cancel: () => void; accept: () => void;
+export function ConfirmPriceDate({ next, cancel, accept, absent = [] }: {
+  next: string; absent?: string[]; cancel: () => void; accept: () => void;
 }) {
   return <Dialog open onOpenChange={(v) => { if (!v) cancel(); }}>
     <DialogContent className="w-[calc(100%-1rem)] rounded-xl">
       <DialogHeader className="pr-5 text-left">
-        <DialogTitle>Перенести правки на {dayText(next)}?</DialogTitle>
-        <DialogDescription>Введённые значения сохранятся в форме и будут действовать с новой даты после сохранения. Проверьте, не заменят ли они прежнюю запись.</DialogDescription>
+        <DialogTitle>{absent.length ? 'На выбранную дату состав другой' : 'Перенести правки на ' + dayText(next) + '?'}</DialogTitle>
+        <DialogDescription className="break-words">{absent.length
+          ? 'На ' + dayText(next) + ' в комплект не входит ' + absent.join(', ') + '. Сначала сохраните или сбросьте правки цен этих товаров.'
+          : 'Введённые значения сохранятся в форме и начнут действовать с новой даты после сохранения. Проверьте, не заменят ли они прежнюю запись.'}</DialogDescription>
       </DialogHeader>
       <DialogFooter className="gap-2"><Button onClick={cancel} variant="outline">Оставить дату</Button>
-        <Button onClick={accept}>Перенести правки</Button></DialogFooter>
+        {!absent.length && <Button onClick={accept}>Перенести правки</Button>}</DialogFooter>
     </DialogContent>
   </Dialog>;
 }
@@ -65,7 +67,7 @@ export function CostDialog({ data: snapshot, target, onClose, onSave, addItem }:
   const [nextDay, setNextDay] = useState('');
   const link = 'link' in target ? target.link : null;
   const item = 'item' in target ? target.item : undefined;
-  const [day, setDay] = useState(data.today);
+  const [day, setDay] = useState(link?.day ?? item?.gap ?? data.today);
   const [custom, setCustom] = useState<Draft[] | null>(null);
   const [changes, setChanges] = useState<Record<string, PriceInput>>({});
   const [extra, setExtra] = useState<ViewItem[]>([]);
@@ -83,12 +85,16 @@ export function CostDialog({ data: snapshot, target, onClose, onSave, addItem }:
   const bases = new Set<string>();
   const edits: CostEdit['prices'] = [];
   const editing = !!link && custom !== null && !sameParts(initial, parts);
+  const absent = nextDay && link ? missingAfterDateChange(link.recipes, nextDay, { itemId: link.itemId, qty: link.qty },
+    Object.keys(changes), editing).map(id => byId.get(id)?.sku ?? 'товар') : [];
+  const nextRecipe = link && nextVersionDay(link.recipes, day);
   const validDay = isIsoDate(day) && day >= '2000-01-01' && day <= data.today && (!data.lockedThrough || day > data.lockedThrough);
   const controls = fields.map(({ itemId, qty }, index) => {
     const product = byId.get(itemId);
     const version = product && activeVersion(product.prices, day);
     const ledger = product && (day === data.today && product.current?.estimated ? product.current : activeVersion(product.history, day));
     const known = version?.kopecks == null ? ledger : version;
+    const until = product && nextVersionDay(product.prices, day);
     const edit = changes[itemId];
     const auto = !!edit && edit.raw === null;
     const basis = edit?.basis ?? (known?.basis === 'net' ? 'net' : known?.basis === 'gross' ? 'gross' : data.basis);
@@ -100,14 +106,24 @@ export function CostDialog({ data: snapshot, target, onClose, onSave, addItem }:
     if (product && edit && !invalid) edits.push({ itemId, rev: product.rev, kopecks: parsed, basis });
     if (cost != null && realBasis) bases.add(realBasis);
     prices.set(itemId, cost);
-    const update = (patch: Partial<Draft>) => setCustom(fields.map((p, i) => i === index ? { ...p, ...patch } : p));
+    const update = (patch: Partial<Draft>) => {
+      if (edit && patch.itemId !== undefined && patch.itemId !== itemId) {
+        setError('Перед заменой компонента сохраните или сбросьте правку его цены.');
+        return;
+      }
+      setError('');
+      setCustom(fields.map((p, i) => i === index ? { ...p, ...patch } : p));
+    };
     const change = (raw: string | null, base = basis) => setChanges((old) => ({ ...old, [itemId]: { raw, basis: base } }));
-    const removeEdit = () => setChanges((old) => { const next = { ...old }; delete next[itemId]; return next; });
+    const removeEdit = () => {
+      setError('');
+      setChanges((old) => { const next = { ...old }; delete next[itemId]; return next; });
+    };
     const count = parts[index].qty;
     return <div key={index} className="grid min-w-0 gap-2 rounded-lg border bg-background p-3">
       {link && <div className="flex min-w-0 items-center gap-2">
         <div className="min-w-0 flex-1"><ItemPicker items={active} value={itemId} index={index} onChange={(id) => update({ itemId: id })} /></div>
-        <Button type="button" size="icon" variant="ghost" disabled={fields.length < 2} aria-label={`Убрать компонент ${index + 1}`}
+        <Button type="button" size="icon" variant="ghost" disabled={fields.length < 2 || !!edit} aria-label={`Убрать компонент ${index + 1}`}
           onClick={() => setCustom(fields.filter((_, i) => i !== index))}><X /></Button>
       </div>}
       <div className="flex min-w-0 flex-wrap items-end gap-2">
@@ -135,7 +151,10 @@ export function CostDialog({ data: snapshot, target, onClose, onSave, addItem }:
           auto ? <span>Будет использоваться средняя по поступлениям</span> :
           edit ? <span className="text-primary">Для всех комплектов с этим товаром</span> :
           known ? <span>{known.estimated ? 'По поступлениям' : 'С ' + dayText(known.day)} · {priceText(known.kopecks)}</span> : <span>Стоимость не задана</span>}
+        {isIsoDate(day) && (edit || (data.historical && version?.kopecks != null)) && <span>{until
+          ? 'До ' + dayText(addDays(until, -1)) + ' включительно' : 'Действует и сегодня'}</span>}
         {version?.kopecks != null && !auto && <button type="button" className="underline underline-offset-2" onClick={() => change(null)}>По поступлениям</button>}
+        {link && edit && <span>Чтобы убрать или заменить компонент, сначала сохраните или сбросьте правку цены.</span>}
         {edit && <button type="button" className="inline-flex items-center gap-1 hover:underline" onClick={removeEdit}><RotateCcw className="size-3" />Сбросить правку</button>}
       </div>}
     </div>;
@@ -159,6 +178,7 @@ export function CostDialog({ data: snapshot, target, onClose, onSave, addItem }:
     setError('');
     const body: CostEdit = { prices: edits, day };
     if (link && editing) body.recipe = { linkId: link.id, rev: link.rev, parts };
+    else if (link) body.priceLink = { linkId: link.id, rev: link.rev };
     const result = await stockFetch<Saved>('/api/stock/costs', { method: 'POST', body: JSON.stringify(body) });
     setSaving(false);
     busy.current = false;
@@ -180,6 +200,14 @@ export function CostDialog({ data: snapshot, target, onClose, onSave, addItem }:
         <p className="text-xs leading-5 text-muted-foreground">
           Цена относится к одной складской единице и применяется во всех комплектах до следующей записи. Проведённые списания сохраняют свою стоимость.
         </p>
+        {item?.gap && <p className="text-xs text-amber-800 dark:text-amber-300">Для расчёта нужна цена на {dayText(item.gap)}.</p>}
+        {!!link?.cost?.gaps.length && <p className="text-xs text-amber-800 dark:text-amber-300">
+          Первая продажа без полной цены · {dayText(link.cost.gaps[0])}.
+          {link.cost.gaps[0] < data.fromDate && ' Она относится к возврату или корректировке выбранного периода.'}
+        </p>}
+        {link?.cost?.conflict && <p className="text-xs text-amber-800 dark:text-amber-300">
+          Проверьте исходное начисление и складской документ. Изменение цены не устранит расхождение в операции.
+        </p>}
         {!!dates.size && <details className="rounded-md border bg-background text-xs">
           <summary className="cursor-pointer px-3 py-2 font-medium"><History className="mr-1 inline size-3.5" />История цен и состава</summary>
           <div className="max-h-44 divide-y overflow-auto px-3">{[...dates].sort().reverse().map((d) => {
@@ -212,10 +240,11 @@ export function CostDialog({ data: snapshot, target, onClose, onSave, addItem }:
         {!valid && <p role="alert" className="text-xs text-destructive">{link
           ? `Выберите разные товары и укажите целое количество от 1 до ${MAX_UNITS}.`
           : 'Товар недоступен. Закройте окно и обновите список.'}</p>}
-        {editing && <p className="text-xs text-amber-700 dark:text-amber-300">Новый состав участвует в автоматической сверке продаж с выбранной даты. Заранее проверьте остатки.</p>}
+        {editing && <p className="text-xs text-amber-700 dark:text-amber-300">Новый состав участвует в автоматической сверке продаж с выбранной даты{nextRecipe
+          ? ' по ' + dayText(addDays(nextRecipe, -1)) + ' включительно' : ' и действует сегодня'}. Проверьте остатки.</p>}
       </div>
-      {nextDay && <ConfirmPriceDate next={nextDay} cancel={() => setNextDay('')} accept={() => {
-        if (link) setCustom(fields);
+      {nextDay && <ConfirmPriceDate next={nextDay} absent={absent} cancel={() => setNextDay('')} accept={() => {
+        if (!editing) setCustom(null);
         setDay(nextDay); setNextDay(''); setError('');
       }} />}
       <DialogFooter className="block min-w-0 border-t p-4 sm:block sm:space-x-0">

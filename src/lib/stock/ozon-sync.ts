@@ -8,14 +8,14 @@ import { getOzonSales } from '@/lib/metrics/ozon-sales-query';
 import { productKey } from '@/lib/metrics/ozon-sales';
 import { addDays } from '@/lib/metrics/period';
 import { loadCostCatalog, linkParts } from './cost-catalog';
-import { CHECK_HISTORY_DAYS, guardShop, lastReceiptCheck, refreshReceiptEvidence, type StockShop } from './ozon-evidence';
+import { CHECK_HISTORY_DAYS, MISSING_RECEIPT, guardShop, lastReceiptCheck, refreshReceiptEvidence, type StockShop } from './ozon-evidence';
 import { groupSales, matchReceipt, physicalKey, planSale } from './ozon-plan';
 import { applyStockOperations, readStockHistory, type Operation, type StockEvent } from './ozon-operations';
 import { ensureStockSetup, todayIsoDate, type StockCtx, type StockDb } from './queries';
 
 export type StockReason = 'no-link' | 'no-opening' | 'before-opening' | 'conflict' | 'locked' | 'shortage' |
   'invalid-return' | 'no-sale' | 'no-refund' | 'excess' | 'in-transit' | 'check-receipt' | 'no-receipt' |
-  'ready' | 'posted' | 'returned' | 'external' | 'unavailable' | 'inactive' | 'missing-source';
+  'ready' | 'posted' | 'returned' | 'external' | 'unavailable' | 'inactive' | 'missing-source' | 'recount' | 'stale-receipt';
 export type StockActivityRow = StockEvent & {
   reason: StockReason; kind: 'sale' | 'return'; name: string; offer: string;
   docId: string | null; status: string | null;
@@ -27,8 +27,8 @@ export type ActivityView = {
 const defaultView: ActivityView = { tab: 'review', page: 1, kind: 'all', q: '' };
 const keyOf = (row: { posting: string; sku: string }) => physicalKey(row.posting, row.sku);
 
-export async function stockShops(ctx: StockCtx) {
-  return db.select({ id: marketplaceAccounts.id, name: marketplaceAccounts.name })
+export async function stockShops(ctx: StockCtx, tx: StockDb = db) {
+  return tx.select({ id: marketplaceAccounts.id, name: marketplaceAccounts.name })
     .from(marketplaceAccounts).where(analyticsAccountPredicate(ctx.tenantId, null)).orderBy(marketplaceAccounts.name, marketplaceAccounts.id);
 }
 
@@ -136,9 +136,12 @@ async function run(ctx: StockShop, tx: StockDb, apply: boolean, allowReturns: bo
   const planned = new Map(saleOps.map((op) => [keyOf(op), op]));
   const incoming = new Map<string, number>();
   const expected = new Map<string, number>();
+  const disputedReceipts = new Set<string>();
   const seen = new Set<string>();
+  const unverified = new Set<string>();
   for (const r of receipts) {
     const key = keyOf(r);
+    if (r.status === MISSING_RECEIPT) unverified.add(key);
     if (r.status === 'ReceivedBySeller') incoming.set(key, (incoming.get(key) ?? 0) + r.qty);
     expected.set(key, (expected.get(key) ?? 0) + r.qty);
   }
@@ -153,7 +156,17 @@ async function run(ctx: StockShop, tx: StockDb, apply: boolean, allowReturns: bo
     if (returned) {
       seen.add(r.returnId);
       if (!sale || !source || disputed.has(key) || r.type === 'Cancellation' || r.status !== 'ReceivedBySeller' || keyOf(returned) !== key ||
-          returned.qty !== r.qty || returned.day !== r.day || n > sale.refunds) add(r, 'conflict', returned.docId, r.status);
+          returned.qty !== r.qty || returned.day !== r.day || n > sale.refunds) {
+        disputedReceipts.add(returned.docId);
+        add(r, 'conflict', returned.docId, r.status);
+      } else if (!check?.receiptsThrough || check.receiptsThrough < returned.day) {
+        disputedReceipts.add(returned.docId);
+        add(r, 'unavailable', returned.docId, r.status);
+      }
+      continue;
+    }
+    if (r.status === MISSING_RECEIPT || (unverified.has(key) && r.status === 'ReceivedBySeller')) {
+      add(r, 'stale-receipt', null, r.status);
       continue;
     }
     const decision = matchReceipt(r, sale, n);
@@ -164,7 +177,11 @@ async function run(ctx: StockShop, tx: StockDb, apply: boolean, allowReturns: bo
     if ((!source && !pendingSale) || !sale || disputed.has(key)) { add(r, 'no-sale', null, r.status); continue; }
     if ((incoming.get(key) ?? 0) > sale.refunds) { add(r, 'excess', null, r.status); continue; }
     if (locked(r.day)) { add(r, 'locked', null, r.status); continue; }
-    if (!allowReturns || !check?.receiptsThrough || !check.receiptsFrom || r.day < check.receiptsFrom || check.receiptsThrough < today || r.day > check.receiptsThrough) { add(r, 'unavailable', null, r.status); continue; }
+    if (!allowReturns || !check?.receiptsThrough || !check.receiptsFrom || sale.day < check.receiptsFrom ||
+        check.receiptsThrough < today || r.day > check.receiptsThrough) {
+      add(r, 'unavailable', null, r.status);
+      continue;
+    }
     const lines = source
       ? source.moves.map((m) => ({ itemId: m.itemId, qty: m.qty * r.qty / source.qty, returnOfMoveId: m.id }))
       : pendingSale!.lines.map((m) => ({ itemId: m.itemId, qty: m.qty * r.qty / pendingSale!.qty }));
@@ -172,7 +189,10 @@ async function run(ctx: StockShop, tx: StockDb, apply: boolean, allowReturns: bo
     reserved.set(key, n + r.qty);
     returnOps.push({ ...r, lines, pendingSale: !!pendingSale });
   }
-  for (const [id, row] of returns) if (!seen.has(id)) add(row, 'missing-source', row.docId);
+  for (const [id, row] of returns) if (!seen.has(id)) {
+    disputedReceipts.add(row.docId);
+    add(row, 'missing-source', row.docId);
+  }
   for (const [key, sale] of byPosting) {
     if (sale.scheme !== 'fbs' || !sale.refunds || sale.invalid) continue;
     const qty = sale.refunds - (expected.get(key) ?? 0);
@@ -180,10 +200,10 @@ async function run(ctx: StockShop, tx: StockDb, apply: boolean, allowReturns: bo
   }
   const operations = [...saleOps, ...returnOps];
   const preview = apply ? undefined : { lockedThrough: settings[0]?.locked ?? null, ledgerStartDate: settings[0]?.start ?? null };
-  const results = await applyStockOperations(ctx, tx, operations, preview);
+  const results = await applyStockOperations(ctx, tx, operations, preview, disputedReceipts);
   for (const [i, result] of results.entries()) {
     if (!result.docId) {
-      const reason = result.status === 'locked' ? 'locked' : result.status === 'shortage' ? 'shortage'
+      const reason = result.status === 'locked' || result.status === 'recount' || result.status === 'shortage' ? result.status
         : operations[i].pendingSale ? 'no-sale' : 'invalid-return';
       add(result, reason);
     } else if (!apply) add(result, 'ready');

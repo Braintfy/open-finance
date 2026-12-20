@@ -73,6 +73,7 @@ import {
   StockDocDialog,
   type StockDocKindUi,
 } from '@/components/stock/stock-doc-dialog';
+import { StockDocumentDetails } from '@/components/stock/stock-document-details';
 import { formatMoney, stockFetch } from '@/components/stock/stock-api';
 import type { BlockDef, BlockRenderProps, BlockSettingsFormProps } from '../types';
 
@@ -219,6 +220,7 @@ function RenderStockDocs({ instance, tenantId, onConfigChange }: BlockRenderProp
     [setPeriodOverride],
   );
 
+  const [inspect, setInspect] = useState<DocRow | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [createKind, setCreateKind] = useState<StockDocKindUi | null>(null);
   const [confirm, setConfirm] = useState<
@@ -518,13 +520,15 @@ function RenderStockDocs({ instance, tenantId, onConfigChange }: BlockRenderProp
                     {row.docDate.split('-').reverse().join('.')}
                   </td>
                   <td className="min-w-0 px-2 py-1.5">
-                    <div className="truncate">
-                      {KIND_LABEL[row.kind] ?? row.kind}
-                      {row.reversesDocId && ' · сторно'}
-                      {row.source === 'ozon-auto' && (
-                        <span className="ml-1 text-[10px] text-muted-foreground">Ozon · автоматически</span>
-                      )}
-                    </div>
+                    {row.reversesDocId ? <span>{KIND_LABEL[row.kind] ?? row.kind} · сторно</span> :
+                      <button type="button" className="text-left text-primary underline-offset-2 hover:underline"
+                        aria-label={'Открыть документ ' + (row.number ?? KIND_LABEL[row.kind] ?? row.kind)}
+                        onClick={() => setInspect(row)}>
+                        {KIND_LABEL[row.kind] ?? row.kind}
+                        {row.source === 'ozon-auto' && (
+                          <span className="ml-1 text-[10px] text-muted-foreground">Ozon · автоматически</span>
+                        )}
+                      </button>}
                     <div className="truncate font-mono text-[10px] text-muted-foreground">
                       {row.number ?? '—'}
                       {row.docNumber && ` · ${row.docNumber}`}
@@ -534,7 +538,9 @@ function RenderStockDocs({ instance, tenantId, onConfigChange }: BlockRenderProp
                     {row.supplier || '—'}
                   </td>
                   <td className="px-2 py-1.5 text-right tabular-nums">{row.linesCount}</td>
-                  <td className="px-2 py-1.5 text-right tabular-nums">{row.qtyTotal}</td>
+                  <td className="px-2 py-1.5 text-right tabular-nums">{row.kind === 'adjust'
+                    ? <span title="Сумма расхождений по модулю">{row.qtyTotal === 0 ? 'Совпало' : 'Δ ' + row.qtyTotal}</span>
+                    : row.qtyTotal}</td>
                   <td className="px-2 py-1.5 text-right tabular-nums">
                     {row.movementKopecks != null
                       ? <span title="По движениям товаров">{formatMoney(row.movementKopecks, showKopecks)}</span>
@@ -594,6 +600,10 @@ function RenderStockDocs({ instance, tenantId, onConfigChange }: BlockRenderProp
         )}
       </div>
 
+      {inspect && <StockDocumentDetails docId={inspect.id}
+        title={(KIND_LABEL[inspect.kind] ?? inspect.kind) + ' · ' + inspect.docDate.split('-').reverse().join('.')}
+        description={[inspect.number, inspect.docNumber, inspect.supplier].filter(Boolean).join(' · ') || 'Складской документ'}
+        close={() => setInspect(null)} />}
       <StockDocDialog
         open={canEdit && createKind !== null}
         kind={createKind ?? 'purchase'}

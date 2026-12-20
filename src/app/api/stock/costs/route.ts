@@ -16,17 +16,30 @@ const editSchema = z.object({
     itemId: z.string().uuid(), rev, kopecks: z.number().int().min(0).max(PRICE_LIMIT).nullable(),
     basis: z.enum(['gross', 'net']),
   }).strict()).max(100),
+  priceLink: z.object({ linkId: z.string().uuid(), rev }).strict().optional(),
   recipe: z.object({
     linkId: z.string().uuid(), rev,
     parts: z.array(z.object({ itemId: z.string().uuid(), qty: z.number().int().min(1).max(MAX_UNITS) }).strict()).min(1).max(MAX_PARTS),
   }).strict().optional(),
 }).strict();
 
-export async function GET() {
+const querySchema = z.object({
+  accountId: z.string().uuid().optional(),
+  month: z.string().regex(/^\d{4}-\d{2}$/).optional(),
+  from: z.string().refine(isIsoDate).optional(),
+  through: z.string().refine(isIsoDate).optional(),
+}).strict();
+
+export async function GET(req: Request) {
   try {
     const t = await requireTenantRoute();
     if (!t.ok) return t.response;
-    const [data, canEdit] = await Promise.all([getStockCosts(t.ctx), canManageStock(t.ctx)]);
+    const params = new URL(req.url).searchParams;
+    const parsed = querySchema.safeParse(Object.fromEntries(params));
+    if (!parsed.success || params.size !== Object.keys(parsed.data).length) {
+      return NextResponse.json({ ok: false, error: 'Проверьте магазин и период для цен.' }, { status: 400 });
+    }
+    const [data, canEdit] = await Promise.all([getStockCosts(t.ctx, parsed.data), canManageStock(t.ctx)]);
     return NextResponse.json({ ok: true, data, canEdit }, { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (error) {
     return stockErrorResponse('costs', error);

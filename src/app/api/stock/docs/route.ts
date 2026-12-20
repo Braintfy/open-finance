@@ -50,7 +50,7 @@ const DateSchema = z.string().refine(isIsoDate, 'Укажите существу
 const LineSchema = z.object({
   itemId: z.string().uuid(),
   direction: z.enum(['in', 'out']).optional(),
-  qty: z.number().int().min(1).max(1_000_000),
+  qty: z.number().int().min(0).max(1_000_000),
   unitPriceKopecks: z.number().int().min(0).max(2_000_000_000).optional(),
   vatRateBp: z.number().int().min(0).max(10000).optional(),
   batchNumber: z.string().max(64).nullable().optional(),
@@ -85,11 +85,13 @@ const DocSchema = z.object({
   lines: z.array(LineSchema).min(1).max(1000),
   /** Провести сразу после создания (обычный сценарий «Новая поставка», §5). */
   post: z.boolean().optional(),
+  countSubmission: z.string().uuid().optional(),
   expiry: z.object({
     batchId: z.string().uuid(),
     valueKopecks: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
   }).optional(),
-});
+}).refine(d => d.lines.every(l => l.qty > 0 || (d.kind === 'adjust' && l.countedQty != null)),
+  'Нулевое изменение допустимо только при пересчёте остатка.');
 
 const ActionSchema = z.object({
   id: z.string().uuid(),
@@ -118,12 +120,15 @@ export async function GET(req: NextRequest) {
     }
 
     const id = url.searchParams.get('id');
-    if (id) {
+    if (id !== null) {
+      if (url.searchParams.size !== 1 || !z.string().uuid().safeParse(id).success) {
+        return NextResponse.json({ ok: false, error: 'Проверьте номер документа.' }, { status: 400 });
+      }
       const doc = await getStockDoc(ctx, id);
       if (!doc) {
         return NextResponse.json({ ok: false, error: 'Документ не найден' }, { status: 404 });
       }
-      return NextResponse.json({ ok: true, ...doc });
+      return NextResponse.json({ ok: true, ...doc }, { headers: { 'Cache-Control': 'private, no-store' } });
     }
 
     const kind = KindSchema.safeParse(url.searchParams.get('kind'));
@@ -169,7 +174,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { post, expiry, ...payload } = parsed.data;
+    const { post, expiry, countSubmission, ...payload } = parsed.data;
     if (expiry && !post) {
       return NextResponse.json({ ok: false, error: 'Списание выбранной партии требует проведения.' }, { status: 400 });
     }
@@ -177,7 +182,7 @@ export async function POST(req: NextRequest) {
       const created = await createDraftDoc(ctx, payload);
       return NextResponse.json({ ok: true, ...created, status: 'draft' });
     }
-    const posted = await createAndPostDoc(ctx, payload, expiry);
+    const posted = await createAndPostDoc(ctx, payload, expiry, countSubmission);
     return NextResponse.json({ ok: true, status: 'posted', ...posted, warehouse: await reconcileAfterStockChange(ctx) });
   } catch (error) {
     return stockErrorResponse('docs', error);

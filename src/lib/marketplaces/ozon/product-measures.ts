@@ -45,7 +45,7 @@ export function getCellValue(
     case 'costRub': return (row.currentCostKnown ?? row.costRub > 0) ? row.costRub : null;
     case 'costOfSalesRub': return row.salesComplete === false || context.salesComplete === false ? null : row.costOfSalesRub ?? null;
     case 'marginRub': return row.salesComplete !== false && context.salesComplete !== false &&
-      row.soldUnits > 0 && row.soldCostRub != null
+      row.soldUnits > 0 && row.soldCostRub != null && row.costBasis === 'gross'
       ? Math.round((money(row.revenueRub) - money(row.soldCostRub)) / row.soldUnits) / 100 : null;
     case 'returnedUnits': return row.returnedUnits ?? null;
     case 'afterRefundsRub': return row.afterRefundsRub ?? (money(row.revenueRub) - money(row.refundsRub)) / 100;

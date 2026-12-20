@@ -37,7 +37,7 @@ function row(overrides: Partial<OzonAnalyticsRow> = {}): OzonAnalyticsRow {
     stockMarketplace: 10,
     stockOwn: 5,
     priceRub: 1000,
-    costRub: 400, soldCostRub: 8000, costOfSalesRub: 7900,
+    costRub: 400, costBasis: 'gross', soldCostRub: 8000, costOfSalesRub: 7900,
     delivered: 20,
     deliveredFbo: 12,
     deliveredFbs: 8,
@@ -100,6 +100,8 @@ console.log('\n=== extractOzonValue ===');
   ok('no costs, no margin', extractOzonValue(row({ soldCostRub: null }), 'marginRub') === null);
   ok('refunds stay separate', extractOzonValue(r, 'refundsRub') === 300);
   ok('priceRub = 1000', extractOzonValue(r, 'priceRub') === 1000);
+  ok('net cost and gross revenue cannot be compared', extractOzonValue(row({ costBasis: 'net' }), 'marginRub') === null);
+  ok('no basis, no margin', extractOzonValue(row({ costBasis: null }), 'marginRub') === null);
   ok('marginRub = price - cost = 600', extractOzonValue(r, 'marginRub') === 600);
   ok('stock = fbo + fbs = 15', extractOzonValue(r, 'stock') === 15);
   ok('article = ART1', extractOzonValue(r, 'article') === 'ART1');

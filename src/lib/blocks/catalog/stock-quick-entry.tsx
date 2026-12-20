@@ -153,7 +153,7 @@ function RenderStockQuickEntry({ instance, tenantId }: BlockRenderProps) {
     },
     {
       label: 'Инвентаризация',
-      hint: 'Факт вводится только там, где разошлось',
+      hint: 'Сверить и сохранить фактические остатки',
       icon: Scale,
       onClick: () => setMoveKind('adjust'),
     },

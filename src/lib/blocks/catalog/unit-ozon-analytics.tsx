@@ -25,7 +25,9 @@ import { useMarketplaceAccounts } from '@/lib/marketplaces/use-accounts';
 import { validSalesRequest } from '@/lib/marketplaces/ozon/query-period';
 import { productCostSummary, productFields } from './unit-ozon-analytics-queries';
 import type { OzonAnalyticsResponse } from '@/lib/marketplaces/ozon/product-analytics';
-import { addDays } from '@/lib/metrics/period';
+import { addDays, mskDayOf } from '@/lib/metrics/period';
+import { reportCostQuery, warehouseCostsHref, warehouseOzonHref } from '@/lib/stock/cost-window';
+import { useStockChangedListener } from '../use-stock-changed';
 import {
   OzonAnalyticsBlockConfigSchema, describeOzonQueryPeriod, ozonPeriodToSearchParams, resolveOzonAnalyticsPeriod,
   type OzonQueryPeriod,
@@ -88,7 +90,7 @@ function details(report: OzonAnalyticsResponse) {
   return summary;
 }
 
-function Summary({ report }: { report: OzonAnalyticsResponse }) {
+function Summary({ report, accountId }: { report: OzonAnalyticsResponse; accountId: string }) {
   const { width } = useBlockSize();
   const { coverage: c, totals: t } = report;
   const paid = c.days > 0;
@@ -136,13 +138,14 @@ function Summary({ report }: { report: OzonAnalyticsResponse }) {
         {c.missingCpcDays > 0 && <span className="text-amber-800 dark:text-amber-300">
           Дней без детализации по рекламируемым SKU · {c.missingCpcDays}. ДРР по товарам недоступна.
         </span>}
-        <Link href="/app/warehouse?tab=costs" className="font-medium text-blue-700 hover:underline dark:text-blue-300">
+        <Link href={warehouseCostsHref(reportCostQuery(report.period, accountId, mskDayOf(new Date())),
+          c.missingCosts ? 'missing' : undefined)} className="font-medium text-blue-700 hover:underline dark:text-blue-300">
           {c.missingCosts > 0 ? 'Заполнить себестоимость · ' + qty(c.missingCosts) + ' SKU' :
             c.costs?.mixed ? 'Проверить НДС на складе' :
               c.salesComplete && c.costs?.netKopecks != null ? 'Себестоимость продаж ' + rub(c.costs.netKopecks / 100) : 'Цены и комплекты'}
         </Link>
         {!!c.costs?.estimated && <span>Оценка по средней стоимости · {qty(c.costs.estimated)} SKU</span>}
-        {!!c.costs?.unresolvedReturns && <Link href="/app/warehouse?tab=ozon" className="text-amber-800 hover:underline dark:text-amber-300">
+        {!!c.costs?.unresolvedReturns && <Link href={warehouseOzonHref(accountId)} className="text-amber-800 hover:underline dark:text-amber-300">
           Проверить возвраты FBS · {qty(c.costs.unresolvedReturns)} шт.
         </Link>}
         <details className="min-w-0">
@@ -283,6 +286,7 @@ function RenderOzonAnalytics({ instance, tenantId, onConfigChange }: BlockRender
     if (shopsError || !account || account.perfStatus === 'error') void reload();
   }, [enabled, refetch, shopsError, account, reload]);
   useOzonSyncListener(refresh);
+  useStockChangedListener(refresh);
   const loading = !period.ready || shopsLoading || (enabled && query.isFetching);
   useReportBlockLoading(loading);
   const report = enabled && !loading && query.isSuccess ? query.data : null;
@@ -380,7 +384,7 @@ function RenderOzonAnalytics({ instance, tenantId, onConfigChange }: BlockRender
           </div>
         ) : report && (
           <>
-            <Summary report={report} />
+            {account && <Summary report={report} accountId={account.id} />}
             {active.id !== current && (
               <p className="px-3 py-1 text-[11px] text-muted-foreground">
                 Для выбранного фильтра нужны данные за все дни. Показаны все товары.

@@ -56,7 +56,7 @@ export function priceCount(
     if (!row || row.qty + delta !== line.countedQty) {
       throw new StockError('wrong_status', `Строка ${i + 1}. Остаток изменился. Обновите расчёт и проверьте факт.`);
     }
-    if (delta < 0) return { unitPriceKopecks: 0, valueKopecks: 0, isEstimated: false };
+    if (delta <= 0) return { unitPriceKopecks: 0, valueKopecks: 0, isEstimated: false };
     if (row.basis && basis && row.basis !== basis) {
       throw new StockError('wrong_status', 'Проверьте учёт НДС. Для излишков с НДС и без НДС нужны отдельные документы.');
     }

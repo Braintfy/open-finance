@@ -35,6 +35,8 @@ import {
   type PeriodValue,
 } from '@/components/blocks/period-picker';
 import { resolveOzonPeriod } from '@/lib/blocks/period-resolver';
+import { reportCostQuery, warehouseCostsHref } from '@/lib/stock/cost-window';
+import { mskDayOf } from '@/lib/metrics/period';
 import { shiftIsoDate } from '@/lib/marketplaces/ozon/sync/perf-period';
 import { useStockRead } from '@/lib/blocks/use-stock-read';
 import { useStockAccess } from '@/lib/blocks/use-stock-access';
@@ -448,7 +450,8 @@ function RenderStockGaps({ instance, tenantId, onConfigChange }: BlockRenderProp
           {complete ? <span>Ozon · до возвратов по дате начисления</span> : (
             <span className="text-amber-800 dark:text-amber-300">Данные об оплатах Ozon неполные. Итог недоступен.</span>
           )}
-          <Link href="/app/warehouse?tab=costs" className="text-primary underline">Себестоимость</Link>
+          <Link href={warehouseCostsHref(reportCostQuery({ fromDate: range.from, toDateExclusive: shiftIsoDate(range.to, 1) },
+            undefined, mskDayOf(new Date())))} className="text-primary underline">Себестоимость</Link>
         </div>
       )}
       {error && (

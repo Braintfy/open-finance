@@ -72,7 +72,7 @@ async function run(db: DB) {
   const { createStockItem } = await import('@/lib/stock/items');
   const { createAndPostDoc, previewInventory, createDraftDoc, postDoc, updateDraftDoc, voidDoc, recalcFrom } = await import('@/lib/stock/posting');
   const { itemPrice, loadCostCatalog } = await import('@/lib/stock/cost-catalog');
-  const { choosePrimaryOffer, saveStockCosts } = await import('@/lib/stock/cost-editor');
+  const { choosePrimaryOffer, getStockCosts, saveStockCosts } = await import('@/lib/stock/cost-editor');
   const { applyCostWriteback, previewCostWriteback, setCostSource } = await import('@/lib/stock/writeback');
   const { reconcileOzonStock, syncOzonWarehouse } = await import('@/lib/stock/ozon-sync');
   const { lastReceiptCheck, refreshReceiptEvidence } = await import('@/lib/stock/ozon-evidence');
@@ -243,6 +243,10 @@ async function run(db: DB) {
   await saveStockCosts(ctx, { day: d(0), prices: [{ ...priceA, kopecks: 1500, rev: (await catalog()).items.get(a)!.rev }] });
   assert.equal(await cardCost(), 3300);
   await saveStockCosts(ctx, { day: d(2), prices: [], recipe: newRecipe });
+  const priceOnly = { ...priceA, kopecks: 2400, rev: (await catalog()).items.get(a)!.rev };
+  await assert.rejects(saveStockCosts(ctx, { day: d(2), prices: [priceOnly],
+    priceLink: { linkId: link.id, rev: newRecipe.rev } }), { code: 'wrong_status' });
+  assert.equal(itemPrice((await catalog()).items.get(a), today)?.kopecks, 1500);
   assert.equal(await cardCost(), 1800);
   await post({ kind: 'purchase', docDate: d(0), lines: [
     { itemId: a, qty: 20, unitPriceKopecks: 4000 }, { itemId: b, qty: 10, unitPriceKopecks: 800 },
@@ -256,6 +260,23 @@ async function run(db: DB) {
   await costs(3, -4300);
   await costs(-2, 6900);
   await costs(5, null); // No evidence for the day must not look like a verified zero.
+
+  step = 'warehouse period agrees with the original sale, even with only a refund this month';
+  const month = d(0).slice(0, 7);
+  await assert.rejects(getStockCosts(other, { accountId, month }), { code: 'not_found' });
+  await assert.rejects(getStockCosts(ctx, { month: '2999-01' }), { code: 'bad_request' });
+  const report = await getStockCosts(ctx, { accountId, month });
+  const reportSales = await getOzonSales({ tenantId, accountId, fromDate: d(0), toDateExclusive: addDays(report.through, 1) });
+  assert.deepEqual(report.summary, (await getCostOfSales(tenantId, reportSales, db)).summary);
+  assert.equal(report.summary?.netKopecks, null); // No total with missing days.
+  const refundDay = await getStockCosts(ctx, { accountId, from: d(3), through: d(3) });
+  assert.equal(refundDay.links[0].cost?.net, -4300);
+  assert.equal(refundDay.links[0].day, d(-1));
+  assert.equal(refundDay.links[0].units, 0);
+  assert.equal(refundDay.links[0].returnedUnits, 1);
+  assert.equal(refundDay.links[0].price.kopecks, 4300);
+  assert.equal(refundDay.links[0].parts.find(p => p.itemId === a)?.qty, 2);
+  assert.equal((await getStockCosts(ctx)).links[0].price.kopecks, 1800);
 
   step = 'money-only return, stale receipt evidence and FBO exclusion';
   const financial = await reconcile();
@@ -281,7 +302,7 @@ async function run(db: DB) {
         const { time_from: start, time_to: end } = body.filter.visual_status_change_moment;
         return {
           has_next: false,
-          returns: stamp < start || stamp > end ? [] : [{
+          returns: status === 'empty' || stamp < start || stamp > end ? [] : [{
             id: 101, posting_number: 'sale', product: { quantity: 1, sku: SKU }, schema: 'Fbs', type: raw.type,
             visual: { change_moment: stamp, status: { sys_name: status } },
           }],
@@ -299,11 +320,32 @@ async function run(db: DB) {
   assert.equal((await lastReceiptCheck(ctx, db))?.receiptsThrough, today);
   assert.equal((await bookings()).length, 1);
 
+  step = 'an omitted receipt cannot authorize stock, even on a successful page';
+  assert.equal(await refreshReceiptEvidence(stage('empty')), 0);
+  expectReview(await reconcile(), 'sale', 'stale-receipt');
+  assert.equal((await bookings()).length, 1);
+  assert.equal(await refreshReceiptEvidence(stage('ReceivedBySeller')), 1);
+  step = 'backdated sale needs receipt coverage from the sale, not just from receipt';
+  await db.update(stockOzonChecks).set({ receiptsFrom: d(1) })
+    .where(and(eq(stockOzonChecks.tenantId, tenantId), eq(stockOzonChecks.accountId, accountId)));
+  expectReview(await reconcile(), 'sale', 'unavailable');
+  assert.equal((await bookings()).length, 1);
+  assert.equal(await refreshReceiptEvidence(stage('ReceivedBySeller')), 1);
+
   step = 'partial seller receipts use original quantities, lots and values after resupply';
   const partial = await Promise.all([reconcile(), reconcile()]);
   assert.deepEqual(partial.map((r) => r.counters.writtenReturns).sort(), [0, 1]);
   assert.deepEqual(await balance(), [22, 11]);
   await costs(1, -2300);
+  step = 'failed confirmation of an already posted receipt must keep the financial result open';
+  await assert.rejects(refreshReceiptEvidence(stage(null)));
+  await costs(1, -2300, 1);
+  expectReview(await reconcile(), 'sale', 'unavailable');
+  await assert.rejects(refreshReceiptEvidence(stage('MovingToSeller')), { code: 'wrong_status' });
+  await costs(1, -2300, 1);
+  await refreshReceiptEvidence(stage('ReceivedBySeller'));
+  await costs(1, -2300);
+  assert.equal((await reconcile()).counters.writtenReturns, 0);
   await db.insert(ozonAccruals).values(event(4, 'sale', -1));
   await db.insert(stockOzonReceipts).values(receipt(5, 'sale', '103'));
   assert.equal((await reconcile()).counters.writtenReturns, 1);
@@ -413,7 +455,7 @@ async function run(db: DB) {
   const countAt = async (day: number) => (await previewInventory(ctx, d(day), 'own', [countedItem]))[0];
   await createAndPostDoc(ctx, { kind: 'opening', docDate: d(-2),
     lines: [{ itemId: countedItem, qty: 10, unitPriceKopecks: 10_000 }] });
-  await createAndPostDoc(ctx, { kind: 'purchase', docDate: d(2),
+  const laterPurchase = await createAndPostDoc(ctx, { kind: 'purchase', docDate: d(2),
     lines: [{ itemId: countedItem, qty: 3, unitPriceKopecks: 20_000 }] });
   assert.equal((await countAt(-3)).qty, 0);
   assert.equal((await countAt(-1)).qty, 10);
@@ -533,6 +575,130 @@ async function run(db: DB) {
   await costs(16, null);
   await costs(17, null);
   await costs(18, -1800, 1);
+
+  step = 'fill historical price gaps without overwriting a newer price or hiding unlinked Ozon rows';
+  const historyId = (await createStockItem(ctx, { sku: 'HISTORY' })).id;
+  const historySku = '700000012';
+  await db.insert(stockItemLinks).values({
+    tenantId, accountId, itemId: historyId, channel: 'ozon', scopeKey: accountId,
+    externalSku: historySku, externalId: 'HISTORY',
+  });
+  await db.insert(ozonAccruals).values([
+    event(19, 'earlier', 1, 'fbo', historySku), event(20, 'later', 2, 'fbo', historySku),
+    event(21, 'unmapped', 1, 'fbo', '700000013'),
+  ]);
+  const setHistory = async (offset: number, kopecks: number) => saveStockCosts(ctx, { day: d(offset), prices: [{
+    itemId: historyId, basis: 'gross', kopecks, rev: (await catalog()).items.get(historyId)!.rev,
+  }] });
+  await setHistory(20, 1800);
+  const historyView = () => getStockCosts(ctx, { accountId, from: d(19), through: d(20) });
+  const gap = await historyView();
+  assert.equal(gap.summary?.missing, 1);
+  assert.equal(gap.items.find(i => i.id === historyId)?.gap, d(19));
+  assert.deepEqual(gap.links.find(l => l.sku === historySku)?.cost?.gaps, [d(19)]);
+  await setHistory(19, 0);
+  const filled = await historyView();
+  assert.equal(filled.summary?.missing, 0);
+  assert.equal(filled.summary?.netKopecks, 3600);
+  assert.equal(filled.items.find(i => i.id === historyId)?.current?.kopecks, 1800);
+  const unmapped = await getStockCosts(ctx, { accountId, from: d(21), through: d(21) });
+  assert.deepEqual(unmapped.unmapped, ['700000013']);
+  assert.equal(unmapped.summary?.missing, 1);
+
+  step = 'late FBS sale and receipt fit the gap before an already booked later sale';
+  const future = (await createStockItem(ctx, { sku: 'BACKFILL' })).id;
+  const futureSku = '700000014';
+  const priorSku = '700000015';
+  await db.insert(stockItemLinks).values([
+    { tenantId, accountId, itemId: future, channel: 'ozon', scopeKey: accountId, externalSku: futureSku, externalId: 'BACKFILL' },
+    { tenantId, accountId, itemId: countedItem, channel: 'ozon', scopeKey: accountId, externalSku: priorSku, externalId: 'COUNTED' },
+  ]);
+  await createAndPostDoc(ctx, { kind: 'opening', docDate: d(20),
+    lines: [{ itemId: future, qty: 1, unitPriceKopecks: 4242 }] });
+  await db.insert(ozonAccruals).values(event(23, 'future', 1, 'fbs', futureSku));
+  const projected = async () => (await catalog()).items.get(future)?.own;
+  assert.equal((await reconcile()).counters.writtenSales, 1);
+  assert.equal(await projected(), 0);
+  await db.insert(ozonAccruals).values([
+    event(21, 'backfill', 1, 'fbs', futureSku), event(22, 'backfill', -1, 'fbs', futureSku),
+    event(-2, 'before-count', 2, 'fbs', priorSku), event(-1, 'during-count', 2, 'fbs', priorSku),
+  ]);
+  await db.insert(stockOzonReceipts).values({ ...receipt(22, 'backfill', '9099'), sku: futureSku });
+  await db.update(stockOzonChecks).set({ receiptsFrom: d(-5), receiptsThrough: today })
+    .where(and(eq(stockOzonChecks.tenantId, tenantId), eq(stockOzonChecks.accountId, accountId)));
+  const backfillPreview = await reconcileOzonStock(ctx);
+  assert.equal(backfillPreview.pending.filter(r => r.posting === 'backfill').length, 2);
+  expectReview(backfillPreview, 'before-count', 'recount');
+  expectReview(backfillPreview, 'during-count', 'recount');
+  const backfilled = await reconcile();
+  assert.deepEqual([backfilled.counters.writtenSales, backfilled.counters.writtenReturns], [1, 1]);
+  assert.equal(await projected(), 0);
+  assert.equal((await countAt(2)).qty, 15);
+  expectReview(backfilled, 'before-count', 'recount');
+  assert.equal((await reconcile()).counters.writtenSales, 0);
+  const dated = (await bookings()).filter(r => r.sku === futureSku).sort((a, b) => a.day.localeCompare(b.day));
+  const byDay = await Promise.all(dated.map(async r => (await moves(r.docId))[0]));
+  assert.deepEqual(byDay.map(m => m.valueDeltaKopecks), [-4242, 4242, -4242]);
+  assert.equal(byDay[1].returnOfMoveId, byDay[0].id);
+
+  step = 'a matching physical count protects against late postings without recording fictitious moves';
+  const verifiedCount: DocPayload = { ...count, docDate: d(24), lines: [
+    { itemId: countedItem, direction: 'out', qty: 0, countedQty: 15 },
+    { itemId: future, direction: 'in', qty: 0, countedQty: 0 },
+  ] };
+  await assert.rejects(createAndPostDoc(ctx, { ...verifiedCount, lines: [
+    { ...verifiedCount.lines[0], countedQty: 16 },
+  ] }), { code: 'wrong_status' });
+  await assert.rejects(createAndPostDoc(ctx, { kind: 'purchase', docDate: d(24),
+    lines: [{ itemId: countedItem, qty: 0, unitPriceKopecks: 1 }] }), { code: 'bad_request' });
+  const nonce = randomUUID();
+  const beforeSubmitted = await docCount();
+  const retryCount = () => createAndPostDoc(ctx, verifiedCount, undefined, nonce);
+  const [verified, retried] = await Promise.all([retryCount(), retryCount()]);
+  assert.equal(retried.docId, verified.docId);
+  assert.equal(await docCount(), beforeSubmitted + 1);
+  await assert.rejects(createAndPostDoc(ctx, { ...verifiedCount, comment: 'changed' }, undefined, nonce),
+    { code: 'wrong_status' });
+  for (const day of [23, 24]) await assert.rejects(createAndPostDoc(ctx, { kind: 'purchase', docDate: d(day),
+    lines: [{ itemId: countedItem, qty: 3, unitPriceKopecks: 10_000 }] }), { code: 'wrong_status' });
+  await assert.rejects(voidDoc(ctx, laterPurchase.docId), { code: 'wrong_status' });
+  assert.equal((await moves(verified.docId)).length, 0);
+  assert.equal((await countAt(24)).qty, 15);
+  await db.insert(ozonAccruals).values(event(23, 'protected', 1, 'fbs', priorSku));
+  expectReview(await reconcile(), 'protected', 'recount');
+  assert.equal((await countAt(24)).qty, 15);
+  await voidDoc(ctx, verified.docId);
+  await assert.rejects(retryCount(), { code: 'wrong_status' });
+  assert.equal((await reconcile()).counters.writtenSales, 1);
+  assert.equal((await countAt(24)).qty, 14);
+  expectReview(await reconcile(), 'before-count', 'recount');
+
+  step = 'a disputed receipt cannot fund a new sale until a physical recount or revalidation';
+  const cautious = (await createStockItem(ctx, { sku: 'DISPUTED' })).id;
+  const cautionSku = '700000016';
+  await db.insert(stockItemLinks).values({
+    tenantId, accountId, itemId: cautious, channel: 'ozon', scopeKey: accountId,
+    externalSku: cautionSku, externalId: 'DISPUTED',
+  });
+  await createAndPostDoc(ctx, { kind: 'opening', docDate: d(20), lines: [{ itemId: cautious, qty: 1, unitPriceKopecks: 100 }] });
+  await db.insert(ozonAccruals).values([event(21, 'checked', 1, 'fbs', cautionSku), event(22, 'checked', -1, 'fbs', cautionSku)]);
+  await db.insert(stockOzonReceipts).values({ ...receipt(22, 'checked', '9100'), sku: cautionSku });
+  assert.equal((await reconcile()).counters.writtenReturns, 1);
+  const statusOfReceipt = async (status: string) => db.update(stockOzonReceipts).set({ status }).where(and(
+    eq(stockOzonReceipts.tenantId, tenantId), eq(stockOzonReceipts.accountId, accountId), eq(stockOzonReceipts.returnId, '9100')));
+  await statusOfReceipt('UnverifiedSellerReceipt');
+  await db.insert(ozonAccruals).values(event(24, 'dependent', 1, 'fbs', cautionSku));
+  const disputed = await reconcile();
+  expectReview(disputed, 'checked', 'conflict');
+  expectReview(disputed, 'dependent', 'shortage');
+  assert.equal(disputed.counters.writtenSales, 0);
+  await statusOfReceipt('ReceivedBySeller');
+  assert.equal((await reconcileOzonStock(ctx)).pending.filter(r => r.posting === 'dependent').length, 1);
+  await statusOfReceipt('UnverifiedSellerReceipt');
+  await createAndPostDoc(ctx, { ...count, docDate: d(23),
+    lines: [{ itemId: cautious, direction: 'out', qty: 0, countedQty: 1 }] });
+  assert.equal((await reconcile()).counters.writtenSales, 1);
+  assert.equal((await catalog()).items.get(cautious)?.own, 0);
 
   step = 'scope and zero-price protection for balance, expiry and unit cards';
   const gift = (await createStockItem(ctx, { sku: 'GIFT' })).id;

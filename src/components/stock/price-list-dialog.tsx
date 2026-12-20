@@ -5,9 +5,9 @@ import { useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { isIsoDate } from '@/lib/metrics/period';
+import { addDays, isIsoDate } from '@/lib/metrics/period';
 import type { CostEdit, CostView } from '@/lib/stock/cost-editor';
-import { activeVersion } from '@/lib/stock/cost-plan';
+import { activeVersion, nextVersionDay } from '@/lib/stock/cost-plan';
 import { stockPrice } from './document-input';
 import { ConfirmPriceDate, PriceDay, type ViewItem } from './cost-dialog';
 import { stockFetch } from './stock-api';
@@ -18,7 +18,7 @@ export function PriceListDialog({ data: snapshot, items: initialItems, onSave, o
 }) {
   const [items] = useState(initialItems);
   const [data] = useState(snapshot);
-  const [day, setDay] = useState(data.today);
+  const [day, setDay] = useState(data.historical ? data.fromDate : data.today);
   const [nextDay, setNextDay] = useState('');
   const [basis, setBasis] = useState(data.basis);
   const [draft, setDraft] = useState<Record<string, string>>({});
@@ -54,7 +54,7 @@ export function PriceListDialog({ data: snapshot, items: initialItems, onSave, o
       <div inert={saving || discard} className="min-w-0 space-y-3 border-b p-4">
         <DialogHeader className="pr-8 text-left">
           <DialogTitle>Ввод цен списком</DialogTitle>
-          <DialogDescription>До 100 цен за раз. Пустые поля ничего не меняют. Цена действует во всех комплектах.</DialogDescription>
+          <DialogDescription>До 100 цен за раз. Пустые поля ничего не меняют. Цена действует во всех комплектах до следующей записи.</DialogDescription>
         </DialogHeader>
         <PriceDay day={day} setDay={(date) => {
           if (date === day) return;
@@ -75,11 +75,15 @@ export function PriceListDialog({ data: snapshot, items: initialItems, onSave, o
         </div>
         {filtered.slice(0, limit).map((item) => {
           const known = activeVersion(item.prices, day)?.kopecks ?? activeVersion(item.history, day)?.kopecks;
+          const until = nextVersionDay(item.prices, day);
           const value = draft[item.id] ?? '';
           return <label key={item.id} className="grid grid-cols-[minmax(0,1fr)_7rem] items-center px-4 py-2 hover:bg-muted/30 focus-within:bg-primary/5 sm:grid-cols-[minmax(0,1fr)_9rem_8rem]">
             <div className="min-w-0 pr-2 text-sm">
               <div className="line-clamp-2 break-words">{item.name || item.sku}</div>
               <div className="break-all text-xs text-muted-foreground">{item.sku} · {item.unit}<span className="sm:hidden"> · {priceText(known)}</span></div>
+              {item.gap && <div className="text-xs text-amber-800 dark:text-amber-300">Нужна цена на {dayText(item.gap)}</div>}
+              {!!value.trim() && isIsoDate(day) && <div className="text-xs text-primary">{until
+                ? 'По ' + dayText(addDays(until, -1)) + ' включительно' : 'Изменит цену и на сегодня'}</div>}
             </div>
             <span className="hidden text-sm tabular-nums sm:block">{priceText(known)}</span>
             <Input aria-label={'Цена ' + item.sku} maxLength={22} placeholder="₽" className="min-w-0 text-right tabular-nums"

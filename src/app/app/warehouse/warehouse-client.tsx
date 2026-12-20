@@ -11,6 +11,7 @@ import { SectionAiButton } from '@/components/blocks/section-ai-button';
 import { savedNotice, type StockSaved } from '@/components/stock/stock-api';
 import { StockDocDialog } from '@/components/stock/stock-doc-dialog';
 import { OpeningDialog } from '@/components/stock/opening-dialog';
+import { costSearch, type CostQuery } from '@/lib/stock/cost-window';
 import { CostsPanel } from '@/components/stock/costs-panel';
 import { StockOzonPanel } from '@/components/stock/ozon-panel';
 import { emitStockChanged } from '@/lib/blocks/use-stock-changed';
@@ -27,6 +28,12 @@ export function WarehouseClient({ tenantId, workspaceId, initialBlocks, canEdit 
 }) {
   const search = useSearchParams();
   const tab = pages.find((p) => p.tab === search.get('tab'))?.tab ?? '';
+  const costQuery: CostQuery = {
+    month: search.get('month') ?? undefined, accountId: search.get('accountId') ?? undefined,
+    from: search.get('from') ?? undefined, through: search.get('through') ?? undefined,
+  };
+  const focus = search.get('focus') === 'missing';
+  const sku = (search.get('sku') ?? '').slice(0, 200);
   const [supply, setSupply] = useState(false);
   const [opening, setOpening] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
@@ -38,7 +45,7 @@ export function WarehouseClient({ tenantId, workspaceId, initialBlocks, canEdit 
   };
   const href = (key: string) => {
     const params = new URLSearchParams(search.toString());
-    params.delete('sku');
+    for (const name of ['sku', 'focus', 'month', 'accountId', 'from', 'through']) params.delete(name);
     if (key) params.set('tab', key);
     else params.delete('tab');
     return '/app/warehouse' + (params.size ? '?' + params.toString() : '');
@@ -72,8 +79,9 @@ export function WarehouseClient({ tenantId, workspaceId, initialBlocks, canEdit 
       {notice && <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2 text-sm" role="status">
         <span>{notice}</span><Button size="sm" variant="ghost" onClick={() => setNotice('')}>Скрыть</Button>
       </div>}
-      {tab === 'costs' ? <CostsPanel query={(search.get('sku') ?? '').slice(0, 200)} openStock={setOpening} /> :
-        tab === 'ozon' ? <StockOzonPanel openStock={() => setOpening('')} /> :
+      {tab === 'costs' ? <CostsPanel key={JSON.stringify([costSearch(costQuery).toString(), focus, sku])}
+        query={sku} scope={costQuery} focus={focus} openStock={setOpening} /> :
+        tab === 'ozon' ? <StockOzonPanel key={costQuery.accountId} shop={costQuery.accountId ?? ''} openStock={() => setOpening('')} /> :
         <BlockGrid key={`${workspaceId ?? 'default'}:warehouse`} pageKey="warehouse" tenantId={tenantId}
           workspaceId={workspaceId} initialBlocks={initialBlocks} periodPanel="auto"
           periodPanelDescription="Период относится к журналу и пробелам в данных. Остатки показаны на текущий момент." />}

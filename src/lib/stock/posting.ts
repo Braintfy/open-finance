@@ -22,6 +22,7 @@
 // переиграть ленту товара с начала. Поэтому recalcFrom(fromDate) использует
 // дату только для сообщения пользователю, а считает всегда с начала журнала.
 
+import { createHash } from 'node:crypto';
 import { and, asc, eq, gt, inArray, isNull, lte, or, sql, type SQL } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { db } from '@/lib/db/client';
@@ -298,19 +299,17 @@ async function prepareDocument(
     lines[i].unitPriceKopecks = p.unitPriceKopecks;
     lines[i].isEstimated = p.isEstimated;
   });
-  const costed = computeDocTotals({
+  // Physical counts carry the exact dated value of a surplus. No tax or extra
+  // allocation applies. Equal quantities remain as evidence without any value.
+  const costed = adjustment ? {
+    lines: adjustment.prices.map(({ valueKopecks }) => ({ valueKopecks, vatKopecks: 0, extraAllocKopecks: 0 })),
+    totalKopecks: adjustment.prices.reduce((sum, row) => sum + row.valueKopecks, 0), vatTotalKopecks: 0,
+  } : computeDocTotals({
     priceIncludesVat: header.priceIncludesVat ?? true, costBasis,
     extraCostKopecks, extraAlloc: header.extraAlloc ?? 'by_value',
   }, lines.map<DocLineInput>((line, i) => ({
     ...line, lineNo: line.lineNo ?? i + 1, unitPriceKopecks: line.unitPriceKopecks ?? 0,
   })));
-  if (adjustment) {
-    costed.totalKopecks = 0;
-    for (const [index, price] of adjustment.prices.entries()) {
-      costed.lines[index].valueKopecks = price.valueKopecks;
-      costed.totalKopecks += price.valueKopecks;
-    }
-  }
   if (!Number.isSafeInteger(costed.totalKopecks) || !Number.isSafeInteger(costed.vatTotalKopecks)) {
     throw new StockError('bad_request', 'Сумма документа слишком велика. Проверьте количество и цены.');
   }
@@ -331,8 +330,34 @@ export async function createDraftDoc(
 type ExpirySelection = { batchId: string; valueKopecks: number };
 
 /** A failure anywhere through replay and writeback rolls back this draft as well. */
-export async function createAndPostDoc(ctx: StockCtx, payload: DocPayload, expiry?: ExpirySelection): Promise<PostDocResult> {
+export async function createAndPostDoc(
+  ctx: StockCtx, payload: DocPayload, expiry?: ExpirySelection, countSubmission?: string,
+): Promise<PostDocResult> {
   return db.transaction(async (tx) => {
+    if (countSubmission) {
+      if (payload.kind !== 'adjust' || (payload.source && payload.source !== 'manual') || payload.sourceRef ||
+          !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(countSubmission)) {
+        throw new StockError('bad_request', 'Проверьте номер отправки инвентаризации.');
+      }
+      // A client may retry after a lost response. A fresh form deliberately gets another identity.
+      await lockStockLedger(ctx, tx);
+      const prefix = 'count:' + ctx.userId + ':' + countSubmission.toLowerCase() + ':';
+      const ref = prefix + createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+      const [previous] = await tx.select({ id: stockDocs.id, number: stockDocs.number, status: stockDocs.status,
+        ref: stockDocs.sourceRef }).from(stockDocs).where(and(eq(stockDocs.tenantId, ctx.tenantId),
+        eq(stockDocs.userId, ctx.userId), eq(stockDocs.source, 'manual'), eq(stockDocs.kind, 'adjust'),
+        sql`${stockDocs.sourceRef} LIKE ${prefix + '%'}`)).limit(1);
+      if (previous) {
+        if (previous.ref !== ref || previous.status !== 'posted') {
+          throw new StockError('wrong_status', 'Эта инвентаризация уже отправлена. Проверьте документ в журнале.');
+        }
+        const moves = await tx.select({ itemId: stockMoves.itemId }).from(stockMoves)
+          .where(and(eq(stockMoves.tenantId, ctx.tenantId), eq(stockMoves.docId, previous.id)));
+        return { docId: previous.id, number: previous.number, movesCount: moves.length,
+          itemIds: [...new Set(moves.map(m => m.itemId))], warnings: [], writebackUpdated: 0 };
+      }
+      payload = { ...payload, sourceRef: ref };
+    }
     const { docId } = await createDraftInTx(ctx, tx, payload);
     return postDocInTx(ctx, tx, docId, { expiry });
   });
@@ -539,6 +564,29 @@ export async function postDoc(
   return db.transaction((tx) => postDocInTx(ctx, tx, docId, opts));
 }
 
+// A later physical count already includes everything on that shelf at end of day.
+// Run under the same tenant lock as posting and voiding. Other items and places remain independent.
+async function guardCountedBalances(ctx: StockCtx, tx: StockDb, docId: string, day: string,
+  movements: { itemId: string; placeId: string }[]) {
+  if (!movements.length) return;
+  const keys = movements.map(({ itemId, placeId }) => ({ itemId, placeId }));
+  const [count] = await tx.execute<{ day: string }>(sql`
+    SELECT d.doc_date::text AS day FROM jsonb_to_recordset(${JSON.stringify(keys)}::jsonb)
+      AS k("itemId" uuid, "placeId" uuid)
+    JOIN stock_places p ON p.tenant_id=${ctx.tenantId} AND p.id=k."placeId"
+    JOIN stock_doc_lines l ON l.tenant_id=p.tenant_id AND l.item_id=k."itemId" AND l.counted_qty IS NOT NULL
+    JOIN stock_docs d ON d.tenant_id=l.tenant_id AND d.id=l.doc_id AND d.id<>${docId}
+    WHERE d.tenant_id=${ctx.tenantId} AND d.kind='adjust' AND d.status='posted' AND d.reverses_doc_id IS NULL
+      AND d.doc_date>=${day}::date AND (coalesce(d.from_place_id,d.to_place_id)=p.id
+        OR (d.from_place_id IS NULL AND d.to_place_id IS NULL AND p.code='own'))
+    ORDER BY d.doc_date DESC LIMIT 1
+  `);
+  if (count) {
+    const date = count.day.split('-').reverse().join('.');
+    throw new StockError('wrong_status', `На конец ${date} уже зафиксирован остаток. Проверьте инвентаризацию до изменения движений за эту дату или раньше.`);
+  }
+}
+
 async function postDocInTx(
   ctx: StockCtx, tx: StockDb, docId: string, opts: { skipWriteback?: boolean; expiry?: ExpirySelection } = {},
 ): Promise<PostDocResult> {
@@ -566,6 +614,7 @@ async function postDocInTx(
   const fromPlace = doc.fromPlaceId ? await resolvePlaceById(ctx, tx, doc.fromPlaceId) : null;
   const toPlace = doc.toPlaceId ? await resolvePlaceById(ctx, tx, doc.toPlaceId) : null;
   const { legs, costed } = await prepareDocument(ctx, tx, doc, lines, settings, fromPlace, toPlace);
+  await guardCountedBalances(ctx, tx, docId, doc.docDate, legs);
 
   for (let i = 0; i < lines.length; i += 1) {
     const c = costed.lines[i];
@@ -591,7 +640,7 @@ async function postDocInTx(
   let lotOffset = 0;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    if (line.direction !== 'in') continue;
+    if (line.direction !== 'in' || !line.qty) continue;
     const value = costed.lines[i].valueKopecks;
     await tx
       .insert(stockBatches)
@@ -778,11 +827,15 @@ export async function voidDoc(
       .from(stockMoves)
       .where(and(eq(stockMoves.tenantId, ctx.tenantId), eq(stockMoves.docId, docId)))
       .orderBy(asc(stockMoves.seq));
+    await guardCountedBalances(ctx, tx, docId, doc.docDate, moves);
     if (moves.length === 0) {
-      throw new StockError(
-        'bad_request',
-        'У проведённого документа нет движений — сторнировать нечего (данные повреждены)',
-      );
+      const counts = doc.kind === 'adjust' ? await tx.select({
+        qty: stockDocLines.qty, fact: stockDocLines.countedQty,
+      }).from(stockDocLines)
+        .where(and(eq(stockDocLines.tenantId, ctx.tenantId), eq(stockDocLines.docId, docId))) : [];
+      if (!counts.length || counts.some(c => c.qty !== 0 || c.fact == null)) {
+        throw new StockError('bad_request', 'Не найдены движения проведённого документа. Проверьте журнал.');
+      }
     }
 
     const [reversal] = await tx
@@ -845,8 +898,8 @@ export async function voidDoc(
         // source_ref висит на сторнированном документе, повторно загрузить
         // исправленный файл за тот же день физически нельзя — вставка упадёт на
         // уникальности. Сам ключ при этом не теряется: он уходит в комментарий.
-        sourceRef: null,
-        comment: doc.sourceRef
+        sourceRef: doc.source === 'manual' && doc.sourceRef?.startsWith('count:') ? doc.sourceRef : null,
+        comment: doc.sourceRef && !(doc.source === 'manual' && doc.sourceRef.startsWith('count:'))
           ? `${doc.comment ? `${doc.comment}\n` : ''}Сторнирован; ключ импорта ${doc.sourceRef} освобождён для повторной загрузки`
           : doc.comment,
         updatedAt: new Date(),

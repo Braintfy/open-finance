@@ -1,8 +1,28 @@
 // PURPOSE: Verify effective stock costs, complete kits, financial returns and the physical Ozon handoff.
 import assert from 'node:assert/strict';
-import { datedCost, editorItems, effectiveParts, kitPrice, type Recipe } from '../src/lib/stock/cost-plan';
+import { datedCost, editorItems, effectiveParts, kitPrice, missingAfterDateChange, nextVersionDay, type Recipe } from '../src/lib/stock/cost-plan';
+import { costMonths, costWindow, reportCostQuery, warehouseCostsHref } from '../src/lib/stock/cost-window';
 import { fetchOzonReceipts, receiptWindows } from '../src/lib/stock/receipt-plan';
 import { groupSales, matchReceipt, planSale, type Outbound, type StockSaleLine } from '../src/lib/stock/ozon-plan';
+
+const today = '2026-12-20';
+assert.deepEqual(costWindow(today, {}), { month: null, historical: false, fromDate: '2026-11-20', through: '2026-12-19' });
+assert.deepEqual(costWindow(today, { month: '2026-11' }),
+  { month: '2026-11', historical: true, fromDate: '2026-11-01', through: '2026-11-30' });
+assert.equal(costWindow(today, { month: '2026-12' }).through, today);
+assert.equal(costWindow(today, { month: '2024-02' }).through, '2024-02-29');
+assert.equal(costMonths(today).length, 49);
+assert.equal(costMonths(today).at(-1), '2022-12');
+for (const invalid of [{ month: '' }, { month: '2022-11' }, { month: '2027-01' }, { month: '2026-14' },
+  { from: today }, { through: today }, { from: today, through: '2026-12-21' }, { from: today, through: '2026-12-01' },
+  { from: '2024-01-01', through: today }, { month: '2026-12', from: today, through: today }]) {
+  assert.throws(() => costWindow(today, invalid), { code: 'bad_request' });
+}
+const previous = reportCostQuery({ fromDate: '2026-11-01', toDateExclusive: '2026-12-01' }, 'shop', today);
+assert.equal(warehouseCostsHref(previous, 'missing'), '/app/warehouse?tab=costs&month=2026-11&accountId=shop&focus=missing');
+const custom = reportCostQuery({ fromDate: '2026-11-29', toDateExclusive: '2026-12-12' }, 'shop', today);
+assert.equal(costWindow(today, custom).through, '2026-12-11');
+assert.equal(warehouseCostsHref(custom, undefined, 'a&b'), '/app/warehouse?tab=costs&from=2026-11-29&through=2026-12-11&accountId=shop&sku=a%26b');
 
 const newItem = { id: 'box', rev: '1' };
 assert.equal(editorItems([], [], newItem).get('box'), newItem);
@@ -12,6 +32,12 @@ const rows: Recipe[] = [
   { day: '2026-11-15', parts: [{ itemId: 'B', qty: 1 }] },
 ];
 const parts = effectiveParts(rows, '2026-11-12', { itemId: 'kit', qty: 1 });
+const fallback = { itemId: 'kit', qty: 1 };
+assert.equal(nextVersionDay(rows, '2026-11-01'), '2026-11-15');
+assert.equal(nextVersionDay(rows, '2026-11-15'), null);
+assert.deepEqual(missingAfterDateChange(rows, '2026-11-15', fallback, ['A', 'B'], false), ['A']);
+assert.deepEqual(missingAfterDateChange(rows, '2026-11-15', fallback, ['A'], true), []);
+assert.deepEqual(missingAfterDateChange(rows, '2026-11-12', fallback, ['B'], false), []);
 const prices = new Map([['A', 10010], ['B', 4999]]);
 assert.equal(kitPrice(parts, prices), 25019);
 assert.equal(kitPrice(effectiveParts(rows, '2026-11-15', { itemId: 'kit', qty: 1 }), prices), 4999);

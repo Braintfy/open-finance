@@ -1,0 +1,7 @@
+{
+  "date": "2026-12-21",
+  "release": "Dated warehouse reconciliation · 0.64.1",
+  "summary": "Pass the selected shop and dates from analytics and settlement into warehouse costs. Keep recipe and price history independent. Preserve verified counts including exact matches. Check late FBS sales, partial returns and missing seller receipt evidence before committing movements or publishing results.",
+  "checks": "84 offline suites, 53 tooling tests, typecheck, lint, production build and isolated two-tenant PostgreSQL checks including concurrent counts, backfills and disputed returns. Chrome at 375, 768 and 1400 px covered prices, recipes, counts, journal, cross-tab refresh, analytics and monthly reconciliation. Checked a post-0019 host backup including hashes and full dump decode.",
+  "rollback": "Preserve migration 0019, stock documents and recorded physical counts. A prior client cannot enforce the count or receipt guards. Prefer a reviewed forward fix. Before any code rollback suspend competing sync and writes, inspect evidence and check movements and pending items. No schema rollback or data restore without a separate decision."
+}

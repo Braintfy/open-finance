@@ -351,13 +351,6 @@ export interface LedgerBatch extends BatchRef {
   qtyIn: number;
 }
 
-export interface StockTimelineEntry {
-  itemId: string;
-  docDate: string;
-  qtyDelta: number;
-  isOwn: boolean;
-}
-
 /** Снимок исходной продажи. Количество уже подтверждённых возвратов включает
  * последующие по дате события, даже если новый возврат заносится задним числом. */
 export interface SoldComponent {
@@ -390,51 +383,6 @@ export function reserveKitReturn(
   }
   for (const line of lines) sales.get(line.returnOfMoveId!)!.returned += line.qty;
   return true;
-}
-
-/**
- * Максимум для новой продажи в конце каждого дня. Ранее проведённые движения
- * имеют приоритет. Важен минимум после КАЖДОЙ последующей проводки, а не
- * только конечный остаток дня. Вход отсортирован по (doc_date, seq), без сторно.
- */
-export function stockAvailability(history: readonly StockTimelineEntry[]) {
-  const items = new Map<string, {
-    own: number;
-    pool: number;
-    days: { day: string; low: number; available: number }[];
-  }>();
-  for (const row of history) {
-    if (!items.has(row.itemId)) items.set(row.itemId, { own: 0, pool: 0, days: [] });
-    const item = items.get(row.itemId)!;
-    if (row.isOwn) item.own += row.qtyDelta;
-    item.pool += row.qtyDelta;
-    const balance = Math.min(item.own, item.pool);
-    const last = item.days.at(-1);
-    if (last?.day === row.docDate) {
-      last.low = Math.min(last.low, balance);
-      last.available = balance;
-    } else {
-      item.days.push({ day: row.docDate, low: balance, available: balance });
-    }
-  }
-  for (const { days } of items.values()) {
-    let future = Infinity;
-    for (let i = days.length - 1; i >= 0; i--) {
-      days[i].available = Math.min(days[i].available, future);
-      future = Math.min(future, days[i].low);
-    }
-  }
-  return (itemId: string, day: string) => {
-    const days = items.get(itemId)?.days ?? [];
-    let lo = 0;
-    let hi = days.length;
-    while (lo < hi) {
-      const mid = Math.floor((lo + hi) / 2);
-      if (days[mid].day <= day) lo = mid + 1;
-      else hi = mid;
-    }
-    return days[lo - 1]?.available ?? 0;
-  };
 }
 
 /** Активные партии одного товара. Новая партия и возврат в закрытую партию

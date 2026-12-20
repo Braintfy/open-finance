@@ -37,7 +37,10 @@ export function validateMove(
       const countedQty = stockCount(row.factQty);
       if (countedQty === null) return fail('Укажите целый остаток. Если товара нет, введите 0.', i);
       const delta = countedQty - prior.qty;
-      if (!delta) continue;
+      if (!delta) {
+        lines.push({ itemId, qty: 0, direction: 'out', countedQty });
+        continue;
+      }
       if (Math.abs(delta) > 1_000_000) return fail('Расхождение превышает 1 000 000 единиц.', i);
       if (delta < 0) {
         lines.push({ itemId, qty: -delta, direction: 'out', countedQty });
@@ -66,6 +69,6 @@ export function validateMove(
       }
     }
   }
-  if (!lines.length) return fail('Расхождений нет. Проводить документ не нужно.');
+  if (!lines.length) return fail('Добавьте хотя бы один товар.');
   return { ok: true as const, lines: [...lines, ...pairs], shortage, costBasis };
 }

@@ -22,6 +22,21 @@ export function activeVersion<T extends { day: string }>(versions: readonly T[],
   return best;
 }
 
+export function nextVersionDay(versions: readonly { day: string }[], day: string) {
+  let next: string | null = null;
+  for (const v of versions) if (v.day > day && (!next || v.day < next)) next = v.day;
+  return next;
+}
+
+// Price-only edits must follow the composition on the target date. Never copy today's kit by accident.
+export function missingAfterDateChange(
+  versions: readonly Recipe[], day: string, fallback: Part, changedItems: string[], recipeEdited: boolean,
+) {
+  if (recipeEdited) return [];
+  const active = new Set(effectiveParts(versions, day, fallback).map((p) => p.itemId));
+  return changedItems.filter(id => !active.has(id));
+}
+
 export function datedCost(versions: readonly DatedPrice[], day: string) {
   return activeVersion(versions, day)?.kopecks;
 }

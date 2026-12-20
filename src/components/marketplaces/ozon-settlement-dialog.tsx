@@ -8,6 +8,8 @@ import {
   Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger,
 } from '@/components/ui/dialog';
 import Link from 'next/link';
+import { useStockChangedListener } from '@/lib/blocks/use-stock-changed';
+import { warehouseCostsHref, warehouseOzonHref } from '@/lib/stock/cost-window';
 import type { OzonSettlement } from '@/lib/marketplaces/ozon/settlement-query';
 import { addMonths, isIsoDate, lastDayOfMonth, monthOf, mskDayOf } from '@/lib/metrics/period';
 
@@ -315,7 +317,7 @@ function Checks({ data }: { data: OzonSettlement }) {
   );
 }
 
-function Summary({ data, current }: { data: OzonSettlement; current: boolean }) {
+function Summary({ data, current, navigate }: { data: OzonSettlement; current: boolean; navigate: () => void }) {
   const { balance, days, requested, reportThrough } = data;
   const incomplete = days !== requested || current || !balance || reportThrough !== data.to || data.stale || data.refreshFailed;
   const verified = data.verified === true && !incomplete;
@@ -360,13 +362,14 @@ function Summary({ data, current }: { data: OzonSettlement; current: boolean }) 
       <section className="space-y-2 rounded-lg border bg-muted/15 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h4 className="text-sm font-medium">После себестоимости</h4>
-          <Link href="/app/warehouse?tab=costs" className="text-xs font-medium text-blue-700 hover:underline dark:text-blue-300">
+          <Link onNavigate={navigate} href={warehouseCostsHref({ month: data.from.slice(0, 7), accountId: data.accountId },
+            data.costs.missing ? 'missing' : undefined)} className="text-xs font-medium text-blue-700 hover:underline dark:text-blue-300">
             {data.costs.missing ? 'Заполнить цены · ' + integer.format(data.costs.missing) + ' SKU' : 'Себестоимость и комплекты'}
           </Link>
         </div>
         <Amounts items={[
           ['Начислено с учётом услуг', days ? data.net : null],
-          ['Себестоимость за вычетом возвратов', data.costs.netKopecks],
+          ['Вычет себестоимости с учётом возвратов', data.costs.netKopecks == null ? null : -data.costs.netKopecks],
           ['До налогов и внешних расходов', verified ? data.resultAfterGoods : null],
         ]} />
         <p className="text-xs leading-relaxed text-muted-foreground">
@@ -376,10 +379,10 @@ function Summary({ data, current }: { data: OzonSettlement; current: boolean }) 
         {(!verified || data.resultAfterGoods == null) && (
           <div className="space-y-1 text-xs leading-relaxed text-amber-800 dark:text-amber-300">
             {!verified && <p>Для расчёта нужен полный подтверждённый месяц.</p>}
-            {!!data.costs.missing && <p>Не хватает цен или состава на дату операции · {integer.format(data.costs.missing)} SKU.</p>}
+            {!!data.costs.missing && <p>Проверьте цены, состав и операции на дату продажи · {integer.format(data.costs.missing)} SKU.</p>}
             {(data.costs.mixed || data.costs.basis === 'net') && <p>Для сравнения с начислениями приведите себестоимость к единой сумме с НДС.</p>}
             {!!data.costs.estimated && <p>Есть оценочные данные склада · {integer.format(data.costs.estimated)} SKU.</p>}
-            {!!data.costs.unresolvedReturns && <Link href="/app/warehouse?tab=ozon" className="underline">
+            {!!data.costs.unresolvedReturns && <Link onNavigate={navigate} href={warehouseOzonHref(data.accountId)} className="underline">
               Возвраты FBS без подтверждённого прихода · {integer.format(data.costs.unresolvedReturns)} шт.
             </Link>}
           </div>
@@ -390,10 +393,10 @@ function Summary({ data, current }: { data: OzonSettlement; current: boolean }) 
   );
 }
 
-function Report({ data, current }: { data: OzonSettlement; current: boolean }) {
+function Report({ data, current, navigate }: { data: OzonSettlement; current: boolean; navigate: () => void }) {
   return (
     <div className="min-w-0 space-y-5">
-      <Summary data={data} current={current} />
+      <Summary data={data} current={current} navigate={navigate} />
       {data.days > 0 && <Goods data={data} />}
       <Balance data={data} />
       <Advertising data={data} />
@@ -402,7 +405,7 @@ function Report({ data, current }: { data: OzonSettlement; current: boolean }) {
   );
 }
 
-function SettlementPanel({ accountId, month }: Props) {
+function SettlementPanel({ accountId, month, navigate }: Props & { navigate: () => void }) {
   const first = monthOf(mskDayOf(new Date()));
   const previous = addMonths(first, -1).slice(0, 7);
   const months = Array.from({ length: 49 }, (_, i) => addMonths(first, -i).slice(0, 7));
@@ -419,8 +422,9 @@ function SettlementPanel({ accountId, month }: Props) {
     setSelected(value);
   }
 
+  useStockChangedListener(refresh);
   function refresh() {
-    if (state.loading) return;
+    request.current?.abort();
     setState({ loading: true });
     setVersion((n) => n + 1);
   }
@@ -447,7 +451,8 @@ function SettlementPanel({ accountId, month }: Props) {
       if (res.status === 401) return fail('Сессия завершена. Войдите в приложение заново.');
       if (!res.ok) throw new Error();
       const data: OzonSettlement = await res.json();
-      if (data.from !== selected + '-01' || data.to !== lastDayOfMonth(data.from) ||
+      if (!data.accountId || (accountId && data.accountId !== accountId.toLowerCase()) ||
+          data.from !== selected + '-01' || data.to !== lastDayOfMonth(data.from) ||
           (data.reportThrough !== null && !isIsoDate(data.reportThrough)) ||
           typeof data.verified !== 'boolean' || !Number.isSafeInteger(data.net) ||
           !Number.isInteger(data.days) || !Number.isInteger(data.requested) ||
@@ -509,7 +514,7 @@ function SettlementPanel({ accountId, month }: Props) {
         ) : 'error' in state ? (
           <p role="alert" className="rounded-lg border border-amber-600/30 bg-amber-500/5 p-3">{state.error}</p>
         ) : (
-          <Report data={state.data} current={current} />
+          <Report data={state.data} current={current} navigate={navigate} />
         )}
       </div>
     </>
@@ -526,7 +531,7 @@ export function OzonSettlementDialog({ accountId, month }: Props) {
         </Button>
       </DialogTrigger>
       <DialogContent className="flex h-[min(54rem,92dvh)] w-[calc(100%-1rem)] max-w-5xl flex-col gap-0 overflow-hidden rounded-xl p-0 text-sm [overflow-wrap:anywhere] sm:w-[calc(100%-2rem)] sm:rounded-xl">
-        {open && <SettlementPanel key={JSON.stringify([accountId, month])} accountId={accountId} month={month} />}
+        {open && <SettlementPanel key={JSON.stringify([accountId, month])} accountId={accountId} month={month} navigate={() => setOpen(false)} />}
       </DialogContent>
     </Dialog>
   );

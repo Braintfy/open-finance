@@ -14,6 +14,8 @@ import { todayIsoDate, type StockCtx, type StockDb } from './queries';
 
 export type StockShop = StockCtx & { accountId: string; jobId?: string };
 export const CHECK_HISTORY_DAYS = 400;
+// Local marker. Keep the identity and change time so a later, consistent feed can revalidate this receipt.
+export const MISSING_RECEIPT = 'UnverifiedSellerReceipt';
 
 export async function guardShop(ctx: StockShop, tx: StockDb, writing: boolean) {
   if (writing) {
@@ -67,7 +69,21 @@ export async function refreshReceiptEvidence(ctx: StageContext) {
   const wanted = earliest < floor ? floor : earliest;
   const overlap = check?.receiptsThrough ? addDays(check.receiptsThrough, -7) : null;
   const resume = overlap && overlap <= today && check?.receiptsFrom && check.receiptsFrom <= wanted;
-  const from = resume && overlap > wanted ? overlap : wanted;
+  let from = resume && overlap > wanted ? overlap : wanted;
+  if (from > wanted) {
+    // A refund can arrive weeks after an apparent handover. Re-read pending evidence before using it.
+    const [pending] = await db.execute<{ day: string | null }>(sql`
+      SELECT min(r.changed_at AT TIME ZONE 'Europe/Moscow')::date::text AS day
+      FROM stock_ozon_receipts r
+      WHERE r.tenant_id=${tenantId} AND r.account_id=${accountId}
+        AND r.status IN ('ReceivedBySeller',${MISSING_RECEIPT}) AND r.type<>'Cancellation'
+        AND r.changed_at>=(${wanted}::date::timestamp AT TIME ZONE 'Europe/Moscow')
+        AND r.changed_at<(${from}::date::timestamp AT TIME ZONE 'Europe/Moscow')
+        AND NOT EXISTS (SELECT 1 FROM stock_ozon_postings p
+          WHERE p.tenant_id=r.tenant_id AND p.account_id=r.account_id AND p.return_id=r.return_id)
+    `);
+    if (pending?.day) from = pending.day;
+  }
   // Do not hold a transaction or a lock during HTTP requests.
   const rows = await fetchOzonReceipts({ from, through: today }, (body) => {
     if (ctx.deadlineAt && Date.now() >= ctx.deadlineAt) throw new Error('Receipt deadline');
@@ -84,7 +100,9 @@ export async function refreshReceiptEvidence(ctx: StageContext) {
           ON k."returnId"=r.return_id
         WHERE r.tenant_id=${tenantId} AND r.account_id=${accountId}
           AND (r.posting<>k.posting OR r.sku<>k.sku OR r.qty<>k.qty OR r.type<>k.type OR
-               (r.changed_at=k."changedAt" AND r.status<>k.status)) LIMIT 1
+               r.changed_at>k."changedAt" OR
+               (r.changed_at=k."changedAt" AND r.status<>k.status AND
+                 NOT (r.status=${MISSING_RECEIPT} AND k.status='ReceivedBySeller'))) LIMIT 1
       `);
       if (conflict.length) throw new StockError('wrong_status', 'Противоречивые статусы возврата в Ozon.');
       await tx.insert(stockOzonReceipts).values(chunk.map((row) => ({ tenantId, accountId, ...row })))
@@ -94,9 +112,20 @@ export async function refreshReceiptEvidence(ctx: StageContext) {
             changedAt: sql`excluded.changed_at`, type: sql`excluded.type`, status: sql`excluded.status`,
             qty: sql`excluded.qty`, sku: sql`excluded.sku`, posting: sql`excluded.posting`, updatedAt: sql`now()`,
           },
-          setWhere: sql`excluded.changed_at > ${stockOzonReceipts.changedAt}`,
+          setWhere: sql`excluded.changed_at > ${stockOzonReceipts.changedAt}
+            OR ${stockOzonReceipts.status} = ${MISSING_RECEIPT}`,
         });
     }
+    // A successful empty page supersedes a previously cached delivery in that exact time window.
+    // Keep the row for review, including when a physical return has already been booked.
+    await tx.execute(sql`
+      UPDATE stock_ozon_receipts r SET status=${MISSING_RECEIPT},updated_at=now()
+      WHERE r.tenant_id=${tenantId} AND r.account_id=${accountId} AND r.status='ReceivedBySeller'
+        AND r.changed_at>=(${from}::date::timestamp AT TIME ZONE 'Europe/Moscow')
+        AND r.changed_at<((${today}::date + 1)::timestamp AT TIME ZONE 'Europe/Moscow')
+        AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(${JSON.stringify(rows.map(r => r.returnId))}::jsonb)
+          AS seen(id) WHERE seen.id=r.return_id)
+    `);
     const receiptsFrom = resume ? check.receiptsFrom : from;
     await tx.insert(stockOzonChecks).values({ tenantId, accountId, receiptsFrom, receiptsThrough: today })
       .onConflictDoUpdate({

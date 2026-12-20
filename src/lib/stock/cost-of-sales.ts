@@ -16,10 +16,12 @@ type ProductCost = {
   sold: number; refunds: number; net: number | null; missing: boolean; estimated: boolean;
   missingGross: number; missingQty: number; unresolvedReturns: number; mixed: boolean;
   unlinked: boolean; basis: string | null;
+  firstSaleDay: string | null; gapDays: Set<string>; conflict: boolean;
 };
 const emptyCost = (): ProductCost => ({
   sold: 0, refunds: 0, net: null, missing: false, estimated: false, missingGross: 0,
   missingQty: 0, unresolvedReturns: 0, mixed: false, unlinked: false, basis: null,
+  firstSaleDay: null, gapDays: new Set<string>(), conflict: false,
 });
 const keyOf = (line: Pick<StockSaleLine, 'account' | 'posting' | 'sku'>) => JSON.stringify([line.account, line.posting, line.sku]);
 const postingKey = (line: Pick<StockSaleLine, 'account' | 'posting'>) => JSON.stringify([line.account, line.posting]);
@@ -47,12 +49,14 @@ async function bookedSales(tenantId: string, tx: CatalogReader, lines: StockSale
         WHERE p.tenant_id=${tenantId}
       ), returns AS (
         SELECT p.account_id,p.posting,p.sku,sum(p.qty)::int AS restored,
-          bool_or(r.id IS NULL OR d.id IS NULL OR p.qty<=0) AS disputed
+          bool_or(r.id IS NULL OR d.id IS NULL OR k.id IS NULL OR p.qty<=0) AS disputed
         FROM matches p
         LEFT JOIN stock_ozon_receipts r ON r.tenant_id=p.tenant_id AND r.account_id=p.account_id
           AND r.return_id=p.return_id AND r.posting=p.posting AND r.sku=p.sku AND r.qty=p.qty
           AND r.status='ReceivedBySeller' AND r.type IN ('ClientReturn','FullReturn','PartialReturn')
           AND (r.changed_at AT TIME ZONE 'Europe/Moscow')::date=p.day
+        LEFT JOIN stock_ozon_checks k ON k.tenant_id=p.tenant_id AND k.account_id=p.account_id
+          AND k.receipts_through>=p.day
         LEFT JOIN stock_docs d ON d.tenant_id=p.tenant_id AND d.id=p.doc_id AND d.kind='return_in'
           AND d.doc_date=p.day AND d.status='posted' AND d.source='ozon-auto'
         WHERE p.tenant_id=${tenantId} AND p.return_id<>'' GROUP BY 1,2,3
@@ -150,12 +154,13 @@ export async function getCostOfSales(tenantId: string, source: Source, tx: Catal
     const key = productKey(line.account, line.sku);
     const row = byProduct.get(key) ?? emptyCost();
     byProduct.set(key, row);
-    if (!dir || !qty || amount == null) { row.missing = true; continue; }
+    if (!dir || !qty || amount == null) { row.missing = true; row.conflict = true; continue; }
     const id = keyOf(line);
     const actual = posted.get(id);
     const original = originals.get(id);
     const link = catalog.bySku.get(key);
     const saleDay = actual?.day || (dir === 'sale' ? line.day : original?.day);
+    if (saleDay && (!row.firstSaleDay || row.firstSaleDay > saleDay)) row.firstSaleDay = saleDay;
     const previous = earlier.get(id) ?? 0;
     const after = previous + qty;
     if (dir === 'return') earlier.set(id, after);
@@ -182,6 +187,7 @@ export async function getCostOfSales(tenantId: string, source: Source, tx: Catal
       row.unlinked ||= !parts.length;
       const price = priceForParts(catalog, parts, saleDay);
       if (price.kopecks !== null) cost = price.kopecks * qty;
+      else if (parts.length) row.gapDays.add(saleDay);
       row.estimated ||= price.estimated;
       row.mixed ||= price.mixed;
       basis = price.basis;
@@ -201,6 +207,7 @@ export async function getCostOfSales(tenantId: string, source: Source, tx: Catal
     }
     if (cost === null || !Number.isSafeInteger(cost)) {
       row.missing = true;
+      if (actual || insufficient || !saleDay) row.conflict = true;
       if (dir !== 'return') {
         row.missingGross += amount;
         row.missingQty += dir === 'sale' ? qty : -qty;

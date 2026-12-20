@@ -5,7 +5,7 @@ read_when: Checking recurrent failures before release
 owns: []
 sources: ["LEARNING_LOG.md",".cursor/rules/security.mdc",".cursor/rules/drizzle.mdc"]
 tags: ["risks","lessons","грабли"]
-updated: 2026-12-20
+updated: 2026-12-21
 ---
 <!-- // PURPOSE: Pitfalls before handover. -->
 # Pitfalls before handover
@@ -47,9 +47,10 @@ updated: 2026-12-20
 | Article | Account? | Scope insert and update. Reject blank filters, hide raw errors. |
 | Formulas | Period? | Keep page and block scope, nulls and visible export cells. |
 | Double FBS | Shelf? | Exclude mirror. Start each component once. |
-| Receipt | Refund only? | Match original, cap units and invalidate stale evidence. |
+| Receipt | Still present? | Cover sale day, cap units, quarantine vanished evidence. |
 | Wrong lot | Confirmed? | Recheck id, quantity and pool loss in transaction. |
-| Kit | Free? | Keep dated zero, reject gaps, mixed VAT and stale edits. |
+| Kit | Sale date? | Keep dated zero and recipe. Compare gross only. |
+| Backfill | Counted? | Protect zero deltas too. Reserve until actual receipt. |
 | Old margin | Store and SKU? | Protect manual costs, clear stale prices on rebind. |
 | Layout | Custom? | Keep geometry, refresh pinned names, test mobile. |
 | Cursor | Equal dates? | Type dates, scope categories, test over 100 rows. |

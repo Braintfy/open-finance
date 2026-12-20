@@ -16,9 +16,11 @@
 // `source` — id блока-инициатора: он обычно перезагружает себя сам (ему нужен
 // ответ роута, а не факт события), и без этого поля делал бы двойной запрос.
 
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 
 const STOCK_CHANGED_EVENT = 'stock-changed';
+// One origin-wide, data-free invalidation marker. Refetch in the signed-in tenant only.
+const REVISION = 'open-finance:stock-revision';
 
 /**
  * Сообщить всем блокам склада, что журнал изменился (документ проведён,
@@ -26,6 +28,7 @@ const STOCK_CHANGED_EVENT = 'stock-changed';
  */
 export function emitStockChanged(source?: string): void {
   if (typeof window === 'undefined') return;
+  try { window.localStorage.setItem(REVISION, Date.now() + '-' + Math.random()); } catch { /* private mode */ }
   window.dispatchEvent(new CustomEvent(STOCK_CHANGED_EVENT, { detail: { source } }));
 }
 
@@ -36,13 +39,32 @@ export function emitStockChanged(source?: string): void {
  * иначе блок-инициатор сходил бы на сервер дважды.
  */
 export function useStockChangedListener(fetchData: () => void, selfId?: string): void {
+  const pending = useRef(false);
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<{ source?: string }>).detail;
       if (selfId && detail?.source === selfId) return;
       fetchData();
     };
+    const resume = () => {
+      if (!pending.current || document.hidden) return;
+      pending.current = false;
+      fetchData();
+    };
+    const changedElsewhere = (event: StorageEvent) => {
+      if (event.key !== REVISION || !event.newValue) return;
+      pending.current = true;
+      resume();
+    };
     window.addEventListener(STOCK_CHANGED_EVENT, handler);
-    return () => window.removeEventListener(STOCK_CHANGED_EVENT, handler);
+    window.addEventListener('storage', changedElsewhere);
+    window.addEventListener('focus', resume);
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      window.removeEventListener(STOCK_CHANGED_EVENT, handler);
+      window.removeEventListener('storage', changedElsewhere);
+      window.removeEventListener('focus', resume);
+      document.removeEventListener('visibilitychange', resume);
+    };
   }, [fetchData, selfId]);
 }

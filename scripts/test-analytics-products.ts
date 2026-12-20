@@ -19,7 +19,7 @@ import { extractOzonValue, OZON_TO_MY_STORE_COLUMN_MAP } from '../src/lib/unit-e
 
 const row: OzonAnalyticsRow = {
   productId: 'a', article: 'Код-1', name: 'Товар 1', sku: '0007', primaryImage: null,
-  stockMarketplace: 11, stockOwn: 3, priceRub: 300, sellerPriceRub: 450, costRub: 285, soldCostRub: 500, costOfSalesRub: 250,
+  stockMarketplace: 11, stockOwn: 3, priceRub: 300, sellerPriceRub: 450, costRub: 285, costBasis: 'gross', soldCostRub: 500, costOfSalesRub: 250,
   soldUnits: 2, revenueRub: 600, refundsRub: 125.55, returnedUnits: 1, afterRefundsRub: 474.45,
   delivered: 4, deliveredFbo: 3, deliveredFbs: 1, qtyDelivered: 7, cancelled: 1, returned: 0,
   adsRub: 90, adsCpcRub: 60, adsCpoAllocRub: 30, adsHasCpo: true, drrPct: 15,
@@ -41,6 +41,12 @@ assert.equal(cell('adsRub'), 90);
 assert.equal(cell('cpc'), 15);
 assert.equal(cell('cpm'), 300);
 assert.equal(cell('marginRub'), 50);
+for (const costBasis of ['net', 'mixed', null, undefined]) {
+  const sample = { ...row, costBasis };
+  assert.equal(getCellValue(sample, 'marginRub'), null);
+  const exportRow = productWorksheet(utils, { rows: [sample], ...ctx, enabledColumns: ['name', 'marginRub'], sort: null });
+  assert.equal(exportRow.B2, undefined);
+}
 const noAllocation = { ...row, cpoAllocated: false };
 for (const column of ['adsRub', 'adsCpoAllocRub', 'drrPct'] as const) {
   assert.equal(getCellValue(noAllocation, column, ctx), null);

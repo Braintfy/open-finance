@@ -95,6 +95,7 @@ import { useBlockValuePublisher } from '@/lib/blocks/values';
 import { useFormatSettings, formatRublesWithSettings } from '@/lib/format-settings';
 import { evalSingleFormula } from '@/lib/unit-economics/store-formula';
 import Link from 'next/link';
+import { warehouseCostsHref } from '@/lib/stock/cost-window';
 import { computeRowValues, isCellFormulaValue, storeForecastTotals, UNKNOWN_VALUE } from '@/lib/unit-economics/my-store-compute';
 import {
   OzonImportFromAnalyticsDialog,
@@ -2077,7 +2078,7 @@ function RenderMyStoreTable({ instance, onConfigChange }: BlockRenderProps) {
     <Card ref={cardRef} className="flex h-full flex-col overflow-auto">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-3 py-1 text-xs text-muted-foreground">
         <span>Выручка и прибыль за месяц — план по вашим ценам и объёму.</span>
-        <Link href="/app/warehouse?tab=costs" className="text-primary hover:underline">Себестоимость на складе</Link>
+        <Link href={warehouseCostsHref({ accountId: importSource?.accountId || undefined })} className="text-primary hover:underline">Себестоимость на складе</Link>
         {importSource && (
           <span className="break-words">
             Ozon · {importSource.accountName || 'Снимок'}

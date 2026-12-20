@@ -7,11 +7,11 @@ import { CheckCircle2, CircleAlert, CloudDownload, FileText, PackageOpen, Refres
 import { OzonSyncDialog } from '@/components/marketplaces/ozon-sync-dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { StockDocumentDetails } from './stock-document-details';
+import { warehouseCostsHref, warehouseOzonHref } from '@/lib/stock/cost-window';
 import { emitStockChanged, useStockChangedListener } from '@/lib/blocks/use-stock-changed';
 import type { StockActivity, StockActivityRow, StockReason } from '@/lib/stock/ozon-sync';
-import type { getStockDoc } from '@/lib/stock/queries';
-import { dayText, fieldClass, panelClass, priceText, Reading, useWarehouseData } from './warehouse-ui';
+import { dayText, fieldClass, panelClass, Reading, useWarehouseData } from './warehouse-ui';
 import { stockFetch } from './stock-api';
 
 const reasons: Record<StockReason, string> = {
@@ -20,7 +20,9 @@ const reasons: Record<StockReason, string> = {
   'before-opening': 'Продажа до начала учёта',
   'conflict': 'Расхождение в данных Ozon. Проверьте отправление',
   'locked': 'Дата вне открытого периода',
-  'shortage': 'Не хватило товара на дату продажи',
+  'recount': 'На эту дату или позже была инвентаризация. Сверьте фактический остаток',
+  'stale-receipt': 'В новой выгрузке нет подтверждения получения. Проверьте возврат в Ozon',
+  'shortage': 'Не хватило подтверждённого остатка. Проверьте дату продажи и возвраты',
   'invalid-return': 'Не совпали возвращённые компоненты',
   'no-sale': 'Не найдено подтверждённое списание',
   'no-refund': 'Нет финансового возврата',
@@ -37,6 +39,7 @@ const reasons: Record<StockReason, string> = {
   'missing-source': 'Проведено ранее. Проверьте исходное начисление или возврат',
 };
 const visual: Record<string, string> = {
+  UnverifiedSellerReceipt: 'Статус не подтверждён',
   ReceivedBySeller: 'Получено продавцом', MovingToSeller: 'В пути к продавцу',
   ArrivedAtReturnPlace: 'В пункте выдачи', WaitingShipment: 'Ожидает отправки',
   ReturnedToOzon: 'Поступило на Ozon', Utilized: 'Утилизировано', PotentiallyLost: 'Возможна утеря',
@@ -47,32 +50,8 @@ type Response = { canEdit: boolean; data: StockActivity | null; shops: { id: str
 const dateTime = new Intl.DateTimeFormat('ru', { timeZone: 'Europe/Moscow', dateStyle: 'short', timeStyle: 'short' });
 const number = new Intl.NumberFormat('ru');
 
-function StockDocument({ row, close }: { row: StockActivityRow; close: () => void }) {
-  const { data, error, refresh } = useWarehouseData<NonNullable<Awaited<ReturnType<typeof getStockDoc>>>>('/api/stock/docs?id=' + row.docId);
-  return <Dialog open onOpenChange={(v) => { if (!v) close(); }}>
-    <DialogContent className="max-h-[90dvh] w-[calc(100%-1rem)] overflow-y-auto rounded-xl">
-      <DialogHeader className="min-w-0 pr-7 text-left">
-        <DialogTitle>{row.kind === 'sale' ? 'Списание FBS' : 'Возврат FBS'} · {dayText(row.day)}</DialogTitle>
-        <DialogDescription className="break-all">{row.posting} · SKU {row.sku} · {row.qty} шт.</DialogDescription>
-      </DialogHeader>
-      {!data ? <Reading refresh={refresh} error={error} /> : <>
-        <div className="divide-y rounded-lg border">
-          {data.lines.map((l) => <div key={l.id} className="flex flex-wrap items-center justify-between gap-2 p-3 text-sm">
-            <div className="min-w-0 flex-1"><div className="break-words font-medium">{l.itemName}</div>
-              <div className="text-xs text-muted-foreground">{l.itemSku} × {l.qty}</div></div>
-            <span className="tabular-nums">{priceText(l.valueKopecks)}</span>
-          </div>)}
-        </div>
-        <div className="flex flex-wrap justify-between gap-2 text-sm font-medium"><span>Стоимость по журналу</span>
-          <span>{priceText(data.doc.totalKopecks)}</span></div>
-        <p className="break-words text-xs text-muted-foreground">Документ {data.doc.number} · создан автоматически</p>
-      </>}
-    </DialogContent>
-  </Dialog>;
-}
-
-export function StockOzonPanel({ openStock }: { openStock: () => void }) {
-  const [accountId, setAccountId] = useState('');
+export function StockOzonPanel({ openStock, shop }: { openStock: () => void; shop: string }) {
+  const [accountId, setAccountId] = useState(shop);
   const [tab, setTab] = useState<Tab>('review');
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState('all');
@@ -93,7 +72,8 @@ export function StockOzonPanel({ openStock }: { openStock: () => void }) {
   const [submitting, setSubmitting] = useState(false);
   const busy = useRef(false);
   useStockChangedListener(() => { setStatus(''); setProblem(''); }, 'warehouse-ozon');
-  if (!response) return <Reading error={error} refresh={refresh} />;
+  if (!response) return <><Reading error={error} refresh={refresh} />
+    {error && accountId && <Link className="text-sm text-primary underline" href={warehouseOzonHref(null)}>Открыть список магазинов</Link>}</>;
   const { data, shops, canEdit } = response;
   if (!data) return <div className={panelClass + ' p-8 text-center text-sm'}>Нет активного магазина Ozon.
     {canEdit && <Link href="/app/settings/integrations" className="ml-2 text-primary underline">Подключить магазин</Link>}</div>;
@@ -214,10 +194,13 @@ export function StockOzonPanel({ openStock }: { openStock: () => void }) {
           <div>{reasons[r.reason]}{r.status && <div className="text-xs text-muted-foreground">{visual[r.status] ?? r.status}</div>}</div>
         </div>
         {r.docId ? <Button size="sm" variant="outline" onClick={() => setActiveDoc(r)}><FileText />Документ</Button> :
-          <Link className="text-xs font-medium text-primary hover:underline" href={'/app/warehouse?tab=costs&sku=' + encodeURIComponent(r.sku)}>Карточка товара</Link>}
+          <Link className="text-xs font-medium text-primary hover:underline" href={warehouseCostsHref({ accountId: data.accountId }, undefined, r.sku)}>Карточка товара</Link>}
       </article>)}
     </div>
-    {activeDoc && <StockDocument row={activeDoc} close={() => setActiveDoc(null)} />}
+    {activeDoc?.docId && <StockDocumentDetails docId={activeDoc.docId}
+      title={(activeDoc.kind === 'sale' ? 'Списание FBS' : 'Возврат FBS') + ' · ' + dayText(activeDoc.day)}
+      description={`${activeDoc.posting} · SKU ${activeDoc.sku} · ${activeDoc.qty} шт.`}
+      close={() => setActiveDoc(null)} />}
     {sync && <OzonSyncDialog open onOpenChange={setSync} accountId={data.accountId} defaultPreset="auto" onCompleted={() => { window.dispatchEvent(new Event('ozon-sync-completed')); }} />}
   </section>;
 }

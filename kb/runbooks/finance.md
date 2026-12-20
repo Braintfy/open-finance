@@ -4,7 +4,7 @@ title: Metrics, stock and unit economics
 read_when: Changing a formula, tariff, stock posting or cost basis
 owns: []
 sources: ["src/lib/metrics/lines.ts","src/lib/metrics/formulas.ts","src/lib/stock/costing.ts","src/lib/stock/doc-plan.ts","src/lib/unit-economics/types.ts",".cursor/rules/unit-economics.mdc","docs/METRICS_LAYER_DESIGN.md","docs/STOCK_MODULE_DESIGN.md"]
-updated: 2026-12-20
+updated: 2026-12-21
 ---
 <!-- // PURPOSE: Keep units, dates and totals consistent from source rows to visible figures. -->
 
@@ -32,6 +32,7 @@ Begin with a failing synthetic example and a hand-calculated expectation. Specif
 3. Reconcile financial reversal, financial refund, physical receipt and later resale independently. Restore original component quantities, lots and proportional value. Test conflicts, concurrent retries, changed prices, version collisions, missing receipt evidence and partial refunds across months. Check quarter and midnight boundaries in Moscow.
 4. Trace `cost-of-sales.ts` into `settlement-query.ts`, product table, XLSX, linked fields, unit economics and My Store. Block incomplete sums. Result after goods requires reconciled documents, gross cost, no estimates and no outstanding FBS returns. Check units, RUB/kopecks, stale writes and protected manual choices.
 5. Run `python -X utf8 tools/run_tests.py stock-ozon stock-replay stock-sales-import analytics-products analytics-period source-binding`. On an isolated disposable PostgreSQL with the migrated schema, Moscow time and loopback `DATABASE_URL` for `openfinance_warehouse_test`, run `pnpm exec tsx scripts/check-stock-ozon-db.ts --local-test`. It writes two synthetic tenants. Test browser permissions and money pagination across 100 rows with equal timestamps. Never run it against the Mac.
+6. Verify `cost-window.ts` against the applied interval, tenant and shop in the warehouse, settlement, gap list and analytics. Exercise a refund-only month, a dated recipe change, a cross-tab price update and mixed VAT in XLSX. Verify `stock-reservations.ts` against partial receipts before a later booked sale. Keep counts with no difference as lines only. Quarantine imports through the last own count and absent receipts in the refreshed interval.
 
 ## Unit economics
 

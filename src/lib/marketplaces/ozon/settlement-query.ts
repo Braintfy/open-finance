@@ -142,7 +142,7 @@ async function readSettlement(
   const resultAfterGoods = status && !refreshFailed && costs.netKopecks != null && !costs.unresolvedReturns &&
     costs.basis === 'gross' && !costs.estimated ? sumMoney([net, -costs.netKopecks]) : null;
   return {
-    costs, resultAfterGoods,
+    accountId, costs, resultAfterGoods,
     verified: status, checkedAt, stale, refreshFailed, from, to: lastDayOfMonth(from), reportThrough: report?.to ?? null,
     expectedRows: report?.summaryCount ?? null, expectedPostings: report?.postingCount ?? null,
     documents: report?.documents ?? 0, rows: snapshot.count, postings: postings.length,

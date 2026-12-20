@@ -2,6 +2,10 @@
 'use client';
 
 import { useState } from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { costSearch, warehouseCostsHref, type CostQuery } from '@/lib/stock/cost-window';
+import { CostPeriod, PeriodCost } from './cost-period';
 import { Boxes, Check, ChevronRight, CirclePlus, ClipboardList, Link2, Package, RefreshCw, Search, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -25,11 +29,15 @@ const integers = new Intl.NumberFormat('ru-RU');
 const badge = 'inline-flex items-center gap-1 whitespace-nowrap rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground';
 const warning = 'text-amber-800 dark:text-amber-300';
 
-export function CostsPanel({ query, openStock }: { query: string; openStock: (id: string) => void }) {
-  const { data: response, error, loading, refresh } = useWarehouseData<Response>('/api/stock/costs');
+export function CostsPanel({ query, scope, focus, openStock }: {
+  query: string; scope: CostQuery; focus: boolean; openStock: (id: string) => void;
+}) {
+  const router = useRouter();
+  const params = costSearch(scope);
+  const { data: response, error, loading, refresh } = useWarehouseData<Response>(
+    '/api/stock/costs' + (params.size ? '?' + params.toString() : ''), false, true);
   const [mode, setMode] = useState<Mode>('ozon');
-  const [filter, setFilter] = useState<Filter>('all');
-  const [shop, setShop] = useState('');
+  const [filter, setFilter] = useState<Filter>(focus ? 'missing' : (scope.month || scope.from) && !query ? 'sales' : 'all');
   const [search, setSearch] = useState(query);
   const [target, setTarget] = useState<EditTarget | null>(null);
   const [matchQuery, setMatchQuery] = useState('');
@@ -38,43 +46,51 @@ export function CostsPanel({ query, openStock }: { query: string; openStock: (id
   const [add, setAdd] = useState<{ done: (i: ViewItem) => void } | null>(null);
   const [message, setMessage] = useState('');
   const [limit, setLimit] = useState(50);
-  if (!response) return <Reading error={error} refresh={refresh} />;
+  if (!response) return <><Reading error={error} refresh={refresh} />
+    {error && !!params.size && <Link className="block text-sm text-primary underline" href={warehouseCostsHref({})}>
+      Открыть склад без фильтров
+    </Link>}</>;
   const { data, canEdit } = response;
   const byId = new Map(data.items.map((item) => [item.id, item]));
   const active = data.items.filter((i) => i.active);
-  const shops = [...new Map(data.links.map((l) => [l.account, l.shop])).entries()];
-  const links = data.links.filter((l) => !shop || l.account === shop);
-  const sold = links.filter((l) => l.units > 0);
+  const { shops, links, accountId, historical } = data;
+  const navigate = (next: CostQuery) => router.replace(warehouseCostsHref(next, undefined, search || undefined), { scroll: false });
+  const activity = (l: CostView['links'][number]) => historical ? !!l.cost : l.units > 0;
+  const incompleteCost = (l: CostView['links'][number]) =>
+    historical ? !!l.cost && l.cost.net == null : !l.shadowed && l.price.kopecks == null;
+  const sold = links.filter(activity);
   const required = new Set(sold.flatMap((l) => l.parts.map((p) => p.itemId)));
-  const priority = active.slice().sort((a, b) => Number(required.has(b.id)) - Number(required.has(a.id)) ||
-    Number(!!a.current) - Number(!!b.current));
+  const priority = active.slice().sort((a, b) => Number(!!b.gap) - Number(!!a.gap) ||
+    Number(required.has(b.id)) - Number(required.has(a.id)) || Number(!!a.current) - Number(!!b.current));
   const quotable = sold.filter((l) => l.price.kopecks != null);
-  const missing = links.filter((l) => !l.shadowed && l.price.kopecks == null);
+  const missing = links.filter(incompleteCost);
   const ambiguous = links.filter((l) => l.ambiguous);
   const kits = links.filter(kit);
   const term = normalize(search);
   const match = (...values: (string | null | undefined)[]) => !term || normalize(values.join(' ')).includes(term);
   const matched = links.filter((l) => {
-    if (filter === 'missing' && (l.shadowed || l.price.kopecks !== null)) return false;
-    if (filter === 'sales' && !(l.units > 0)) return false;
+    if (filter === 'missing' && !incompleteCost(l)) return false;
+    if (filter === 'sales' && !activity(l)) return false;
     if (filter === 'kits' && !kit(l)) return false;
     if (filter === 'ambiguous' && !l.ambiguous) return false;
     return match(l.name, l.offer, l.sku, ...l.parts.flatMap((p) => [byId.get(p.itemId)?.sku, byId.get(p.itemId)?.name]));
   });
+  const needsPrice = (item: ViewItem) => historical ? !!item.gap : !item.current;
   const selected = priority.filter((i) => match(i.name, i.sku, i.brand) &&
-    (filter !== 'missing' || !i.current) && (filter !== 'opening' || !i.start));
+    (filter !== 'missing' || needsPrice(i)) && (filter !== 'opening' || !i.start));
   const ozon = mode === 'ozon';
   const count = ozon ? matched.length : selected.length;
   const filters: Array<[Filter, string, number]> = ozon ? [
-    ['all', 'Все', links.length], ['sales', 'С продажами', sold.length], ['missing', 'Без цены', missing.length],
+    ['all', 'Все', links.length], ['sales', historical ? 'Продажи и возвраты' : 'С продажами', sold.length],
+    ['missing', historical ? 'Не рассчитано' : 'Без цены', missing.length],
     ['kits', 'Комплекты', kits.length], ['ambiguous', 'Проверить SKU', ambiguous.length],
-  ] : [['all', 'Все', active.length], ['missing', 'Без цены', active.filter((i) => !i.current).length],
+  ] : [['all', 'Все', active.length], ['missing', historical ? 'Нужна цена за период' : 'Без цены', active.filter(needsPrice).length],
     ['opening', 'Без остатков на старте', active.filter((i) => !i.start).length]];
   const save = (text: string) => {
     setTool(null); setTarget(null); setDuplicate(null); setMessage(text); emitStockChanged();
   };
   const switchMode = (key: Mode) => {
-    setMode(key); setFilter('all'); setShop(''); setLimit(50); setSearch('');
+    setMode(key); setFilter(key === 'ozon' && historical ? 'sales' : 'all'); setLimit(50); setSearch('');
   };
   const openOffer = (link: CostView['links'][number]) => {
     if (link.duplicate && (link.ambiguous || link.shadowed)) setDuplicate(link);
@@ -83,21 +99,14 @@ export function CostsPanel({ query, openStock }: { query: string; openStock: (id
       setTool('matching');
     } else setTarget({ link });
   };
-  const soldLabel = data.salesComplete ? 'Продажи за 30 дней' : 'Продажи · загружено ' + data.salesDays + '/30 дней';
   return <section className="min-w-0 space-y-3" aria-label="Себестоимость и комплекты">
+    {error && <p role="alert" className="rounded-lg bg-amber-500/10 p-3 text-sm">
+      Данные обновить не удалось. Показана предыдущая загрузка. {error}
+      <Button size="sm" variant="link" disabled={loading} onClick={refresh}>Повторить</Button>
+    </p>}
     <div className={panelClass + ' grid gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center'}>
-      <div className="min-w-0">
-        <h2 className="text-base font-semibold">{sold.length ?
-          <>Цена задана для {quotable.length} из {sold.length} SKU с продажами</> : 'Себестоимость складских товаров'}</h2>
-        <p className="mt-1 text-xs leading-5 text-muted-foreground">
-          {dayText(data.fromDate)} — {dayText(data.through)} · {soldLabel.toLowerCase()}. Цены и состав показаны на сегодня.
-          {!!data.unlinked && <span className={warning}> Без однозначной привязки по всем магазинам · {data.unlinked} SKU.</span>}
-        </p>
-        {!!sold.length && <div className="mt-2 h-1.5 max-w-sm overflow-hidden rounded-full bg-muted" role="progressbar"
-          aria-label="Текущая себестоимость у проданных SKU" aria-valuemin={0} aria-valuenow={quotable.length} aria-valuemax={sold.length}>
-          <div className="h-full rounded-full bg-emerald-600" style={{ width: quotable.length * 100 / sold.length + '%' }} />
-        </div>}
-      </div>
+      <CostPeriod data={data} sales={sold.length} priced={quotable.length}
+        select={(month) => navigate({ month: month || undefined, accountId: scope.accountId })} />
       {canEdit && <div className="flex flex-wrap gap-2">
         <Button size="sm" variant="outline" onClick={() => setAdd({ done: (i) => {
           switchMode('items');
@@ -125,9 +134,9 @@ export function CostsPanel({ query, openStock }: { query: string; openStock: (id
           ))}
         </div>
         <div className="flex w-full min-w-0 flex-wrap items-center justify-end gap-2 sm:w-auto sm:min-w-72 sm:flex-1">
-          {ozon && shops.length > 1 && <select className={fieldClass + ' max-w-52'} value={shop} aria-label="Магазин для цен"
-            onChange={(e) => { setShop(e.target.value); setLimit(50); }}>
-            <option value="">Все магазины</option>{shops.map(([id, name]) => <option key={id} value={id}>{name || 'Ozon'}</option>)}
+          {ozon && shops.length > 1 && <select className={fieldClass + ' max-w-52'} value={accountId ?? ''} aria-label="Магазин для цен"
+            onChange={(e) => navigate({ ...scope, accountId: e.target.value || undefined })}>
+            <option value="">Все магазины</option>{shops.map(({ id, name }) => <option key={id} value={id}>{name || 'Ozon'}</option>)}
           </select>}
           <label className="relative min-w-40 flex-1 sm:max-w-sm">
             <Search className="absolute left-3 top-2.5 size-4 text-muted-foreground" />
@@ -147,7 +156,7 @@ export function CostsPanel({ query, openStock }: { query: string; openStock: (id
       </div>
       <div className="hidden grid-cols-[minmax(0,1.7fr)_minmax(0,1.25fr)_minmax(0,0.9fr)_minmax(0,1fr)_130px] items-center gap-4 border-b bg-muted/30 px-4 py-2.5 text-xs font-medium text-muted-foreground lg:grid">
         <div>{ozon ? 'Карточка и SKU' : 'Складской товар'}</div><div>{ozon ? 'Состав на продажу' : 'Начало учёта'}</div>
-        <div className="text-right">{ozon ? 'Продано, шт.' : 'Свой остаток'}</div><div className="text-right">Стоимость сейчас</div><div />
+        <div className="text-right">{ozon ? 'Продано, шт.' : 'Свой остаток'}</div><div className="text-right">{ozon && historical ? 'Затраты за период' : 'Стоимость сейчас'}</div><div />
       </div>
       {ozon ? matched.slice(0, limit).map((l) => {
         const incomplete = l.parts.filter((p) => !byId.get(p.itemId)?.start);
@@ -164,16 +173,18 @@ export function CostsPanel({ query, openStock }: { query: string; openStock: (id
                 <span className="break-words">{l.parts.slice(0, 3).map((p) => (byId.get(p.itemId)?.sku || '?') + ' × ' + p.qty).join(' + ')}
                   {l.parts.length > 3 && ' + ещё ' + (l.parts.length - 3)}</span>
               </div>
-              <p className="mt-1 text-muted-foreground">{incomplete.length ? 'Нет начальных остатков' : 'Можно собрать · ' + integers.format(l.available)}</p></>}
+              <p className="mt-1 text-muted-foreground">{historical ? 'Состав на ' + dayText(l.day) :
+                incomplete.length ? 'Нет начальных остатков' : 'Можно собрать · ' + integers.format(l.available)}</p></>}
           </div>
           <div className="text-xs tabular-nums text-muted-foreground lg:text-right">
             <span className="lg:hidden">Продано · </span>
             <span className="font-medium text-foreground">{l.ambiguous || l.shadowed || !data.salesDays ? '—' : integers.format(l.units)}</span>
+            {historical && !!l.returnedUnits && <div>Возвращено · {l.returnedUnits}</div>}
             {l.paidKopecks !== 0 && <div className="mt-0.5">{priceText(l.paidKopecks)}</div>}
           </div>
           <div className="text-right font-medium tabular-nums">
-            {l.shadowed ? '—' : l.price.kopecks != null ? priceText(l.price.kopecks) : <span className={warning + ' text-xs'}>{l.price.mixed ? 'Проверить НДС' : 'Нет цены'}</span>}
-            {l.price.estimated && <div className="text-xs font-normal text-muted-foreground">По поступлениям</div>}
+            {historical ? <PeriodCost link={l} /> : l.shadowed ? '—' : l.price.kopecks != null ? priceText(l.price.kopecks) : <span className={warning + ' text-xs'}>{l.price.mixed ? 'Проверить НДС' : 'Нет цены'}</span>}
+            {!historical && l.price.estimated && <div className="text-xs font-normal text-muted-foreground">По поступлениям</div>}
           </div>
           {canEdit && <Button size="sm" variant={l.price.kopecks != null ? 'ghost' : 'outline'} className="col-span-2 justify-between lg:col-span-1"
             onClick={() => openOffer(l)}>
@@ -191,14 +202,21 @@ export function CostsPanel({ query, openStock }: { query: string; openStock: (id
               <span className={badge}>Нет остатков</span>}</div>
           <div className="text-right tabular-nums">{integers.format(i.own)} {i.unit}</div>
           <div className="font-medium tabular-nums lg:text-right">{priceText(i.current?.kopecks)}
+            {i.gap && <p className={warning + ' text-xs'}>Нужна цена на {dayText(i.gap)}</p>}
             <p className="text-xs font-normal text-muted-foreground">{i.current ? i.current.estimated ? 'По поступлениям' : 'С ' + dayText(i.current.day) : 'Нет цены'}</p>
           </div>
-          {canEdit && <Button size="sm" variant="outline" onClick={() => setTarget({ item: i })}>Изменить цену</Button>}
+          {canEdit && <Button size="sm" variant="outline" onClick={() => setTarget({ item: i })}>{i.gap ? 'Указать цену' : 'Изменить цену'}</Button>}
         </article>
       ))}
       {!count && <div className="space-y-2 p-8 text-center text-sm text-muted-foreground">
-        <p>{!data.links.length && ozon ? 'Привяжите карточки Ozon к товарам склада.' : 'Нет товаров по выбранным условиям.'}</p>
-        {(search || filter !== 'all' || shop) && <Button variant="outline" size="sm" onClick={() => switchMode(mode)}>Сбросить фильтры</Button>}
+        <p>{!data.links.length && ozon ? 'Привяжите карточки Ozon к товарам склада.' :
+          ozon && !search && filter === 'missing' && data.summary && data.summary.products > 0
+            ? data.summary.missing ? 'Есть SKU без карточки склада. Проверьте сопоставление.' :
+              'Для всех загруженных SKU есть расчёт себестоимости.'
+            : 'Нет товаров по выбранным условиям.'}</p>
+        {(search || filter !== 'all') && <Button variant="outline" size="sm" onClick={() => {
+          setSearch(''); setFilter('all'); setLimit(50);
+        }}>Сбросить фильтры</Button>}
       </div>}
       {count > limit && <div className="p-3 text-center"><Button variant="outline" onClick={() => setLimit(limit + 50)}>Показать ещё · осталось {count - limit}</Button></div>}
     </div>

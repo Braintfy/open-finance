@@ -28,7 +28,7 @@ const descriptions = {
   transfer: ['Перемещение', 'При перемещении между своими складами стоимость переносится вместе с товаром. На Ozon FBO остаток ведёт маркетплейс.'],
   accept: ['Приёмка на складе маркетплейса', 'Укажите, сколько отгрузили и сколько приняли. Пустое поле означает, что принято всё. Недостача попадёт в потери.'],
   regrade: ['Пересортица', 'Выберите учтённый товар и тот, который нашли вместо него. Количество и стоимость переносятся целиком.'],
-  adjust: ['Инвентаризация', 'Сравните факт с остатком на конец выбранного дня. Излишки оцениваются по средней стоимости на эту дату. Если она неизвестна, укажите цену.'],
+  adjust: ['Инвентаризация', 'Укажите факт на конец дня. Сохраним и совпавшие остатки. Поздние операции Ozon по этим товарам до конца этого дня попадут на проверку.'],
 };
 
 function newLine(): LineDraft {
@@ -57,6 +57,7 @@ function MoveForm({ kind, onClose, onSaved }: Props) {
   const [refresh, setRefresh] = useState(0);
   const [snapshot, setSnapshot] = useState<{ key: string; rows: Map<string, InventoryRow>; error?: string }>();
   const adjust = kind === 'adjust';
+  const [countSubmission] = useState(() => adjust ? crypto.randomUUID() : undefined);
   const single = adjust || kind === 'regrade';
   const { items = [], places = [], settings } = directory ?? {};
   const ledger = places.filter((p) => p.authority === 'ledger');
@@ -155,7 +156,7 @@ function MoveForm({ kind, onClose, onSaved }: Props) {
     const result = await stockFetch<StockSaved>('/api/stock/docs', {
       method: 'POST',
       body: JSON.stringify({
-        kind, docDate, fromPlaceCode: from, toPlaceCode: single ? from : to,
+        kind, docDate, countSubmission, fromPlaceCode: from, toPlaceCode: single ? from : to,
         reason: adjust ? 'recount' : null, costBasis: draft.costBasis,
         comment: comment.trim() || null, lines: draft.lines, post: true,
       }),
@@ -313,7 +314,7 @@ function MoveForm({ kind, onClose, onSaved }: Props) {
                   onClick={() => { setError(''); setLines((prev) => [...prev, newLine()]); }}>
                   <Plus className="h-3.5 w-3.5" /> Строка
                 </Button>
-                {draft.ok && adjust && <span>Расхождений — {draft.lines.length}</span>}
+                {draft.ok && adjust && <span>Проверено · {draft.lines.length}. Расхождений · {draft.lines.filter(l => l.qty > 0).length}</span>}
                 {draft.ok && draft.shortage > 0 && <span className="text-amber-700 dark:text-amber-400">Недостача {draft.shortage} шт.</span>}
               </div>
             </fieldset>

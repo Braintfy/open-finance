@@ -17,7 +17,7 @@ export {
   rublesToKopecks,
 } from '@/lib/stock/money';
 
-export type ApiResult<T> = { ok: true; data: T } | { ok: false; error: string };
+export type ApiResult<T> = { ok: true; data: T } | { ok: false; error: string; status?: number };
 
 export async function stockFetch<T>(
   url: string,
@@ -42,13 +42,13 @@ export async function stockFetch<T>(
       json = text ? JSON.parse(text) : null;
     } catch {
       return {
-        ok: false,
+        ok: false, status: res.status,
         error: `Сервер вернул не JSON (HTTP ${res.status}). Проверьте логи роута.`,
       };
     }
     const body = (json ?? {}) as { ok?: boolean; error?: string };
     if (!res.ok || body.ok === false) {
-      return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+      return { ok: false, status: res.status, error: body.error ?? `HTTP ${res.status}` };
     }
     return { ok: true, data: body as T };
   } catch (e) {

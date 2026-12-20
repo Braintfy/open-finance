@@ -126,7 +126,7 @@ type ManualLine = Omit<PlanLine, 'lineNo' | 'direction'> & {
 function assertMovement(kind: CostingDocKind, line: ManualLine, n: number) {
   const fail = (message: string) => { throw new StockError('bad_request', `Строка ${n}. ${message}`); };
   if (!line.itemId?.trim()) fail('Выберите товар.');
-  if (!Number.isSafeInteger(line.qty) || line.qty < 1 || line.qty > 1_000_000) {
+  if (!Number.isSafeInteger(line.qty) || line.qty < (kind === 'adjust' ? 0 : 1) || line.qty > 1_000_000) {
     fail('Количество должно быть целым от 1 до 1 000 000.');
   }
   if (kind === 'regrade' || kind === 'adjust') {
@@ -261,7 +261,9 @@ function planOneSided(doc: PlanDoc, lines: readonly PlanLine[]): PlannedLeg[] {
   const inPlace = assertLedger(doc.toPlace ?? doc.ownPlace, 'Приёмник документа');
   const outPlace = assertLedger(doc.fromPlace ?? doc.ownPlace, 'Источник документа');
 
-  return lines.map((line) => {
+  // A matching physical count is still evidence against a later Ozon backfill.
+  // Retain its document line without generating a movement or a batch.
+  return lines.filter(line => line.qty > 0).map((line) => {
     const isIn = line.direction === 'in';
     const placeId = isIn ? inPlace.id : outPlace.id;
     // Потери всегда уходят в виртуальное место `loss` — по нему потом видно
