@@ -4,12 +4,13 @@
 > Рутина обновления — скил `.claude/skills/of-deploy-mac/SKILL.md`; скрипты — `deploy/macos/` (обзор — `deploy/macos/README.md`).
 > Секретов здесь нет: пароли и ключи — в `SERVER.local.md` в прод-каталоге (вне git, маска `*.local.md`).
 
-## 0. Состояние на 2026-12-20
+## 0. Состояние на 2026-12-21
 
 - Основная база находится на Mac. [Вход](https://of-server.local/login) и [Ozon](https://of-server.local/app/marketplaces/ozon) доступны в домашней сети. Действуют учётные записи с ПК. Доступ из интернета не настраивали.
 - Агент с ПК подключается командой `ssh of-server`. Обычное обновление описано в §4. Повторять перенос из §5 нельзя, в основной базе уже есть рабочие данные.
 - На Mac проверены API Ozon Seller и Performance. Синхронизацию запускаем только на Mac. Копия на ПК осталась на схеме 0016.
-- Осталось проверить следующий запуск синхронизации и бэкапа по расписанию после переноса, выбрать второй носитель и способ хранения ключа шифрования бэкапов (§6).
+- Проверены ежедневная резервная копия и повторная полная загрузка Ozon после сбоя отчётов. Следующий плановый запуск проверяйте по дате, результату этапов и коду завершения. Ещё нужно выбрать второй носитель и способ хранения ключа шифрования бэкапов (раздел 6).
+- Для [остатков Restoremind](RESTOREMIND_STOCK.md) используется отдельный агент `site-stock`. Привязка организации и ключ чтения находятся вне Git. Приложение не запускает SSH. При восстановлении доступ к источнику проверяется отдельно.
 
 ## 1. Схема
 
@@ -37,7 +38,7 @@ launchd local.openfinance.awake     ──> caffeinate -s (не засыпать
 | Контейнеры | compose-проект `openfinance-server`: `deploy/macos/docker-compose.server.yml` |
 | Тома Docker | `openfinance-server_pgdata` (база), `openfinance-server_caddy_data` (CA и сертификаты) |
 | HTTPS | Caddy, `deploy/macos/Caddyfile`, корневой сертификат для клиентов — `~/.openfinance/of-server-root-ca.crt` |
-| Службы | LaunchAgents `~/Library/LaunchAgents/local.openfinance.{app,ozon-sync,backup,awake}.plist` (рендерит `install.sh` из `deploy/macos/launchd/`) |
+| Службы | LaunchAgents `~/Library/LaunchAgents/local.openfinance.{app,ozon-sync,backup,awake}.plist` и дополнительный `local.openfinance.site-stock.plist` (рендерит `install.sh` из `deploy/macos/launchd/`) |
 | Логи | `~/Library/Logs/open-finance/<служба>-ГГГГММДД.log` (14 дней, не больше 1 ГБ); ранние ошибки launchd — `launchd-<служба>.err` |
 | Логи Docker | У каждого контейнера до пяти файлов по 20 МБ. При изменении лимитов проверить тома и бэкап до деплоя. Compose при обновлении пересоздаст контейнеры с прежними именованными томами. |
 | Бэкапы | `~/of-backups/of-backup-*.tar[.gpg]`, 14 последних |

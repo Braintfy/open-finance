@@ -5,6 +5,7 @@
 #
 #   bash deploy/macos/install.sh                 LaunchAgents пользователя, без sudo (канон)
 #   bash deploy/macos/install.sh --restart       то же + перезапуск приложения
+#   bash deploy/macos/install.sh --site-stock-only   только чтение остатков подключённого сайта
 #   bash deploy/macos/install.sh --uninstall     снять службы (контейнеры, база и бэкапы не трогаются)
 #   sudo bash deploy/macos/install.sh --system   опция: LaunchDaemons без входа в систему,
 #                                                только с OF_DB_MODE=brew (docs/DEPLOY_MAC.md §9)
@@ -16,10 +17,12 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+SITE_ONLY=0
 MODE=install
 SYSTEM=0
 for a in "$@"; do
   case "$a" in
+    --site-stock-only) SITE_ONLY=1 ;;
     --restart) MODE=restart ;;
     --uninstall) MODE=uninstall ;;
     --system) SYSTEM=1 ;;
@@ -50,6 +53,14 @@ esac
 
 SERVICES="app ozon-sync backup awake"
 [ "$(of_db_mode)" = brew ] && SERVICES="postgres $SERVICES"
+
+site_pin="$HOME/.openfinance-sites/restoremind/tenant.json"
+if [ "$SITE_ONLY" -eq 1 ]; then
+  [ "$MODE" = install ] && [ -f "$site_pin" ] || of_die "для --site-stock-only сначала настройте источник"
+  SERVICES=site-stock
+elif [ -f "$site_pin" ] || [ "$MODE" = uninstall ]; then
+  SERVICES="$SERVICES site-stock"
+fi
 
 loaded() { launchctl print "$DOMAIN/$1" >/dev/null 2>&1; }
 bootout_wait() {
@@ -100,10 +111,10 @@ mkdir -p "$OF_LOG_DIR" "$OF_STATE_DIR" "$OF_BACKUP_DIR" "$DEST"
 chmod 700 "$OF_STATE_DIR" "$OF_BACKUP_DIR"
 [ "$SYSTEM" -eq 0 ] || chown "$RUN_USER":staff "$OF_LOG_DIR" "$OF_STATE_DIR" "$OF_BACKUP_DIR"
 
-remove_legacy
+[ "$SITE_ONLY" -eq 1 ] || remove_legacy
 
 # --- Контейнеры (база в Docker и/или Caddy)
-if [ "${SKIP_DOCKER:-0}" != 1 ] && [ "$SYSTEM" -eq 0 ]; then
+if [ "$SITE_ONLY" -eq 0 ] && [ "${SKIP_DOCKER:-0}" != 1 ] && [ "$SYSTEM" -eq 0 ]; then
   want=""
   [ "$(of_db_mode)" = docker ] && want="postgres"
   [ "$(of_https_mode)" = caddy ] && want="$want caddy"

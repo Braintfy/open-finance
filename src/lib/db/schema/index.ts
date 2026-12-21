@@ -22,4 +22,6 @@ export * from './account-deletion';
 export * from './stock';
 export * from './stock-ledger';
 export * from './stock-ozon';
+export * from './stock-sites';
+export * from './stock-cases';
 export * from './metrics';

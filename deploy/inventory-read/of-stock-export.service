@@ -1,0 +1,49 @@
+# PURPOSE: Publish one private, bounded stock snapshot without granting the SSH reader source access.
+[Unit]
+Description=Restoremind availability for Open Finance
+After=stores-inventory.service
+Requisite=stores-inventory.service
+
+[Service]
+Type=oneshot
+User=of-stock-export
+DynamicUser=yes
+# Only the file opener runs privileged. The worker drops to the assigned UID and GID before any HTTP.
+ExecStart=!/usr/bin/python3 -ISB /usr/local/libexec/of-stock-export.py
+TimeoutStartSec=18
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/of-stock-view/snapshot
+InaccessiblePaths=-/var/lib/of-stock-view/.ssh -/var/lib/stores-inventory
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=~@mount @reboot @swap @raw-io @debug @module
+LimitCORE=0
+LimitFSIZE=2097152
+TasksMax=6
+MemoryMax=112M
+Nice=15
+IOWeight=10
+CPUQuota=20%
+StandardOutput=null
+StandardError=journal
+LogRateLimitIntervalSec=1h
+LogRateLimitBurst=3

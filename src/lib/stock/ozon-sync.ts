@@ -8,7 +8,8 @@ import { getOzonSales } from '@/lib/metrics/ozon-sales-query';
 import { productKey } from '@/lib/metrics/ozon-sales';
 import { addDays } from '@/lib/metrics/period';
 import { loadCostCatalog, linkParts } from './cost-catalog';
-import { CHECK_HISTORY_DAYS, MISSING_RECEIPT, guardShop, lastReceiptCheck, refreshReceiptEvidence, type StockShop } from './ozon-evidence';
+import { reconcileCases, trackedCases, uncertainReturns, type CaseView } from './ozon-cases';
+import { CHECK_HISTORY_DAYS, isUnverifiedReceipt, guardShop, lastReceiptCheck, refreshReceiptEvidence, type StockShop } from './ozon-evidence';
 import { groupSales, matchReceipt, physicalKey, planSale } from './ozon-plan';
 import { applyStockOperations, readStockHistory, type Operation, type StockEvent } from './ozon-operations';
 import { ensureStockSetup, todayIsoDate, type StockCtx, type StockDb } from './queries';
@@ -18,11 +19,11 @@ export type StockReason = 'no-link' | 'no-opening' | 'before-opening' | 'conflic
   'ready' | 'posted' | 'returned' | 'external' | 'unavailable' | 'inactive' | 'missing-source' | 'recount' | 'stale-receipt';
 export type StockActivityRow = StockEvent & {
   reason: StockReason; kind: 'sale' | 'return'; name: string; offer: string;
-  docId: string | null; status: string | null;
+  docId: string | null; status: string | null; assessment?: CaseView;
 };
 const PAGE_SIZE = 100;
 export type ActivityView = {
-  tab: 'review' | 'pending' | 'journal'; page: number; kind: 'all' | 'sale' | 'return'; q: string;
+  tab: 'review' | 'automatic' | 'pending' | 'journal'; page: number; kind: 'all' | 'sale' | 'return' | 'cases'; q: string;
 };
 const defaultView: ActivityView = { tab: 'review', page: 1, kind: 'all', q: '' };
 const keyOf = (row: { posting: string; sku: string }) => physicalKey(row.posting, row.sku);
@@ -53,10 +54,11 @@ async function run(ctx: StockShop, tx: StockDb, apply: boolean, allowReturns: bo
   const floor = addDays(today, 1 - CHECK_HISTORY_DAYS);
   const firstDay = started && started < addDays(today, -34) ? started : addDays(today, -34);
   const from = firstDay < floor ? floor : firstDay;
-  const [facts, records, check, settings] = await Promise.all([
+  const [facts, records, check, tracked, settings] = await Promise.all([
     getOzonSales({ tenantId, accountId, fromDate: from, toDateExclusive: addDays(today, 1) }, tx),
     readStockHistory(ctx, tx, from),
     lastReceiptCheck(ctx, tx),
+    trackedCases(ctx, tx, floor),
     tx.execute<{ locked: string | null; start: string | null }>(sql`
       SELECT locked_through::text AS locked,ledger_start_date::text AS start FROM stock_settings WHERE tenant_id=${tenantId}`),
   ]);
@@ -141,10 +143,13 @@ async function run(ctx: StockShop, tx: StockDb, apply: boolean, allowReturns: bo
   const unverified = new Set<string>();
   for (const r of receipts) {
     const key = keyOf(r);
-    if (r.status === MISSING_RECEIPT) unverified.add(key);
+    if (isUnverifiedReceipt(r.status)) unverified.add(key);
     if (r.status === 'ReceivedBySeller') incoming.set(key, (incoming.get(key) ?? 0) + r.qty);
     expected.set(key, (expected.get(key) ?? 0) + r.qty);
   }
+  const uncertain = await uncertainReturns(ctx, tx, {
+    receipts, byPosting, floor, today, receiptsFrom: check?.receiptsFrom ?? null,
+  });
   const returnOps: Operation[] = [];
   const reserved = new Map(restored);
   for (const r of receipts) {
@@ -155,7 +160,7 @@ async function run(ctx: StockShop, tx: StockDb, apply: boolean, allowReturns: bo
     const n = reserved.get(key) ?? 0;
     if (returned) {
       seen.add(r.returnId);
-      if (!sale || !source || disputed.has(key) || r.type === 'Cancellation' || r.status !== 'ReceivedBySeller' || keyOf(returned) !== key ||
+      if (!sale || !source || disputed.has(key) || uncertain.has(r.returnId) || r.type === 'Cancellation' || r.status !== 'ReceivedBySeller' || keyOf(returned) !== key ||
           returned.qty !== r.qty || returned.day !== r.day || n > sale.refunds) {
         disputedReceipts.add(returned.docId);
         add(r, 'conflict', returned.docId, r.status);
@@ -165,7 +170,7 @@ async function run(ctx: StockShop, tx: StockDb, apply: boolean, allowReturns: bo
       }
       continue;
     }
-    if (r.status === MISSING_RECEIPT || (unverified.has(key) && r.status === 'ReceivedBySeller')) {
+    if (isUnverifiedReceipt(r.status) || (unverified.has(key) && r.status === 'ReceivedBySeller')) {
       add(r, 'stale-receipt', null, r.status);
       continue;
     }
@@ -173,6 +178,11 @@ async function run(ctx: StockShop, tx: StockDb, apply: boolean, allowReturns: bo
     if (decision === 'cancelled') { counters.cancelled++; continue; }
     if (decision === 'external') { counters.external += r.qty; continue; }
     if (decision !== 'ready') { add(r, decision, null, r.status); continue; }
+    // A later refund for another unit must not turn an earlier non-buyout into a restock.
+    if (uncertain.has(r.returnId) || tracked.get(r.returnId)?.saved?.latest.wasNonBuyout) {
+      add(r, 'check-receipt', null, r.status);
+      continue;
+    }
     const pendingSale = planned.get(key);
     if ((!source && !pendingSale) || !sale || disputed.has(key)) { add(r, 'no-sale', null, r.status); continue; }
     if ((incoming.get(key) ?? 0) > sale.refunds) { add(r, 'excess', null, r.status); continue; }
@@ -217,11 +227,34 @@ async function run(ctx: StockShop, tx: StockDb, apply: boolean, allowReturns: bo
   }
   for (const row of sales.values()) { add(row, 'posted', row.docId); counters.posted += row.qty; }
   for (const row of returns.values()) { add(row, 'returned', row.docId); counters.returned += row.qty; }
+  const cases = await reconcileCases(ctx, tx, {
+    stocked: (sku, day) => linkParts(catalog.bySku.get(productKey(accountId, sku)), day)
+      .some(p => (catalog.starts.get(p.itemId) ?? '9999-12-31') <= day),
+    tracked, receipts, review, journal, pending, floor, today, apply, receiptsFrom: check?.receiptsFrom ?? null,
+    fresh: allowReturns && !!check?.receiptsThrough && check.receiptsThrough >= today,
+  });
+  const listed = new Set(review.map((row) => row.returnId));
+  for (const { row, visible } of cases.values()) {
+    if (visible && !listed.has(row.returnId)) add(row, 'check-receipt', null, row.status);
+  }
+  const automatic: StockActivityRow[] = [];
+  const attention = review.filter((row) => {
+    const result = cases.get(row.returnId);
+    if (!result) return true;
+    row.assessment = result.view;
+    if (!result.automatic) return true;
+    automatic.push(row);
+    return false;
+  });
+  for (const list of [pending, journal]) {
+    for (const row of list) if (row.returnId) row.assessment = cases.get(row.returnId)?.view;
+  }
   const recent = (a: StockActivityRow, b: StockActivityRow) =>
+    Number(!!b.assessment) - Number(!!a.assessment) ||
     sort(b, a) || b.returnId.localeCompare(a.returnId) || a.reason.localeCompare(b.reason);
   const term = view.q.trim().toLocaleLowerCase('ru');
-  const filtered = { review, pending, journal }[view.tab].filter((r) =>
-    (view.kind === 'all' || view.kind === r.kind) && (!term ||
+  const filtered = { review: attention, automatic, pending, journal }[view.tab].filter((r) =>
+    (view.kind === 'all' || view.kind === r.kind || (view.kind === 'cases' && r.assessment)) && (!term ||
       [r.name, r.posting, r.sku, r.offer, r.returnId, r.status, r.day].join(' ').toLocaleLowerCase('ru').includes(term)));
   const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const page = Math.min(pages, view.page);
@@ -233,8 +266,10 @@ async function run(ctx: StockShop, tx: StockDb, apply: boolean, allowReturns: bo
     checkedAt: check?.receiptsThrough ? check.updatedAt.toISOString() : null, receiptsFrom: check?.receiptsFrom ?? null,
     receiptsThrough: check?.receiptsThrough ?? null, coverage: facts.coverage,
     page, pages, found: filtered.length,
-    problems: review.filter((r) => r.reason !== 'no-opening' && r.reason !== 'in-transit').length,
-    review: slice('review', review), reviewCount: review.length,
+    problems: attention.filter((r) => r.reason !== 'no-opening' && r.reason !== 'in-transit').length,
+    review: slice('review', attention), reviewCount: attention.length,
+    caseCount: attention.filter((r) => r.assessment).length,
+    automatic: slice('automatic', automatic), automaticCount: automatic.length,
     journal: slice('journal', journal), documentCount: journal.length,
     pending: slice('pending', pending), pendingCount: pending.length,
   };

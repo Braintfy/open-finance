@@ -62,6 +62,7 @@ import {
 } from '@/lib/marketplaces/types';
 import { OzonKeyHelp } from '@/components/integrations/ozon-key-help';
 import { MarketReader, type ReaderSettings } from '@/components/integrations/market-readers';
+import { SiteStock } from '@/components/integrations/site-stock';
 
 type AccountPublic = {
   id: string;
@@ -150,6 +151,7 @@ export function IntegrationsClient({
             <Button asChild size="sm" variant="outline"><a href="#ozon">Ozon</a></Button>
             <Button asChild size="sm" variant="outline"><a href="#wb">Wildberries</a></Button>
             <Button asChild size="sm" variant="outline"><a href="#yandex">Яндекс Маркет</a></Button>
+            <Button asChild size="sm" variant="outline"><a href="#restoremind">Restoremind</a></Button>
           </nav>
         </div>
         <Button
@@ -228,6 +230,7 @@ export function IntegrationsClient({
         </div>
       </div>
       <MarketReader key={readers?.scope} provider="yandex" settings={readers} premium={isPremium} />
+      <SiteStock />
 
       {showCreate && (
         <CreateAccountDialog

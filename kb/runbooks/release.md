@@ -66,6 +66,10 @@ tar -xOf "$bundle" db.dump | { of_pg_restore --file=/dev/null && cat >/dev/null;
 - Repeat the read-only checks and confirm Mac HEAD equals the reviewed SHA. Verify changed services and volume metadata. Check HTTPS login, Ozon analytics and the transfer page from the client. Use read-only views. Do not send seller data, create products or change stock for a smoke test.
 - Report the commit range, app version, migration outcome, backup verification, status, browser checks and unresolved warnings. Record the release receipt in the project workflow.
 
+## Optional inventory reader
+
+Use [Restoremind stock](../../docs/RESTOREMIND_STOCK.md) for the operator pin, sender isolation, bootstrap, checks and revocation. The regular deploy does not install an extra LaunchAgent. After an approved first activation, verify the first and a later scheduled fetch, pause safety, a fresh projection and a clean site-stock exit.
+
 ## Recovery
 
 A failed build may leave the app stopped and the previous build overwritten. Stop competing releases, preserve backups and diagnose privately. Prefer a reviewed forward fix. Without schema changes, a reviewed revert on the approved branch can go through the same fast-forward process. After migrations, confirm compatibility first. A restore may discard newer writes. Require explicit owner approval for data loss, preserve the current database first, then use passport §6 with matching code and secrets. Re-run the full checks.

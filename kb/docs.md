@@ -22,6 +22,7 @@ Use delivered designs as context. Confirm current behavior in the linked card an
 - [OZON_PROFIT_PLAN](../docs/OZON_PROFIT_PLAN.md) → [sellers](areas/sellers.md)
 - [PAGE_PERIODS](../docs/PAGE_PERIODS.md) → [grid](areas/grid.md)
 - [PRODUCT_TRANSFER](../docs/PRODUCT_TRANSFER.md) → [catalog](areas/catalog.md)
+- [RESTOREMIND_STOCK](../docs/RESTOREMIND_STOCK.md) → [money](areas/money.md)
 - [SECURITY](../docs/SECURITY.md) → [access](areas/access.md)
 - [SMARTCAPTCHA](../docs/SMARTCAPTCHA.md) → [access](areas/access.md)
 - [TENANT_SCOPING](../docs/TENANT_SCOPING.md) → [access](areas/access.md)

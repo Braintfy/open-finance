@@ -16,6 +16,9 @@ export type StockShop = StockCtx & { accountId: string; jobId?: string };
 export const CHECK_HISTORY_DAYS = 400;
 // Local marker. Keep the identity and change time so a later, consistent feed can revalidate this receipt.
 export const MISSING_RECEIPT = 'UnverifiedSellerReceipt';
+export function isUnverifiedReceipt(status: string) {
+  return status === MISSING_RECEIPT || status.startsWith('Unverified:');
+}
 
 export async function guardShop(ctx: StockShop, tx: StockDb, writing: boolean) {
   if (writing) {
@@ -66,7 +69,10 @@ export async function refreshReceiptEvidence(ctx: StageContext) {
         AND d.status='posted' AND d.reverses_doc_id IS NULL
     `);
   const earliest = [first?.start, addDays(today, -34)].filter((s): s is string => !!s).sort()[0];
-  const wanted = earliest < floor ? floor : earliest;
+  const activeFrom = earliest < floor ? floor : earliest;
+  // A second partial receipt can follow the first by months. This expands evidence only, never the posting window.
+  const baseline = addDays(today, -119);
+  const wanted = activeFrom < baseline ? activeFrom : baseline;
   const overlap = check?.receiptsThrough ? addDays(check.receiptsThrough, -7) : null;
   const resume = overlap && overlap <= today && check?.receiptsFrom && check.receiptsFrom <= wanted;
   let from = resume && overlap > wanted ? overlap : wanted;
@@ -76,7 +82,17 @@ export async function refreshReceiptEvidence(ctx: StageContext) {
       SELECT min(r.changed_at AT TIME ZONE 'Europe/Moscow')::date::text AS day
       FROM stock_ozon_receipts r
       WHERE r.tenant_id=${tenantId} AND r.account_id=${accountId}
-        AND r.status IN ('ReceivedBySeller',${MISSING_RECEIPT}) AND r.type<>'Cancellation'
+        AND ((r.status IN ('ReceivedBySeller',${MISSING_RECEIPT}) AND r.type<>'Cancellation')
+          OR (r.type='Cancellation' AND r.status IN ('Utilized','PotentiallyLost'))
+          OR (r.type='FullReturn' AND r.status='WaitingShipment') OR r.status LIKE 'Unverified:%'
+          OR (r.status IN ('ReturnedToOzon','ReceivedBySeller') AND EXISTS (
+            SELECT 1 FROM stock_ozon_cases c WHERE c.tenant_id=r.tenant_id AND c.account_id=r.account_id
+              AND c.return_id=r.return_id)))
+        AND (r.changed_at>=(${activeFrom}::date::timestamp AT TIME ZONE 'Europe/Moscow') OR
+          EXISTS (SELECT 1 FROM stock_ozon_cases c JOIN stock_ozon_receipts tracked
+            ON tracked.tenant_id=c.tenant_id AND tracked.account_id=c.account_id AND tracked.return_id=c.return_id
+            WHERE c.tenant_id=r.tenant_id AND c.account_id=r.account_id
+              AND tracked.posting=r.posting AND tracked.sku=r.sku))
         AND r.changed_at>=(${wanted}::date::timestamp AT TIME ZONE 'Europe/Moscow')
         AND r.changed_at<(${from}::date::timestamp AT TIME ZONE 'Europe/Moscow')
         AND NOT EXISTS (SELECT 1 FROM stock_ozon_postings p
@@ -102,7 +118,8 @@ export async function refreshReceiptEvidence(ctx: StageContext) {
           AND (r.posting<>k.posting OR r.sku<>k.sku OR r.qty<>k.qty OR r.type<>k.type OR
                r.changed_at>k."changedAt" OR
                (r.changed_at=k."changedAt" AND r.status<>k.status AND
-                 NOT (r.status=${MISSING_RECEIPT} AND k.status='ReceivedBySeller'))) LIMIT 1
+                 NOT ((r.status=${MISSING_RECEIPT} AND k.status='ReceivedBySeller') OR
+                   r.status=('Unverified:' || k.status)))) LIMIT 1
       `);
       if (conflict.length) throw new StockError('wrong_status', 'Противоречивые статусы возврата в Ozon.');
       await tx.insert(stockOzonReceipts).values(chunk.map((row) => ({ tenantId, accountId, ...row })))
@@ -113,14 +130,20 @@ export async function refreshReceiptEvidence(ctx: StageContext) {
             qty: sql`excluded.qty`, sku: sql`excluded.sku`, posting: sql`excluded.posting`, updatedAt: sql`now()`,
           },
           setWhere: sql`excluded.changed_at > ${stockOzonReceipts.changedAt}
-            OR ${stockOzonReceipts.status} = ${MISSING_RECEIPT}`,
+            OR ${stockOzonReceipts.status} = ${MISSING_RECEIPT} OR ${stockOzonReceipts.status} LIKE 'Unverified:%'`,
         });
     }
     // A successful empty page supersedes a previously cached delivery in that exact time window.
     // Keep the row for review, including when a physical return has already been booked.
     await tx.execute(sql`
-      UPDATE stock_ozon_receipts r SET status=${MISSING_RECEIPT},updated_at=now()
-      WHERE r.tenant_id=${tenantId} AND r.account_id=${accountId} AND r.status='ReceivedBySeller'
+      UPDATE stock_ozon_receipts r SET status=CASE WHEN r.status='ReceivedBySeller' THEN ${MISSING_RECEIPT}
+        ELSE 'Unverified:' || r.status END,updated_at=now()
+      WHERE r.tenant_id=${tenantId} AND r.account_id=${accountId}
+        AND (r.status='ReceivedBySeller' OR (r.type='Cancellation' AND r.status IN ('Utilized','PotentiallyLost'))
+          OR (r.type='FullReturn' AND r.status='WaitingShipment')
+          OR (r.status='ReturnedToOzon' AND EXISTS (
+            SELECT 1 FROM stock_ozon_cases c WHERE c.tenant_id=r.tenant_id AND c.account_id=r.account_id
+              AND c.return_id=r.return_id)))
         AND r.changed_at>=(${from}::date::timestamp AT TIME ZONE 'Europe/Moscow')
         AND r.changed_at<((${today}::date + 1)::timestamp AT TIME ZONE 'Europe/Moscow')
         AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(${JSON.stringify(rows.map(r => r.returnId))}::jsonb)

@@ -32,6 +32,7 @@
   "docs/PERSONAL_USE.md": ["historical", "operations"],
   "docs/PRODUCT_TRANSFER.md": ["live", "catalog"],
   "docs/REPRICER_RESEARCH.md": ["research", "sellers"],
+  "docs/RESTOREMIND_STOCK.md": ["live", "money"],
   "docs/ROADMAP_V2.md": ["historical", "hub"],
   "docs/SECURITY.md": ["live", "access"],
   "docs/SECURITY_AUDIT.md": ["historical", "access"],

@@ -15,9 +15,9 @@ export async function GET(req: Request) {
     const [shops, canEdit] = await Promise.all([stockShops(t.ctx), canManageStock(t.ctx)]);
     const view = z.object({
       accountId: z.string().uuid().optional(),
-      tab: z.enum(['review', 'pending', 'journal']).default('review'),
+      tab: z.enum(['review', 'automatic', 'pending', 'journal']).default('review'),
       page: z.coerce.number().int().min(1).max(100000).default(1),
-      kind: z.enum(['all', 'sale', 'return']).default('all'),
+      kind: z.enum(['all', 'sale', 'return', 'cases']).default('all'),
       q: z.string().trim().max(100).default(''),
     }).strict().safeParse(Object.fromEntries(new URL(req.url).searchParams));
     if (!view.success) return NextResponse.json({ ok: false, error: 'Проверьте фильтры журнала.' }, { status: 400 });
@@ -35,6 +35,6 @@ export async function POST(req: Request) {
     const parsed = z.object({ accountId: z.string().uuid() }).strict().safeParse(await req.json());
     if (!parsed.success) return invalid();
     const data = await reconcileOzonStock({ ...t.ctx, accountId: parsed.data.accountId }, true);
-    return NextResponse.json({ ok: true, data });
+    return NextResponse.json({ ok: true, data }, { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (error) { return stockErrorResponse('ozon', error); }
 }

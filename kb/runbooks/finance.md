@@ -34,6 +34,13 @@ Begin with a failing synthetic example and a hand-calculated expectation. Specif
 5. Run `python -X utf8 tools/run_tests.py stock-ozon stock-replay stock-sales-import analytics-products analytics-period source-binding`. On an isolated disposable PostgreSQL with the migrated schema, Moscow time and loopback `DATABASE_URL` for `openfinance_warehouse_test`, run `pnpm exec tsx scripts/check-stock-ozon-db.ts --local-test`. It writes two synthetic tenants. Test browser permissions and money pagination across 100 rows with equal timestamps. Never run it against the Mac.
 6. Verify `cost-window.ts` against the applied interval, tenant and shop in the warehouse, settlement, gap list and analytics. Exercise a refund-only month, a dated recipe change, a cross-tab price update and mixed VAT in XLSX. Verify `stock-reservations.ts` against partial receipts before a later booked sale. Keep counts with no difference as lines only. Quarantine imports through the last own count and absent receipts in the refreshed interval.
 
+7. For disputed FBS returns compare original raw posting quantities, accrued sales, refunds, actual seller receipts and posted documents within one shop. Test partial non-buyout before a late refund, utilization before/after the first balance, missing terminal evidence and an older sibling receipt. Run `pnpm exec tsx scripts/check-stock-cases-db.ts --local-test` on the same disposable database. Verify the filtered review and automatic tab at all three widths.
+
+## Website availability
+
+1. Follow [Restoremind stock](../../docs/RESTOREMIND_STOCK.md) from the inventory-host projection through the pinned Mac pull and local mapping. Confirm exact FBS offer, warehouse and SKU in the correct shop. Never sum channels, subtract holds twice or infer missing as zero.
+2. Run `python -B -X utf8 tools/run_tests.py site-stock`, the projection unit tests and the disposable database checks in that guide. Verify stale observations, older snapshots, reactivation and a delayed result after pause. A website stock link must never post a stock document.
+
 ## Unit economics
 
 1. Follow [calculator rules](../../.cursor/rules/unit-economics.mdc). In `src/lib/unit-economics/` add a dated tariff pack and freeze prior versions. Verify source date and reference examples. Update engine, version, migration, FBS selectors and UI labels together. Grep old imports and check discount signs.

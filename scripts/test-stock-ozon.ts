@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { datedCost, editorItems, effectiveParts, kitPrice, missingAfterDateChange, nextVersionDay, type Recipe } from '../src/lib/stock/cost-plan';
 import { costMonths, costWindow, reportCostQuery, warehouseCostsHref } from '../src/lib/stock/cost-window';
 import { fetchOzonReceipts, receiptWindows } from '../src/lib/stock/receipt-plan';
+import { assessOzonCase, fullyPurchased, type OzonCaseProof } from '../src/lib/stock/ozon-case-plan';
 import { groupSales, matchReceipt, planSale, type Outbound, type StockSaleLine } from '../src/lib/stock/ozon-plan';
 
 const today = '2026-12-20';
@@ -78,6 +79,61 @@ assert.equal(group([event, { ...undo, delivery: undefined }], undo.day).invalid,
 assert.equal(group([event, { ...event }]).invalid, true);
 assert.equal(group([event, { ...event, accrual: '3' }]).qty, 2);
 assert.equal(group([event, { ...undo, day: '2026-11-11' }]).invalid, true);
+
+// A 3-unit order with one financial sale and two physical non-buyouts did not return a sold unit.
+const first = {
+  posting: 'box', sku: '111', returnId: '1', day: '2026-11-18', qty: 1,
+  type: 'PartialReturn', status: 'ReceivedBySeller',
+};
+const second = { ...first, returnId: '2' };
+const order = {
+  day: '2026-10-30', scheme: 'fbs', status: 'delivering', rawPosting: 'box', products: [{ sku: 111, quantity: 3 }],
+};
+const evidence: OzonCaseProof = {
+  today, receiptsFrom: '2026-10-01', accrualsFrom: '2026-10-01', fresh: true, conflict: false,
+  order, sale: { ...sale, qty: 1, refunds: 0 }, receipts: [first, second], postings: [],
+};
+const result = assessOzonCase(first, evidence);
+assert.equal(result.reason, 'non-buyout');
+const backfill = { ...evidence, sale: { ...evidence.sale!, refunds: 1 }, receipts: [first] };
+assert.equal(fullyPurchased(first, backfill), false);
+assert.equal(fullyPurchased(first, { ...backfill, order: undefined }), false);
+assert.equal(fullyPurchased(first, { ...backfill, sale: { ...backfill.sale, qty: 3 } }), true);
+assert.deepEqual([result.ordered, result.sold, result.received], [3, 1, 2]);
+assert.equal(assessOzonCase(second, evidence).reason, 'non-buyout');
+for (const change of [
+  { fresh: false }, { conflict: true }, { receiptsFrom: '2026-11-01' }, { accrualsFrom: '2026-11-01' },
+  { order: undefined }, { order: { ...order, scheme: 'fbo' } }, { order: { ...order, rawPosting: 'other' } },
+  { order: { ...order, products: [{ sku: 111, quantity: '3.0' }] } },
+  { order: { ...order, products: [...order.products, ...order.products] } },
+  { sale: undefined }, { sale: { ...evidence.sale!, invalid: true } }, { sale: { ...evidence.sale!, refunds: 1 } },
+  { sale: { ...evidence.sale!, reversed: 1 } }, { sale: { ...evidence.sale!, day: '2026-11-19' } },
+  { postings: [{ qty: 2, day: sale.day, returnId: '' }] },
+  { postings: [{ qty: 1, day: first.day, returnId: '7' }] },
+  { receipts: [first] }, { receipts: [first, first] }, { receipts: [first, { ...second, status: 'WaitingShipment' }] },
+  { receipts: [first, { ...second, sku: '222' }] }, { receipts: [first, { ...second, type: 'ClientReturn' }] },
+]) assert.notEqual(assessOzonCase(first, { ...evidence, ...change }).reason, 'non-buyout');
+const cancellation = { ...first, type: 'Cancellation', status: 'Utilized' };
+const noSale = { ...evidence, sale: undefined, order: undefined, receipts: [cancellation] };
+assert.equal(assessOzonCase(cancellation, noSale).reason, 'utilized');
+assert.equal(assessOzonCase(cancellation, noSale).sold, null);
+assert.equal(assessOzonCase(cancellation, { ...noSale, stocked: true }).reason, 'loss');
+assert.equal(assessOzonCase(cancellation, {
+  ...noSale, order: { ...order, products: [{ sku: 111, quantity: 1 }] },
+  receipts: [cancellation, { ...cancellation, returnId: '22' }],
+}).reason, 'check');
+for (const change of [
+  { fresh: false }, { sale: evidence.sale }, { receipts: [cancellation, second] },
+  { postings: [{ qty: 1, day: sale.day, returnId: '' }] }, { conflict: true },
+]) assert.notEqual(assessOzonCase(cancellation, { ...noSale, ...change }).reason, 'utilized');
+const lost = { ...cancellation, status: 'PotentiallyLost' };
+assert.equal(assessOzonCase(lost, { ...noSale, receipts: [lost] }).reason, 'lost');
+const waiting = { ...second, type: 'FullReturn', status: 'WaitingShipment' };
+const missingUnit = assessOzonCase(waiting, {
+  ...noSale, order: { ...order, products: [{ sku: '111', quantity: '2' }] }, receipts: [first, waiting],
+});
+assert.equal(missingUnit.reason, 'waiting');
+assert.deepEqual([missingUnit.ordered, missingUnit.sold, missingUnit.received, missingUnit.firstReceivedDay], [2, 0, 1, first.day]);
 
 async function receipts() {
   const range = { from: '2026-11-01', through: '2026-11-28' };

@@ -209,6 +209,9 @@ main() {
   check_health || fail "health, version or database"
   check_journal || fail "migration count, latest timestamp/hash or database query"
   for name in app awake; do check_service "$name" active || fail "$name inactive"; done
+  if [ -f "$(of_launchd_plist site-stock)" ]; then
+    check_service site-stock timer || fail "site-stock unloaded or last exit not zero"
+  fi
   for name in ozon-sync backup; do check_service "$name" timer || fail "$name unloaded or last exit not zero"; done
   check_sync_date
   if [ "$(of_db_mode)" = brew ]; then

@@ -463,3 +463,9 @@
 - Перенос строки в поисковой фразе бывает внутри поля в кавычках. Сначала выделяем целые записи CSV, затем приводим разделители запроса к пробелам. Суммы и корректировки с переносами отвергаем. После ошибки формирования исключаем этот UUID из повторного использования. Тесты `ozon-perf-client` и `analytics-perf-sync`.
 - Срок временной выгрузки и история каталога независимы. Храним только полные товарные выгрузки без отзывов. При повреждении прошлой версии показываем предупреждение. Меняем дату несколько раз и проверяем, что есть только один блок замечаний. Тесты `ozon-export-history`.
 - Проверяем ключ у площадки, затем повторно сверяем полномочия и ревизию с блокировкой записи. Ключ чтения WB отделён от переноса карточек. Тесты `market-read` и `check-market-read-db`.
+
+## 2026-12-21 · FBS evidence and read-only storefront availability
+
+- A refunded sale and an unsold unit can coexist on first import. Before posting, prove the full purchase against the original FBS posting. Preserve initial and latest assessments. Recheck disappearing terminal events and flag potential losses after opening. Covered by `stock-ozon` and `check-stock-cases-db`.
+- A valid snapshot may contain an expired observation. Check both time bounds. Keep Pause independent from comparison and discard in-flight responses after revision changes. Covered by `site-stock` and `check-site-stock-db`.
+- Isolate website credentials at the source, check the local service owner before sending its bearer and project the approved storefront only. Exercise the SSH forced command and data contract independently. See `test_site_export.py` and `docs/RESTOREMIND_STOCK.md`.

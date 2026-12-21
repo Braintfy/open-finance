@@ -8,6 +8,7 @@ import { OzonSyncDialog } from '@/components/marketplaces/ozon-sync-dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { StockDocumentDetails } from './stock-document-details';
+import { OzonCaseDetails } from './ozon-case';
 import { warehouseCostsHref, warehouseOzonHref } from '@/lib/stock/cost-window';
 import { emitStockChanged, useStockChangedListener } from '@/lib/blocks/use-stock-changed';
 import type { StockActivity, StockActivityRow, StockReason } from '@/lib/stock/ozon-sync';
@@ -45,16 +46,16 @@ const visual: Record<string, string> = {
   ReturnedToOzon: 'Поступило на Ozon', Utilized: 'Утилизировано', PotentiallyLost: 'Возможна утеря',
   MoneyReturned: 'Возвращены деньги',
 };
-type Tab = 'review' | 'pending' | 'journal';
+type Tab = 'review' | 'automatic' | 'pending' | 'journal';
 type Response = { canEdit: boolean; data: StockActivity | null; shops: { id: string; name: string }[] };
 const dateTime = new Intl.DateTimeFormat('ru', { timeZone: 'Europe/Moscow', dateStyle: 'short', timeStyle: 'short' });
 const number = new Intl.NumberFormat('ru');
 
-export function StockOzonPanel({ openStock, shop }: { openStock: () => void; shop: string }) {
+export function StockOzonPanel({ openStock, shop, cases }: { openStock: () => void; shop: string; cases?: boolean }) {
   const [accountId, setAccountId] = useState(shop);
   const [tab, setTab] = useState<Tab>('review');
   const [query, setQuery] = useState('');
-  const [kind, setKind] = useState('all');
+  const [kind, setKind] = useState(cases ? 'cases' : 'all');
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
   useEffect(() => {
@@ -81,6 +82,7 @@ export function StockOzonPanel({ openStock, shop }: { openStock: () => void; sho
   const n = data.counters;
   const views = [
     { id: 'review', name: 'На проверку', count: data.reviewCount },
+    { id: 'automatic', name: 'Разобрано автоматически', count: data.automaticCount },
     { id: 'pending', name: 'К проведению', count: data.pendingCount },
     { id: 'journal', name: 'Проведено', count: data.documentCount },
   ] as const;
@@ -162,14 +164,22 @@ export function StockOzonPanel({ openStock, shop }: { openStock: () => void; sho
           </button>)}
         </div>
         <div className="flex min-w-0 flex-wrap gap-2">
-          <select className={fieldClass} aria-label="Тип операции" value={kind} onChange={(e) => { setKind(e.target.value); setPage(1); }}>
+          {tab !== 'automatic' && <select className={fieldClass + ' max-w-full'} aria-label="Тип операции" value={kind} onChange={(e) => { setKind(e.target.value); setPage(1); }}>
             <option value="all">Все операции</option><option value="sale">Продажи</option><option value="return">Возвраты</option>
-          </select>
+            {tab === 'review' && <option value="cases">Спорные возвраты ({number.format(data.caseCount)})</option>}
+          </select>}
           <label className="relative min-w-36 flex-1"><Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
             <Input aria-label="Поиск по операциям" className="min-w-0 pl-8" type="search" placeholder="Отправление или SKU" value={query} maxLength={100} onChange={(e) => { setQuery(e.target.value); setPage(1); }} />
           </label>
         </div>
       </div>
+      {(tab === 'automatic' || (tab === 'review' && data.caseCount > 0)) && <p className="border-b bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground">
+        <strong className="font-medium text-foreground">{tab === 'automatic'
+          ? 'Разобрано без изменения остатков.'
+          : 'Спорные возвраты FBS · ' + number.format(data.caseCount) + '.'}</strong>{' '}
+        Сверяем количество по отправлению и SKU. У нескольких возвратов одного товара итог общий.
+        Ранее выявленные случаи видны до 400 дней.
+      </p>}
       {waiting && <p role="status" className="p-3 text-sm text-muted-foreground">Обновляем журнал…</p>}
       {!waiting && data.pages > 1 && <div className="flex flex-wrap items-center justify-between gap-2 border-b p-3 text-sm">
         <span>Найдено {number.format(data.found)} · Страница {data.page} из {data.pages}</span>
@@ -182,16 +192,22 @@ export function StockOzonPanel({ openStock, shop }: { openStock: () => void; sho
         <CheckCircle2 className="size-4" />{search || kind !== 'all' ? 'Совпадений нет' : tab === 'review' ? 'Сейчас нет вопросов для проверки' : 'Операций пока нет'}
       </div>}
       {!waiting && rows.map((r, index) => <article key={[r.posting, r.sku, r.returnId, index].join(':')}
-        className="grid min-w-0 gap-2 border-b p-3 text-sm last:border-0 lg:grid-cols-[1fr_1.35fr_1.3fr_auto] lg:items-center lg:gap-4">
+        className="grid min-w-0 gap-2 border-b p-3 text-sm last:border-0 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)_minmax(0,1.7fr)_auto] lg:items-center lg:gap-4">
         <div className="min-w-0">
           <div className="font-medium">{r.reason === 'no-opening' ? 'Продажи по SKU' : r.kind === 'sale' ? 'Продажа' : 'Возврат'} · {number.format(r.qty)} шт.</div>
           <div className="break-all text-xs text-muted-foreground">{r.reason === 'no-opening' ? 'С ' + dayText(r.day) : dayText(r.day) + ' · ' + r.posting}</div>
         </div>
         <div className="min-w-0"><p className="line-clamp-2 break-words">{r.name || r.offer || 'Карточка Ozon'}</p>
-          <p className="text-xs text-muted-foreground">SKU {r.sku}{r.returnId && ' · Возврат ' + r.returnId}</p></div>
+          <p className="break-words text-xs text-muted-foreground">SKU {r.sku}{r.returnId && ' · Возврат ' + r.returnId}</p></div>
         <div className="flex min-w-0 items-start gap-1.5">
           {tab === 'review' && <CircleAlert className={'mt-0.5 size-4 shrink-0 ' + warning} />}
-          <div>{reasons[r.reason]}{r.status && <div className="text-xs text-muted-foreground">{visual[r.status] ?? r.status}</div>}</div>
+          {tab === 'automatic' && <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-emerald-700 dark:text-emerald-300" />}
+          <div className="min-w-0 break-words">
+            {r.assessment ? <OzonCaseDetails assessment={r.assessment} fallback={reasons[r.reason]} /> : reasons[r.reason]}
+            {r.status && (!r.assessment || ['check', 'incomplete'].includes(r.assessment.latest.reason)) &&
+              <div className="mt-1 text-xs text-muted-foreground">{r.status.startsWith('Unverified')
+                ? 'Статус не подтверждён' : visual[r.status] ?? r.status}</div>}
+          </div>
         </div>
         {r.docId ? <Button size="sm" variant="outline" onClick={() => setActiveDoc(r)}><FileText />Документ</Button> :
           <Link className="text-xs font-medium text-primary hover:underline" href={warehouseCostsHref({ accountId: data.accountId }, undefined, r.sku)}>Карточка товара</Link>}

@@ -141,6 +141,13 @@
       "when": 1797793535398,
       "tag": "0019_warehouse_ozon",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1797861713457,
+      "tag": "0020_stock_site_review",
+      "breakpoints": true
     }
   ]
 }
