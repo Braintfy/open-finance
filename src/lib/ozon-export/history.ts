@@ -44,6 +44,17 @@ export class CardReader {
     return pending;
   }
 
+  // A download must use this exact snapshot, never the comparison union or the live Seller API.
+  async catalogue(scope: Scope, id: string) {
+    const source = await this.store.open(scope, id);
+    try {
+      const { data } = await this.index(scope, source);
+      return { data, capturedAt: source.job.startedAt };
+    } finally {
+      await source.file.close();
+    }
+  }
+
   async query(scope: Scope, input: VersionRequest) {
     if (input.ozonId !== scope.ozonId) throw noVersion();
     const list = await this.store.list(scope);
@@ -65,7 +76,7 @@ export class CardReader {
         try {
           previous = await read(previousId);
         } catch (error) {
-          if (!(error instanceof ExportIssue) || ![404, 422].includes(error.status)) throw error;
+          if (!(error instanceof ExportIssue) || ![404, 413, 422].includes(error.status)) throw error;
           comparisonWarning = 'Предыдущую версию не удалось прочитать. Показываем выбранную без сравнения.';
         }
       }

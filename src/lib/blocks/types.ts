@@ -39,6 +39,13 @@ export type BlockRef = {
   label?: string;
 };
 
+// Shared by the dependency picker contract and the layout API.
+export const MAX_BLOCK_SOURCES = 32;
+export const MAX_BLOCK_FORMULA = 8000;
+export const BLOCK_AGGREGATIONS = [
+  'sum', 'avg', 'min', 'max', 'count', 'median', 'variance', 'first', 'last', 'formula', 'ai',
+] as const;
+
 /**
  * Зависимости блока. Используется computed-блоками (sum / formula / aggregation).
  * Реактивный пересчёт: при изменении любого источника блок пересчитывается.
@@ -56,21 +63,9 @@ export type BlockDependencies = {
    * - 'variance' — дисперсия (variance)
    * - 'first' / 'last' — первый/последний не-null источник в порядке dependencies.sources
    * - 'formula' — простое арифметическое выражение над `a, b, c, ...` (см. `formulaExpression`)
-   * - 'formula' — произвольная формула (см. config.formula, синтаксис @block.field)
    * - 'ai' — AI-агент собирает/вычисляет данные (см. config.aiPrompt)
    */
-  aggregation:
-    | 'sum'
-    | 'avg'
-    | 'min'
-    | 'max'
-    | 'count'
-    | 'median'
-    | 'variance'
-    | 'first'
-    | 'last'
-    | 'formula'
-    | 'ai';
+  aggregation: (typeof BLOCK_AGGREGATIONS)[number];
   /**
    * Выражение для `aggregation: 'formula'`. Переменные — латинские буквы (a, b, c, …)
    * соответствуют `sources[0]`, `sources[1]` и т.д. Поддерживает `+ - * / ( ) %`

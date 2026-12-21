@@ -64,7 +64,7 @@ function positive(value: unknown): number | null {
   return n > 0 && n <= Number.MAX_SAFE_INTEGER ? n : null;
 }
 
-function measurements(source: OzonRow, info: OzonRow, warnings: string[]) {
+export function measurements(source: OzonRow, info: OzonRow, warnings: string[]) {
   const distance = (key: 'depth' | 'width' | 'height') => {
     const origin = positive(source[key]) ? source : info;
     const size = positive(origin[key]);

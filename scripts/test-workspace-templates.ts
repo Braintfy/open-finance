@@ -23,6 +23,8 @@ import {
   type ActiveWorkspaceScope,
 } from '../src/lib/workspaces/scope';
 
+import { requestedLayoutScope } from '../src/lib/blocks/layout-input';
+
 let passed = 0;
 let failed = 0;
 
@@ -164,5 +166,40 @@ ok('валидный uuid', isUuid('3f2504e0-4f89-11d3-9a0c-0305e82c3301'));
 ok('мусор отклоняется', !isUuid("'; DROP TABLE workspaces;--"));
 ok('пустая строка отклоняется', !isUuid(''));
 
-console.log(`\n${failed === 0 ? '✅' : '❌'} passed: ${passed}, failed: ${failed}\n`);
-process.exit(failed === 0 ? 0 : 1);
+async function testLayoutTarget() {
+  const scope = {
+    activeId: 'aaaaaaaa-1111-4111-8111-111111111111',
+    defaultId: 'bbbbbbbb-2222-4222-8222-222222222222',
+    activeTemplate: 'blank',
+    defaultTemplate: 'seller-ozon',
+  };
+  const previous = 'cccccccc-3333-4333-8333-333333333333';
+  const deleted = 'dddddddd-4444-4444-8444-444444444444';
+  const resolve = (pageKey: string, query: string) =>
+    requestedLayoutScope(scope, pageKey, new URLSearchParams(query), async (id) => {
+      if (id === previous) return { id, template: 'blank' };
+      if (id === scope.defaultId) return { id, template: scope.defaultTemplate };
+      return null;
+    });
+  ok('без id используется текущий кабинет', (await resolve('dashboard', ''))?.workspaceId === scope.activeId);
+  ok('отложенное сохранение остаётся в исходном кабинете',
+    (await resolve('dashboard', 'workspaceId=' + previous))?.workspaceId === previous);
+  ok('явный default сохраняет legacy', (await resolve('dashboard', 'workspaceId=' + scope.defaultId))?.includeLegacy === true);
+  for (const query of ['workspaceId=', 'workspaceId=invalid', 'workspaceId=' + deleted,
+    'workspaceId=' + scope.activeId + '&workspaceId=' + previous]) {
+    ok('неверный или удалённый кабинет отклоняется', (await resolve('dashboard', query)) === null);
+  }
+  for (const key of ['nav', 'board-42']) {
+    ok('общая страница находится в default', (await resolve(key, ''))?.workspaceId === scope.defaultId);
+    ok('явный default принимается', (await resolve(key, 'workspaceId=' + scope.defaultId))?.workspaceId === scope.defaultId);
+    ok('неявный перенос в default запрещён', (await resolve(key, 'workspaceId=' + scope.activeId)) === null);
+  }
+}
+
+testLayoutTarget().then(() => {
+  console.log(`\n${failed === 0 ? '✅' : '❌'} passed: ${passed}, failed: ${failed}\n`);
+  process.exitCode = failed === 0 ? 0 : 1;
+}).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

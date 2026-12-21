@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { emitStockChanged } from '@/lib/blocks/use-stock-changed';
-import type { SiteCommand, SitePage, SiteStatus } from '@/lib/store-inventory/contract';
+import type { CatalogRefresh, SiteCommand, SitePage, SiteStatus } from '@/lib/store-inventory/contract';
 import { stockFetch } from './stock-api';
 import { useWarehouseData } from './warehouse-ui';
 
@@ -91,7 +91,7 @@ export function useSiteEdit() {
   const lock = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  async function submit(body: SiteCommand, onSaved: (data: SiteStatus) => void) {
+  async function submit(body: SiteCommand | CatalogRefresh, onSaved: (data: SiteStatus) => void) {
     if (lock.current) return;
     lock.current = true;
     setBusy(true);

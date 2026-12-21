@@ -5,7 +5,7 @@ import { rateLimit, rateLimitResponse } from '@/lib/rate-limit';
 import { requireStockWrite } from '@/lib/stock/access';
 import { stockErrorResponse } from '@/lib/stock/http';
 import type { StockCtx } from '@/lib/stock/queries';
-import { editSite, readSite } from '@/lib/store-inventory/queries';
+import { editSite, readSite, refreshStorefront } from '@/lib/store-inventory/queries';
 import { siteCommand, siteQuery } from '@/lib/store-inventory/request';
 
 const ok = (data: unknown) => NextResponse.json({ ok: true, data }, { headers: { 'Cache-Control': 'private, no-store' } });
@@ -30,6 +30,14 @@ export async function POST(req: Request) {
     if (!t.ok) return t.response;
     const gate = await allow(t.ctx, 'edit');
     if (!gate.ok) return rateLimitResponse(gate);
-    return ok(await editSite(t.ctx, await siteCommand(req)));
+    const cmd = await siteCommand(req);
+    if (cmd.action === 'catalog') {
+      const external = await rateLimit({
+        key: ['stock:storefront', t.ctx.tenantId, t.ctx.userId].join(':'), windowSec: 60, limit: 3,
+      });
+      if (!external.ok) return rateLimitResponse(external);
+      return ok(await refreshStorefront(t.ctx, cmd));
+    }
+    return ok(await editSite(t.ctx, cmd));
   } catch (error) { return stockErrorResponse('sites', error); }
 }

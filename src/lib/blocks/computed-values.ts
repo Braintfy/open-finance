@@ -1,10 +1,41 @@
 // PURPOSE: Calculate the same linked aggregates in computed.sum and the server's Ozon source graph.
-import type { BlockDependencies, BlockRef } from './types';
+import type { BlockDependencies, BlockInstance, BlockRef } from './types';
 import { evalFormulaVars } from './custom-data-formulas';
 import { formulaMoney, moneyReference } from './source-values';
 
+export function computedFormat(value: unknown): 'int' | 'rub' | 'percent' | 'auto' {
+  switch (value) {
+    case 'int': case 'number': return 'int';
+    case 'rub': case 'rubles': case 'money': return 'rub';
+    case 'percent': return 'percent';
+    default: return 'auto';
+  }
+}
+
 export function sourcePage(page: string | undefined, current?: string | null) {
   return page === 'current' || page === current || page === '__virtual' ? undefined : page;
+}
+
+// Older layouts store the authoritative expression on dependencies. The settings form
+// reads and edits config.expression, so preserve that precedence when editing those layouts.
+export function blockSettingsConfig({ type, config = {}, dependencies }: BlockInstance) {
+  if (type !== 'computed.sum') {
+    return { config, patch: (next: Record<string, unknown>) => ({ config: next }) };
+  }
+  const expression = dependencies?.formulaExpression;
+  return {
+    config: expression === undefined ? config : { ...config, expression },
+    patch(next: Record<string, unknown>): Partial<BlockInstance> {
+      const patch: Partial<BlockInstance> = { config: { ...config, ...next } };
+      if (dependencies && expression !== undefined && Object.hasOwn(next, 'expression')) {
+        patch.dependencies = {
+          ...dependencies,
+          formulaExpression: typeof next.expression === 'string' ? next.expression : undefined,
+        };
+      }
+      return patch;
+    },
+  };
 }
 
 export function dependencyName(ref: BlockRef) {

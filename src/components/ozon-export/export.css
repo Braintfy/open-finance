@@ -1,4 +1,4 @@
-/* PURPOSE: Container-based layout for the Ozon site archive inside the transfer workspace. */
+/* PURPOSE: Container-based layout for server catalog imports, version exports and website archives. */
 .oe-page {
   container-name: ozon-export;
   container-type: inline-size;
@@ -75,7 +75,7 @@
   gap: 12px;
   min-width: 0;
 }
-.oe-options fieldset:not(:first-child),
+.oe-options fieldset + fieldset,
 .oe-options footer {
   border-top: 1px solid var(--ot-line);
   padding-top: 20px;
@@ -330,14 +330,52 @@
   border-radius: 4px;
   padding: 1px 3px;
 }
+.oe-import {
+  flex-shrink: 0;
+}
+.oe-panel > header > div:first-child {
+  flex: 1 1 380px;
+}
 .oe-version {
   display: grid;
   grid-template-columns: minmax(255px, 320px) 1fr auto;
   gap: 12px 22px;
   align-items: center;
 }
-.oe-version > :not(label) {
-  align-self: end;
+.oe-version select.ot-input,
+.oe-file-options select.ot-input {
+  padding-right: 32px;
+}
+.oe-destination {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 14px;
+  border-radius: 12px;
+  background: hsl(var(--muted) / 0.48);
+  border: 1px solid var(--ot-line);
+}
+.oe-file-options {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(170px, auto);
+  gap: 12px;
+  align-items: end;
+}
+.oe-file-options label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.oe-file-options select {
+  width: 100%;
+  font-weight: 400;
+  text-overflow: ellipsis;
+}
+.oe-archived {
+  color: var(--ot-warn);
+  font-weight: 600;
 }
 .oe-comparison,
 .oe-change {
@@ -374,17 +412,32 @@
   border: 1px solid var(--ot-line);
   border-radius: 10px;
 }
+.oe-pick {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+}
+.oe-pick + .oe-pick {
+  border-top: 1px solid var(--ot-line);
+}
+.oe-pick:has(:checked) {
+  background: var(--ot-soft);
+}
+.oe-tick {
+  cursor: pointer;
+  display: grid;
+  place-content: center;
+}
+.oe-tick .ot-tick {
+  color: #52711a;
+}
 .oe-card-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(160px, 30%) auto;
   align-items: center;
   width: 100%;
-  padding: 12px;
+  padding: 12px 12px 12px 0;
   gap: 12px;
   text-align: left;
-}
-.oe-card-row + .oe-card-row {
-  border-top: 1px solid var(--ot-line);
 }
 .oe-card-row:hover,
 .oe-card-row:focus-visible {
@@ -482,6 +535,14 @@
     grid-column: 1 / -1;
   }
 }
+@container ozon-export (max-width:740px) {
+  .oe-file-options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .oe-file-options button {
+    grid-column: 1 / -1;
+  }
+}
 @container ozon-export (max-width:620px) {
   .oe-card-row {
     grid-template-columns: minmax(0, 1fr) auto;
@@ -493,6 +554,7 @@
   }
 }
 @container ozon-export (max-width:490px) {
+  .oe-import,
   .oe-store,
   .oe-store select.ot-input {
     width: 100%;
@@ -519,6 +581,10 @@
   .oe-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .oe-destination {
+    padding: 12px;
+  }
+  .oe-file-options,
   .oe-version {
     grid-template-columns: minmax(0, 1fr);
   }

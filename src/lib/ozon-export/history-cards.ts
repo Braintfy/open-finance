@@ -23,9 +23,10 @@ const schema = z.object({
   defaultAttributeIds: words.optional(), dimensions: z.record(z.string(), z.string().nullable()).optional(),
   photos: gallery, videos: gallery,
 });
-type Product = z.infer<typeof schema>;
+// Server-only projection of site/products.json. Do not export original vendor envelopes or media URLs.
+export type Product = z.infer<typeof schema>;
 type Card = {
-  header: CardHeader; detail: CardDetail; original?: Entry; stamps: Record<string, string>; search: string;
+  product: Product; header: CardHeader; detail: CardDetail; original?: Entry; stamps: Record<string, string>; search: string;
 };
 export type Catalogue = {
   cards: Map<string, Card>; media: Entry[]; weight: number;
@@ -66,7 +67,7 @@ function createCard(p: Product, zip: Map<string, Entry>, out: Catalogue, base: s
     'Статус': [archived, !!p.discounted],
   };
   return {
-    header, search: [productId, offerId, name, ...skus].join('\n').toLocaleLowerCase('ru'),
+    product: p, header, search: [productId, offerId, name, ...skus].join('\n').toLocaleLowerCase('ru'),
     original: zip.get('private/products/' + productId + '.json'),
     detail: {
       ...header, description, photos: photos.urls, videos: videos.urls, warnings, barcodes, categoryPath, oldPrice: p.oldPrice ?? null,
@@ -84,12 +85,18 @@ export async function readCatalogue(file: FileHandle, job: ExportJob, ozonId: st
     options: z.object({ scope: z.literal('products'), photos: z.literal(true), videos: z.literal(true), raw: z.literal(true) }),
   }).safeParse(await jsonEntry(file, zip.get('manifest.json'), mib));
   ensureArchive(meta.success && meta.data.products.length > 0);
+  const tooLarge = () => new ExportIssue(
+    'Для этой версии доступен только ZIP. Для просмотра и выгрузки по частям поддерживается до 25 000 карточек и 48 МБ данных о товарах.', 413,
+  );
+  if (job.counts.products > 25_000) throw tooLarge();
   const out: Catalogue = { media: [], cards: new Map(), weight: 0 };
   const base = '/api/ozon-export/history?' + new URLSearchParams({ ozonId, id: job.id });
   for (const [i, part] of meta.data.products.entries()) {
     ensureArchive(part === (i ? 'products-' + (i + 1) + '.json' : 'products.json'));
     const entry = zip.get('site/' + part);
-    ensureArchive(entry && (out.weight += entry.size) <= 48 * mib);
+    ensureArchive(entry);
+    out.weight += entry.size;
+    if (entry.size > 16 * mib || out.weight > 48 * mib) throw tooLarge();
     const items = z.array(schema).max(250).safeParse(await jsonEntry(file, entry, 16 * mib));
     ensureArchive(items.success);
     for (const row of items.data) {

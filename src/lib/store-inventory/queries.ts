@@ -1,15 +1,21 @@
 // PURPOSE: Tenant-scoped site stock reads and explicit owner mappings. No stock journal or remote writes.
 import { createHash, randomUUID } from 'node:crypto';
 import { and, eq, sql } from 'drizzle-orm';
+import { env } from '@/lib/env';
 import { db } from '@/lib/db/client';
 import { stockSiteSources as sources, stockSiteLinks as links } from '@/lib/db/schema/stock-sites';
+import { marketplaceAccounts } from '@/lib/db/schema/marketplaces';
 import { memberships } from '@/lib/db/schema/users';
 import { analyticsAccountIds } from '@/lib/marketplaces/ozon/analytics-scope';
 import { moscowDateString } from '@/lib/marketplaces/ozon/sync/perf-period';
 import { loadCostCatalog } from '@/lib/stock/cost-catalog';
 import { StockError } from '@/lib/stock/errors';
 import type { StockCtx } from '@/lib/stock/queries';
-import type { SiteCommand, SiteItems, SitePage, SiteStatus, SiteTarget } from './contract';
+import { cardReader } from '@/lib/ozon-export/history';
+import { compareSite } from './comparison';
+import { fetchListings } from './storefront';
+import { readStorefront, saveStorefront } from './storefront-cache';
+import type { CatalogRefresh, SiteCommand, SiteItems, SitePage, SiteStatus, SiteTarget } from './contract';
 import { counts, identity, manualTarget, pageOf, rowsFor, type Fbs } from './model';
 import { siteTenant } from './pin';
 import type { SiteQuery } from './request';
@@ -59,9 +65,11 @@ async function loadRows(tx: Tx, tenantId: string, source: Source) {
   const feed = parseFeed(source.snapshot);
   const bindings = await tx.select().from(links).where(linksWhere(tenantId, source.id)).limit(maxLinks + 1);
   const stocks = await tx.execute<Fbs>(sql`
-    SELECT account_id AS account, sku, offer_id AS offer, warehouse_id::text AS warehouse
+    SELECT account_id AS account, sku, offer_id AS offer, warehouse_id::text AS warehouse,
+      free_to_sell_amount AS free, (extract(epoch FROM fetched_at::timestamptz) * 1000)::bigint::text AS fetched
     FROM ozon_warehouse_stocks
     WHERE tenant_id=${tenantId} AND source='FBS' AND warehouse_id IS NOT NULL AND offer_id IS NOT NULL
+      AND (nullif(raw->>'offer_id', '') IS NULL OR raw->>'offer_id' = offer_id)
       AND account_id IN (${analyticsAccountIds(tenantId, null)})
     LIMIT 100001
   `);
@@ -70,8 +78,9 @@ async function loadRows(tx: Tx, tenantId: string, source: Source) {
   }
   const catalog = await loadCostCatalog(tenantId, tx);
   const now = Date.now();
-  const rows = rowsFor(feed.pools, bindings, catalog, stocks, moscowDateString(new Date(now)), now);
-  return { bindings, feed, rows, catalog };
+  const day = moscowDateString(new Date(now));
+  const rows = rowsFor(feed.pools, bindings, catalog, stocks, day, now);
+  return { bindings, feed, rows, catalog, day };
 }
 
 async function searchItems(tx: Tx, tenantId: string, q: string): Promise<SiteItems> {
@@ -86,9 +95,22 @@ async function searchItems(tx: Tx, tenantId: string, q: string): Promise<SiteIte
   return { items, more: false };
 }
 
+// Same per-manager, per-account history scope as /api/ozon-export. Never guess a shop across accounts.
+async function latestCards({ userId, tenantId }: StockCtx) {
+  const [account, another] = await db.select({ ozonId: marketplaceAccounts.id, clientId: marketplaceAccounts.clientId })
+    .from(marketplaceAccounts).where(and(eq(marketplaceAccounts.tenantId, tenantId),
+      sql`${marketplaceAccounts.id} IN (${analyticsAccountIds(tenantId, null)})`)).limit(2);
+  if (!account || another) return null;
+  const actor = { userId, tenantId, ...account };
+  const versions = await cardReader.query(actor, { ozonId: account.ozonId, action: 'versions' });
+  if (!('versions' in versions) || !versions.versions.length) return null;
+  const { data, capturedAt } = await cardReader.catalogue(actor, versions.versions[0].id);
+  return { versionAt: capturedAt, products: Array.from(data.cards.values(), c => c.product) };
+}
+
 export async function readSite(ctx: StockCtx, view: SiteQuery): Promise<SitePage | SiteStatus | SiteItems> {
   const configured = await siteTenant() === ctx.tenantId;
-  return db.transaction(async tx => {
+  const result = await db.transaction(async tx => {
     const canEdit = await permission(tx, ctx, false);
     const [source] = await tx.select().from(sources).where(sourceWhere(ctx.tenantId));
     if (view.view === 'items') {
@@ -97,9 +119,42 @@ export async function readSite(ctx: StockCtx, view: SiteQuery): Promise<SitePage
     }
     const status = present(ctx, canEdit, configured, source);
     if (view.view === 'status') return status;
-    const rows = source?.snapshot ? (await loadRows(tx, ctx.tenantId, source)).rows : [];
-    return { status, counts: counts(rows), ...pageOf(rows, view) };
+    const detail = source?.snapshot ? await loadRows(tx, ctx.tenantId, source) : null;
+    return { status, detail, view };
   }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
+  if (!('detail' in result)) return result;
+  const { status, detail } = result;
+  const rows = detail?.rows ?? [];
+  let review;
+  // Local reads only, after the DB transaction. Missing files never prevent opening the inventory.
+  if (detail && status.enabled && status.canEdit) {
+    const [listings, cards] = await Promise.all([readStorefront(ctx.tenantId), latestCards(ctx).catch(() => null)]);
+    review = compareSite(rows, detail.catalog, detail.day, listings, cards);
+  }
+  return { status, review, counts: counts(rows), ...pageOf(rows, result.view) };
+}
+
+export async function refreshStorefront(ctx: StockCtx, cmd: CatalogRefresh): Promise<SiteStatus> {
+  const { tenantId } = ctx;
+  if (cmd.scope !== scope(ctx) || await siteTenant() !== tenantId) throw denied();
+  const verify = async (tx: Tx) => {
+    await permission(tx, ctx, true);
+    const [source] = await tx.select().from(sources).where(sourceWhere(tenantId)).for('update');
+    if (!source?.enabled || cmd.revision !== source.revision) throw conflict();
+    return source;
+  };
+  await db.transaction(verify);
+  const started = new Date();
+  const listings = await fetchListings(env.RESTOREMIND_CATALOG_URL).catch(() => {
+    throw new StockError('wrong_status', 'Не удалось прочитать каталог Restoremind. Сохранена прошлая сверка.');
+  });
+  return db.transaction(async tx => {
+    const current = await verify(tx);
+    const previous = await readStorefront(tenantId);
+    if (previous && Date.parse(previous.checkedAt) >= started.getTime()) return present(ctx, true, true, current);
+    await saveStorefront(tenantId, listings, started);
+    return present(ctx, true, true, current);
+  });
 }
 
 export async function editSite(ctx: StockCtx, cmd: SiteCommand): Promise<SiteStatus> {

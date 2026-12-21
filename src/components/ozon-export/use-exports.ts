@@ -1,5 +1,6 @@
 // PURPOSE: Poll one selected store while a job runs. Never retry a state-changing command automatically.
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { isCapture } from './use-card-history';
 import type { ExportOptions, ExportResponse, ReviewProbe } from '@/lib/ozon-export/types';
 
 type Action =
@@ -20,7 +21,7 @@ export function useExports(ozonId: string) {
       const controller = new AbortController();
       active.current = { controller, action: command.action };
       if (!background) {
-        setPending(command.action);
+        setPending(command.action === 'start' && isCapture(command) ? 'capture' : command.action);
         setError('');
       }
       const timeout = setTimeout(
@@ -42,6 +43,8 @@ export function useExports(ozonId: string) {
           headers,
           body,
           cache: 'no-store',
+          mode: 'same-origin',
+          redirect: 'error',
           signal: controller.signal,
         });
         const reply = (await response.json().catch(() => null)) as {

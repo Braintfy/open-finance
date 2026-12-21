@@ -2,7 +2,7 @@
 import { z } from 'zod';
 import { limitedJson } from '@/lib/marketplaces/read-probe';
 import { StockError } from '@/lib/stock/errors';
-import type { SiteCommand } from './contract';
+import { SITE_FILTERS, type CatalogRefresh, type SiteCommand } from './contract';
 import { poolId } from './snapshot';
 
 const q = z.string().trim().max(100).refine(t => !/[\x00-\x1f]/.test(t)).default('');
@@ -11,7 +11,7 @@ const query = z.discriminatedUnion('view', [
   z.object({ view: z.literal('items'), q }).strict(),
   z.object({
     view: z.literal('pools'), q,
-    filter: z.enum(['all', 'attention', 'shared', 'linked', 'suggested', 'unlinked']).default('all'),
+    filter: z.enum(SITE_FILTERS).default('all'),
     page: z.string().regex(/^[1-9]\d{0,3}$/).default('1').transform(Number),
   }).strict(),
 ]);
@@ -30,6 +30,7 @@ const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const edit = { scope: digest, revision: z.string().uuid().nullable() };
 const binding = { ...edit, poolId, fingerprint: digest, linkRevision: z.string().uuid().nullable() };
 const command = z.discriminatedUnion('action', [
+  z.object({ ...edit, action: z.literal('catalog') }).strict(),
   z.object({ ...edit, action: z.literal('connect') }).strict(),
   z.object({ ...edit, action: z.literal('pause') }).strict(),
   z.object({ ...binding, action: z.literal('unlink') }).strict(),
@@ -39,7 +40,7 @@ const command = z.discriminatedUnion('action', [
   }).strict(),
 ]);
 
-export async function siteCommand(req: Request): Promise<SiteCommand> {
+export async function siteCommand(req: Request): Promise<SiteCommand | CatalogRefresh> {
   const url = new URL(req.url);
   const origin = req.headers.get('origin');
   const host = req.headers.get('host') || url.host;

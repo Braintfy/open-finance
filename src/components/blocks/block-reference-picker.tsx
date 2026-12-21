@@ -9,7 +9,7 @@ import { Label } from '@/components/ui/label';
 import { useAvailableBlockSources } from '@/lib/blocks/values';
 import { usePagePeriod } from '@/lib/blocks/page-period-context';
 import { sourcePage } from '@/lib/blocks/computed-values';
-import type { BlockRef, BlockDependencies, BlockInstance } from '@/lib/blocks/types';
+import { MAX_BLOCK_SOURCES, type BlockRef, type BlockDependencies, type BlockInstance } from '@/lib/blocks/types';
 import { buildDependencyGraph, wouldCreateCycle, findCyclicBlocks } from '@/lib/blocks/graph';
 import { useMemo, useState } from 'react';
 import { SourceBlockPicker, useAllBlockValues } from './settings/source-block-picker';
@@ -106,11 +106,13 @@ export function BlockReferencePicker({
   }, [available, cyclicBlocks, graph, selfBlockId]);
 
   function addSource(block: SourceBlock, field: SourceField) {
+    if (sources.length >= MAX_BLOCK_SOURCES) return;
     const remote = sourcePage(block.pageKey, pageKey);
     if (!remote && selfBlockId && wouldCreateCycle(graph, selfBlockId, block.blockId)) return;
     const fieldName = field.name;
     if (alreadyAdded.some((s) => s.pageKey === remote && s.blockId === block.blockId && s.field === fieldName)) return;
     const next: BlockDependencies = {
+      ...value,
       sources: [
         ...sources,
         {
@@ -128,11 +130,11 @@ export function BlockReferencePicker({
   }
 
   function removeSource(source: BlockRef) {
-    onChange({ sources: sources.filter((s) => s !== source), aggregation });
+    onChange({ ...value, sources: sources.filter((s) => s !== source), aggregation });
   }
 
   function changeAggregation(agg: BlockDependencies['aggregation']) {
-    onChange({ sources, aggregation: agg });
+    onChange({ ...value, sources, aggregation: agg });
   }
 
   return (
@@ -259,7 +261,9 @@ export function BlockReferencePicker({
         ) : null}
 
         {/* Add source — collapsible SourceBlockPicker */}
-        {pickerOpen ? (
+        {sources.length >= MAX_BLOCK_SOURCES ? (
+          <p className="text-xs text-muted-foreground">Выбрано максимум источников ({MAX_BLOCK_SOURCES}). Чтобы добавить другой, удалите один из списка.</p>
+        ) : pickerOpen ? (
           <div className="overflow-hidden rounded-md border border-border/60">
             <SourceBlockPicker
               excludeBlockIds={excludeIds}

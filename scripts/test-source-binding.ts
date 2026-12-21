@@ -118,6 +118,9 @@ console.log('\n=== Warehouse links, page scope and cashflow amounts ===');
   ok('Bound data sources appear on the map', blockOutgoingRefs(stat, 'dashboard')[0]?.pageKey === 'cashflow');
   ok('Unit tabs use actual page URLs', pageHref('unit-economics-custom-a') === '/app/unit-economics?tab=unit-economics-custom-a');
   ok('Board paths cannot escape the app', pageHref('board-../settings') === '#');
+  ok('Saved catalog follows transfer access in the sidebar and palette',
+    !mainNavigation(false).some(i => i.key === 'ozon-export') &&
+    mainNavigation(true).filter(i => i.href === '/app/marketplaces/transfer/export').length === 1);
   ok('Only accessible transfer links appear', !mainNavigation(false).some((item) => item.key === 'product-transfer') &&
     mainNavigation(true).some((item) => item.key === 'product-transfer'));
   ok('All navigation entries have a page', [...mainNavigation(true), ...ADMIN_NAV].every(({ href }) => existsSync('src/app' + href + '/page.tsx')));

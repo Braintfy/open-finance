@@ -1,4 +1,4 @@
-// PURPOSE: Select what to archive from Ozon, independently from the publishing and stock workflow.
+// PURPOSE: Save Ozon versions first, then prepare files for other platforms or a separate website ZIP.
 'use client';
 
 import { useState } from 'react';
@@ -82,6 +82,7 @@ function Builder({ ozonId }: { ozonId: string }) {
   const [files, setFiles] = useState<File[]>([]);
   const [nonce, setNonce] = useState(0);
   const locked = !!running || !!pending;
+  const starting = pending === 'start' || pending === 'capture';
   const reviews = options.scope !== 'products';
   const fromCsv = reviews && options.source === 'csv';
   const bytes = files.reduce((sum, f) => sum + f.size, 0);
@@ -115,6 +116,16 @@ function Builder({ ozonId }: { ozonId: string }) {
         </a>
       )}
       <section className="ot-panel oe-panel oe-options" aria-label="Настройки архива">
+        <header className="space-y-1">
+          <h2 className="flex items-center gap-2">
+            <FileArchive size={18} />
+            Отдельный ZIP для сайта
+          </h2>
+          <p className="oe-small">
+            Товары, отзывы и медиа для сайта. Можно дополнить выгрузку отчётами CSV из кабинета
+            Ozon.
+          </p>
+        </header>
         <fieldset disabled={locked}>
           <legend>Что выгрузить</legend>
           <div className="oe-choices">
@@ -143,7 +154,7 @@ function Builder({ ozonId }: { ozonId: string }) {
           <p className="oe-small">
             {options.scope === 'products' && options.raw && options.videos && options.photos
               ? 'Полный ZIP с товарами останется в истории карточек.'
-              : 'Для истории нажмите «Обновить карточки» вверху. Так можно сохранить товары отдельно от отзывов, со всеми доступными файлами и исходными данными.'}
+              : 'Этот ZIP доступен в течение суток. Для постоянного хранения карточек нажмите «Импортировать с Ozon» вверху.'}
           </p>
         </fieldset>
         {reviews && (
@@ -266,20 +277,20 @@ function Builder({ ozonId }: { ozonId: string }) {
           )}
         </fieldset>
         {error && (
-          <p role="alert" data-tone="error" className="oe-notes">
+          <p data-tone="error" className="oe-notes">
             {error}
           </p>
         )}
         <footer>
-          <Button className="ot-go" size="lg" onClick={start} disabled={disabled}>
-            {pending === 'start' || running ? (
-              <LoaderCircle className="animate-spin" />
+          <Button className="ot-primary" size="lg" onClick={start} disabled={disabled}>
+            {starting || running ? (
+              <LoaderCircle className="animate-spin motion-reduce:animate-none" />
             ) : (
               <FileArchive />
             )}
             {running
               ? 'Собираем ZIP'
-              : pending === 'start'
+              : starting
                 ? 'Запускаем…'
                 : denied && options.scope === 'all'
                   ? 'Собрать ZIP с товарами'
@@ -310,9 +321,10 @@ export function ExportPage({ accounts }: { accounts: TransferAccount[] }) {
       </Link>
       <header className="oe-head">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Выгрузка Ozon для сайта</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">Импорт и экспорт</h1>
           <p className="ot-text mt-1 text-muted-foreground">
-            Карточки, отзывы и медиа в одном архиве · JSON, CSV и просмотр без интернета
+            Импортируйте каталог Ozon и подготовьте файл для Wildberries, Яндекс Маркета или сайта.
+            Ничего не публикуется.
           </p>
         </div>
         {accounts.length > 0 && (
@@ -341,7 +353,8 @@ export function ExportPage({ accounts }: { accounts: TransferAccount[] }) {
         <section className="ot-panel oe-panel">
           <h2>{accounts.length ? 'Выберите магазин Ozon' : 'Подключите Ozon'}</h2>
           <p className="ot-text">
-            Для выгрузки достаточно магазина Ozon. Подключение Wildberries не требуется.
+            Для импорта и подготовки файлов достаточно магазина Ozon. Подключать другие площадки не
+            нужно.
           </p>
           <div>
             <Button asChild className="ot-primary">

@@ -4,13 +4,16 @@ title: Ozon to Wildberries transfer
 read_when: Changing or checking catalog transfer, permits or FBS stock
 owns: []
 sources: ["docs/PRODUCT_TRANSFER.md","src/app/api/product-transfer/route.ts","src/lib/product-transfer/planner.ts","src/lib/product-transfer/service.ts","src/lib/product-transfer/workflow.ts","src/components/product-transfer/transfer-page.tsx","src/lib/db/schema/product-transfers.ts"]
-updated: 2026-12-20
+updated: 2026-12-21
 ---
 <!-- // PURPOSE: Validate the transfer preview and exercise writes only with isolated fixtures. -->
 
 # Ozon to WB transfer
 
 Read [seller flow and limits](../../docs/PRODUCT_TRANSFER.md) and [marketplace rules](../../.cursor/rules/marketplaces.mdc). Trace `src/app/app/marketplaces/transfer/page.tsx` → `src/components/product-transfer/transfer-page.tsx` → `src/app/api/product-transfer/route.ts`. Server modules below live in `src/lib/product-transfer/`.
+
+For file preparation from saved Ozon versions start with [catalog imports and history](../areas/ozon-export.md).
+Verify that file generation stays independent of transfer drafts and has no seller write path.
 
 ## Change checklist
 

@@ -1,7 +1,7 @@
 // PURPOSE: Resolve formula and aggregate sources once per request, using only fields in authorized layouts.
 import type { SourceField } from '@/components/blocks/settings/types';
 import type { BlockDependencies } from './types';
-import { dependencyName, dependencyValues } from './computed-values';
+import { computedFormat, dependencyName, dependencyValues } from './computed-values';
 import { formulaRefs, visibleSheetCells, type FormulaValues } from './source-values';
 import { evaluateExcelCell, evaluateSheet } from './sheet-formulas';
 import { cellAddress, customColumnTotal, customPublished, evaluateAllCells, resultAsNumber } from './custom-data-formulas';
@@ -149,7 +149,8 @@ function calculate(node: Calculation, published: Map<string, SourceField>, virtu
       const field = lookup(dependencyName(ref));
       return field && { value: field.value, money: field.format ? field.format === 'money' : undefined };
     });
-    const money = !config.format || config.format === 'auto' ? result.money : config.format === 'rub';
+    const format = computedFormat(config.format);
+    const money = format === 'auto' ? result.money : format === 'rub';
     return [
       { name: 'value', label: 'Результат', value: result.value, format: money ? 'money' : 'number' },
       { name: 'count', label: 'Источников', value: result.sourceValues.length, format: 'number' },

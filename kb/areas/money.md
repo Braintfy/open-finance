@@ -27,3 +27,7 @@ For [Restoremind stock](../../docs/RESTOREMIND_STOCK.md) the per-tenant pin is o
 The scheduled pull stores one projection and compares it with physical capacity. Confirm links locally.
 See `/app/warehouse?tab=ozon&focus=cases` for disputed FBS receipts. Preserve the first decision,
 revalidate the latest and check original quantities before treating a refund as a returned sold unit.
+
+For `/app/warehouse?tab=sites` see the comparison checklist in the stock guide. Check unavailable,
+expired and explicit zero FBS, storefront SKU conflicts, current recipes and opening links.
+Run `site-stock`, `ozon-fbs-stocks-map` and the isolated `check-site-stock-db` test.

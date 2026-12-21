@@ -16,6 +16,7 @@
 //   - [Row Label].col_id — именованный alias (case-insensitive trim по row.label, exact по column.id или column.label)
 //   - @blockId.field или @blockId — cross-block (резолвится через liveValues)
 
+import { simpleMathEval } from './arithmetic';
 import FormulaParser, { MAX_ROW, MAX_COLUMN } from 'fast-formula-parser';
 import { formulaMoney, liveOnly, moneyReference, ozonReference, replaceRefs } from './source-values';
 
@@ -247,16 +248,7 @@ export function preprocessBlockRefs(formula: string, ctx: LinkContext) {
 // Simple math eval (fast path for =1+2, =A1*B1 after substitution)
 // ============================================================================
 
-export function simpleMathEval(expr: string): number | null {
-  if (!/^[\d\s+\-*/().,%-]+$/.test(expr)) return null;
-  try {
-    const fn = new Function('return (' + expr + ')');
-    const result = fn();
-    return typeof result === 'number' && Number.isFinite(result) ? result : null;
-  } catch {
-    return null;
-  }
-}
+export { simpleMathEval };
 
 /**
  * Evaluate простое выражение с подстановкой переменных a, b, c, ... → значения.
@@ -269,17 +261,7 @@ export function evalFormulaVars(
   expression: string,
   vars: Record<string, number>,
 ): number | null {
-  if (!expression || typeof expression !== 'string') return null;
-  if (!/^[a-zA-Z\d\s+\-*/().,%-]+$/.test(expression)) return null;
-  let substituted = expression;
-  const varNames = Object.keys(vars).sort((a, b) => b.length - a.length);
-  for (const name of varNames) {
-    if (!/^[a-zA-Z]+$/.test(name)) return null;
-    const re = new RegExp(`\\b${name}\\b`, 'g');
-    substituted = substituted.replace(re, `(${vars[name]})`);
-  }
-  if (/[a-zA-Z]/.test(substituted)) return null;
-  return simpleMathEval(substituted);
+  return typeof expression === 'string' ? simpleMathEval(expression, vars) : null;
 }
 
 // ============================================================================

@@ -5,6 +5,7 @@
 
 import {
   buildFbsStockInsertRows,
+  needsFbsDetail,
   collectCursorPages,
   parseStocksByWarehouseFbsPage,
   parseWarehouseListPage,
@@ -26,6 +27,13 @@ function expect(cond: boolean, name: string, hint?: string) {
     console.log(`  FAIL  ${name}${hint ? ' — ' + hint : ''}`);
   }
 }
+
+const linkedOffers = new Set(['A-1']);
+const none = { present: 0, reserved: 0 };
+expect(needsFbsDetail(none, 'A-1', linkedOffers), 'Подтверждаем точный склад даже при нуле в сводке');
+expect(!needsFbsDetail(none, 'a-1', linkedOffers), 'Сайт не расширяет запросы на похожие артикулы');
+expect(needsFbsDetail({ reserved: 1 }, undefined, linkedOffers), 'Остаток в резерве не теряется');
+expect(!needsFbsDetail({}, 'A-1', new Set()), 'Без сайта пропускаем SKU без запасов');
 
 // Пример ответа /v2/warehouse/list из справочника (сокращён до используемых полей).
 const WAREHOUSE_RESPONSE = {

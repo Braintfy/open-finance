@@ -4,6 +4,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import type { OzonClient } from '../src/lib/marketplaces/ozon/client';
 import { buildArchive } from '../src/lib/ozon-export/archive';
+import { catalogRequest, selectCatalog } from '../src/lib/ozon-export/catalog-selection';
 import { scopeKey, type Scope } from '../src/lib/ozon-export/cache';
 import { CardReader } from '../src/lib/ozon-export/history';
 import { readCatalogue, showCard, compareCards } from '../src/lib/ozon-export/history-cards';
@@ -320,6 +321,45 @@ async function main() {
     assert.equal(compareCards(big.catalogue, null, { ...all, page: 100 }, null).rows.length, 11);
   });
 
+  await test('Saved catalog uses the chosen version only, allowing explicit archived selection', async () => {
+    const store = new Fixtures([newer, older]), reader = new CardReader(store);
+    const base = { ozonId, id: uuid(2), format: 'wb' } as const;
+    const active = await selectCatalog(reader, scope, { ...base, selection: 'active' });
+    assert.deepEqual(active.products.map(p => p.productId), ['2', '4']);
+    const all = await selectCatalog(reader, scope, { ...base, selection: 'all' });
+    assert.deepEqual(all.products.map(p => p.productId), ['1', '2', '4']);
+    assert.equal(all.capturedAt, newer.job.startedAt);
+    assert.equal(all.products[0].dimensions?.width, '5');
+    assert(!JSON.stringify(all).includes('private-only'));
+    assert(!JSON.stringify(all).includes('/api/'));
+    const selection = { ...base, selection: 'selected' as const, productIds: ['1', '3'] };
+    await assert.rejects(selectCatalog(reader, scope, selection), issue(409));
+    const past = await selectCatalog(reader, scope, { ...selection, id: uuid(1) });
+    assert.deepEqual(past.products.map(p => p.productId), ['1', '3']);
+    assert.equal(past.products[0].name, 'БЫЛО');
+    assert(past.products[1].archived);
+    for (const key of ['tenantId', 'userId', 'clientId', 'ozonId'] as const) {
+      const other = { ...scope, [key]: uuid(61) };
+      await assert.rejects(selectCatalog(reader, other, { ...selection, ozonId: other.ozonId }), issue(404));
+    }
+    assert.equal(store.opened, store.closed);
+    const request = (input: unknown, marker = '1', suffix = '') => catalogRequest(
+      new Request('https://example.invalid/api/ozon-export/catalog' + suffix, {
+        method: 'POST', body: JSON.stringify(input), headers: { 'Content-Type': 'application/json', 'X-Ozon-Export': marker },
+      }),
+    );
+    assert.deepEqual(await request(selection), selection);
+    await assert.rejects(request(selection, ''), issue(403));
+    await assert.rejects(request(selection, '1', '?other=1'), issue(400));
+    for (const productIds of [[], ['1', '1'], ['01'], [1], ['x'], Array.from({ length: 2001 }, (_, i) => String(i + 1))]) {
+      await assert.rejects(request({ ...selection, productIds }), issue(400));
+    }
+    await assert.rejects(request({ ...selection, selection: 'active' }), issue(400));
+    await assert.rejects(request({ ...selection, tenantId: uuid(99) }), issue(400));
+    await assert.rejects(request({ ...selection, format: 'publish' }), issue(400));
+    await assert.rejects(request('a'.repeat(82000)), issue(413));
+  });
+
   await test('History outlives temporary expiry, verifies scope and compares to the immediate predecessor', async () => {
     const store = new Fixtures([newer, older]),
       reader = new CardReader(store);
@@ -433,6 +473,25 @@ async function main() {
       await pending;
     }
     assert.equal((await load(4)).status, 200);
+    assert.equal(store.opened, store.closed);
+  });
+  await test('An oversized version retains the original ZIP and cannot break its successor', async () => {
+    const large = await pack(5, async (zip, j) => {
+      j.counts.products = 25001;
+      await zip.add('manifest.json', JSON.stringify({
+        schema: 1, startedAt: j.startedAt, options, counts: j.counts, includesProducts: true,
+        includesReviews: false, products: ['products.json'],
+      }));
+      await zip.add('site/products.json', '[]');
+      await zip.close();
+    });
+    const store = new Fixtures([newer, large]);
+    const reader = new CardReader(store);
+    await assert.rejects(reader.catalogue(scope, large.job.id), issue(413));
+    const page = await reader.query(scope, { ...all, id: newer.job.id, ozonId, action: 'cards' });
+    assert('rows' in page && page.comparisonWarning && page.previousId === null);
+    const download = await reader.download(scope, new Request('https://example.invalid/'), large.job.id);
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), large.bytes);
     assert.equal(store.opened, store.closed);
   });
   await test('Reject invalid manifests, unexpected paths, private media, oversized parts and duplicate product IDs', async () => {

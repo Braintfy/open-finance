@@ -33,6 +33,14 @@ export type FbsWarehouseStockRow = {
   raw: Record<string, unknown>;
 };
 
+// An explicit warehouse row with present=reserved=0 still identifies an FBS offer.
+// For all other offers keep the positive-stock optimization on large seller catalogs.
+export function needsFbsDetail(
+  row: { present?: number; reserved?: number }, offer: string | undefined, siteOffers: ReadonlySet<string>,
+) {
+  return (row.present ?? 0) + (row.reserved ?? 0) > 0 || (!!offer && siteOffers.has(offer));
+}
+
 /** Общая часть постраничного разбора: курсор и признак продолжения. */
 export type PageMeta = {
   cursor: string;

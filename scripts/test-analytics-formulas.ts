@@ -16,8 +16,29 @@ import { formulaValues, formulaRefs, linkSnapshot, needsSourcePage, linkedPagesN
 import { evaluateExcelCell, evaluateSheet } from '../src/lib/blocks/sheet-formulas';
 import { excelCellAdapter } from '../src/lib/blocks/import-export/adapters/excel-cell';
 import { customDataAdapter } from '../src/lib/blocks/import-export/adapters/custom-data';
-import { evaluateAllCells, type FormulaEvalContext } from '../src/lib/blocks/custom-data-formulas';
+import { evalSingleFormula } from '../src/lib/unit-economics/store-formula';
+import { evaluateAllCells, evalFormulaVars, simpleMathEval, type FormulaEvalContext } from '../src/lib/blocks/custom-data-formulas';
 import { formulaSheet, sheetAdapter } from '../src/lib/blocks/import-export/adapters/sheet';
+
+// Production CSP blocks dynamic code. Missing operands must stay missing, even after substitution.
+assert.equal(evalFormulaVars('a * 4', { a: 3 }), 12);
+assert.equal(evalFormulaVars('(a + b) * 0,13', { a: 60, b: 40 }), 13);
+assert.equal(evalFormulaVars('a + b', { a: 5 }), null);
+assert.equal(evalFormulaVars('a + b', { a: 5, b: 0 }), 5);
+assert.equal(evalFormulaVars('2**3**2', {}), 512);
+assert.equal(evalFormulaVars('2**(-2)', {}), 0.25);
+assert.equal(evalFormulaVars('-3 * (-2) + 8%3', {}), 8);
+assert.equal(evalFormulaVars('aa / a - 2 - 1', { a: 2, aa: 10 }), 2);
+assert.equal(evalFormulaVars('a+1e-7', { a: 1e-7 }), 2e-7);
+assert.equal(simpleMathEval('1,2 + .3'), 1.5);
+assert.equal(simpleMathEval('1 + 2 * 3 / 2'), 4);
+for (const bad of ['1/0', '1 / 0 ** 2', '0/0', '3%0', '3+', '1,2,3', '1 2', '1 abc', '()', '2(2)',
+  '(1', '1)', '2/*3*/+4', '1e999', 'a + b', 'toString', 'a()', '('.repeat(120) + '2' + ')'.repeat(120),
+  '1'.repeat(65537)]) assert.equal(simpleMathEval(bad), null);
+assert.equal(evalSingleFormula('=cost * 0,13', { cost: 100 }), 13);
+assert.equal(evalSingleFormula('=2**3+8%3', {}), 10);
+assert.equal(evaluateExcelCell('=2,5*4', {}).value, 10);
+assert.equal(evaluateExcelCell('=1+25%', {}).value, 1.25);
 
 const configured = { inputs: { stock: 5, price: 3.25 }, bindings: { price: { mode: 'block_ref' } } };
 assert.equal(configuredInput(configured, 'price'), null);

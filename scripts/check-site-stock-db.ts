@@ -28,7 +28,7 @@ async function main() {
   const { db } = await import('@/lib/db/client');
   const { users, memberships, tenants, stockItems, stockItemLinks, marketplaceAccounts, ozonWarehouseStocks,
     stockSiteSources: sources, stockSiteLinks: links } = await import('@/lib/db/schema');
-  const { readSite, editSite } = await import('@/lib/store-inventory/queries');
+  const { readSite, editSite, refreshStorefront } = await import('@/lib/store-inventory/queries');
   const { syncSiteStock } = await import('@/lib/store-inventory/pull');
   const { siteDirectory, siteTenant } = await import('@/lib/store-inventory/pin');
   assert.equal(siteDirectory, join(home, '.openfinance-sites', 'restoremind'));
@@ -111,6 +111,54 @@ async function main() {
     assert.equal(row.suggested?.qty, 3);
     assert.equal(row.suggested.own, null);
     const { scope, revision } = base.status;
+    step = 'storefront projection, manager guard and failure isolation';
+    const { readStorefront } = await import('@/lib/store-inventory/storefront-cache');
+    const original = global.fetch;
+    let reads = 0;
+    try {
+      global.fetch = async () => {
+        reads++;
+        return Response.json([{
+          id: 'kit', name: 'Test', sku: 'kit', dosage: null, capsules: 60, form: null, variants: [],
+          stock: 900, price: 1000, ignored: 'private-field',
+        }]);
+      };
+      const refresh = { action: 'catalog' as const, scope, revision };
+      await assert.rejects(refreshStorefront(elsewhere, { ...refresh, scope: (await status(elsewhere)).scope }));
+      await assert.rejects(refreshStorefront(viewer, { ...refresh, scope: (await status(viewer)).scope }));
+      await assert.rejects(refreshStorefront(ctx, { ...refresh, revision: randomUUID() }));
+      assert.equal(reads, 0);
+      await refreshStorefront(ctx, refresh);
+      assert.equal(reads, 1);
+      assert.equal(await readStorefront(other), null);
+      const check = (await groups()).rows[0];
+      assert.equal(check.fingerprint, row.fingerprint);
+      assert.equal(check.websiteAvailable, 3);
+      assert.equal(check.suggested?.qty, 3);
+      assert.equal(check.comparison?.match, 'same');
+      assert(!JSON.stringify(check).includes('private-field'));
+      assert.equal((await groups(viewer)).rows[0].comparison, undefined);
+      const reply = (sku: string) => Response.json([{
+        id: 'kit', name: 'Test', sku, dosage: null, capsules: 60, form: null, variants: [],
+      }]);
+      let unblock!: (r: Response) => void;
+      let started!: () => void;
+      const pending = new Promise<Response>(resolve => { unblock = resolve; });
+      const first = new Promise<void>(resolve => { started = resolve; });
+      global.fetch = async () => { started(); return pending; };
+      const early = refreshStorefront(ctx, refresh);
+      await first;
+      await new Promise(resolve => setTimeout(resolve, 10));
+      global.fetch = async () => reply('kit');
+      await refreshStorefront(ctx, refresh);
+      unblock(reply('earlier'));
+      await early;
+      assert.equal((await groups()).rows[0].comparison?.match, 'same');
+      global.fetch = async () => Response.json({ invalid: true });
+      await assert.rejects(refreshStorefront(ctx, refresh));
+      assert.equal((await groups()).rows[0].comparison?.match, 'same');
+    } finally { global.fetch = original; }
+    step = 'exact FBS only, revisions, local links';
     const initial = { scope, revision, linkRevision: null, fingerprint: row.fingerprint, poolId: 'p' };
     const manual = { ...initial, action: 'link' as const, kind: 'item' as const, id: itemId, qty: 2 };
     await assert.rejects(editSite(ctx, { ...manual, id: otherItem }));

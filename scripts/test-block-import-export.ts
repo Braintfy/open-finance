@@ -172,6 +172,14 @@ console.log('\n=== JSON adapter ===');
   const json = JSON.stringify(payload);
   const parsed = parseJsonPayload(json);
   ok('parse roundtrip ok', parsed.ok);
+  for (const patch of [
+    { dependencies: { aggregation: 'sum', sources: Array(33).fill({ blockId: 'x' }) } },
+    { dependencies: { aggregation: 'formula', sources: [], formulaExpression: 'a'.repeat(8001) } },
+    { config: { expression: 'a'.repeat(8001) } }, { appearance: { title: 'x'.repeat(201) } },
+    { size: { w: 200, h: 2 } },
+  ]) {
+    ok('drop unsavable JSON before applying', !parseJsonPayload(JSON.stringify({ ...payload, blockType: 'computed.sum', ...patch })).ok);
+  }
   if (parsed.ok) {
     ok('parsed blockType', parsed.payload.blockType === 'sheet');
   }

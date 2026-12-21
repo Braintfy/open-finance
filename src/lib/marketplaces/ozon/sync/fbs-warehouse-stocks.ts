@@ -16,17 +16,20 @@
 //  - список SKU берём из `/v4/product/info/stocks` (тот же источник, что у
 //    стейджа `stocks`) — стейдж самодостаточен и не зависит от того,
 //    синкался ли каталог в `unit_products`;
-//  - оттуда же берём подсказку «у SKU вообще есть FBS-остаток» и запрашиваем
-//    склады только по таким SKU (иначе на каталоге в 10k SKU это 20 лишних
-//    запросов на каждом синке чисто-FBO аккаунта);
+//  - запрашиваем остатки по SKU с наличием и по точным артикулам групп сайтов,
+//    даже с нулём в сводке. Пустая выдача склада не подтверждает нулевой остаток.
 //  - `promised_amount` у FBS нет — Ozon отдаёт present/reserved/free_stock;
-//    «доступно к продаже» = free_stock (fallback — present).
+//    «доступно к продаже» = free_stock (fallback — present минус reserved).
 //
 // Кластеры FBS-складам НЕ проставляются: справочник `/v1/cluster/list` — это
 // география фулфилмента Ozon, склады продавца в него не входят. Блок остатков
 // собирает их в отдельную псевдо-строку «FBS (свои склады)», а не в общую
 // «Без кластера» (см. cluster-agg.ts).
 
+import { and, eq } from 'drizzle-orm';
+import { db } from '@/lib/db/client';
+import { stockSiteSources as sources } from '@/lib/db/schema/stock-sites';
+import { SITE } from '@/lib/store-inventory/snapshot';
 import {
   getFbsWarehouseListDetailed,
   getStocksByWarehouseFbsDetailed,
@@ -35,6 +38,7 @@ import {
 } from '../endpoints';
 import {
   buildFbsStockInsertRows,
+  needsFbsDetail,
   type FbsWarehouseItem,
   type WarehouseStockInsert,
 } from '../fbs-stocks-map';
@@ -47,7 +51,7 @@ const CATALOG_MAX_PAGES = 50; // 50_000 SKU — с запасом
 type CatalogScan = {
   /** Все SKU каталога (fallback, если Ozon не отдал ни одной FBS-записи). */
   allSkus: string[];
-  /** SKU, у которых `/v4/product/info/stocks` показывает FBS-остаток > 0. */
+  /** SKU, у которых `/v4/product/info/stocks` показывает FBS-остаток > 0, и артикулы, сверяемые со складом сайта. */
   fbsSkus: string[];
   /** offer_id по SKU — колонка `offer_id` в снапшоте остатков. */
   offerBySku: Map<string, string>;
@@ -62,6 +66,11 @@ type CatalogScan = {
 
 /** Собирает SKU каталога через cursor-пагинацию `/v4/product/info/stocks`. */
 async function scanCatalog(ctx: StageContext): Promise<CatalogScan> {
+  const [site] = await db.select({ snapshot: sources.snapshot }).from(sources).where(and(
+    eq(sources.tenantId, ctx.tenantId), eq(sources.enabled, true), eq(sources.site, SITE),
+  ));
+  // Every SKU in the Ozon call still originates from this account's own authenticated catalog.
+  const siteOffers = new Set(site?.snapshot?.pools.filter(p => !p.siteOnly).map(p => p.offerId));
   const allSkus: string[] = [];
   const fbsSkus: string[] = [];
   const offerBySku = new Map<string, string>();
@@ -103,7 +112,7 @@ async function scanCatalog(ctx: StageContext): Promise<CatalogScan> {
         register(sku);
         if ((st.type ?? '').toLowerCase() !== 'fbs') continue;
         sawFbsType = true;
-        if (sku && (st.present ?? 0) + (st.reserved ?? 0) > 0 && !fbsSeen.has(sku)) {
+        if (sku && needsFbsDetail(st, item.offer_id, siteOffers) && !fbsSeen.has(sku)) {
           fbsSeen.add(sku);
           fbsSkus.push(sku);
         }

@@ -19,6 +19,7 @@ import { db } from '@/lib/db/client';
 import { blockLayouts } from '@/lib/db/schema/block-layouts';
 import { getOrCreateDefaultWorkspace } from '@/lib/workspaces/queries';
 import type { BlockInstance } from './types';
+import { layoutFields } from './layout-input';
 import { dashboardGrid, getDefaultLayout } from './default-layouts';
 
 /** Резолвит workspaceId: явный аргумент или DEFAULT-кабинет пары (tenant,user). */
@@ -96,15 +97,15 @@ export async function saveLayout(args: {
   workspaceId?: string;
 }): Promise<void> {
   const workspaceId = await resolveWorkspaceId(args);
-  await db
+  const fields = layoutFields(args);
+  const [written] = await db
     .insert(blockLayouts)
     .values({
       tenantId: args.tenantId,
       userId: args.userId,
       workspaceId,
       pageKey: args.pageKey,
-      blocks: args.blocks,
-      hiddenSections: args.hiddenSections ?? [],
+      ...fields,
     })
     .onConflictDoUpdate({
       // Target ОБЯЗАН совпадать с уникальным индексом (workspace_id, page_key) —
@@ -113,10 +114,12 @@ export async function saveLayout(args: {
       // resolveWorkspaceId (default пары tenant+user) либо getWorkspaceById
       // с проверкой принадлежности (tenant, user).
       target: [blockLayouts.workspaceId, blockLayouts.pageKey],
-      set: {
-        blocks: args.blocks,
-        hiddenSections: args.hiddenSections ?? [],
-        updatedAt: new Date(),
-      },
-    });
+      set: { ...fields, updatedAt: new Date() },
+      setWhere: and(
+        eq(blockLayouts.tenantId, args.tenantId),
+        eq(blockLayouts.userId, args.userId),
+      ),
+    })
+    .returning({ id: blockLayouts.id });
+  if (!written) throw new Error('Layout owner mismatch');
 }

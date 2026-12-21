@@ -1,20 +1,22 @@
-// PURPOSE: Browse permanent Ozon product versions independently of expiring review and custom ZIPs.
+// PURPOSE: Import full Ozon snapshots on the server and browse or export one saved version at a time.
 import { useEffect, useState } from 'react';
 import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  CloudDownload,
   Download,
   History,
   LoaderCircle,
-  RefreshCw,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogTrigger } from '@/components/ui/dialog';
 import type { CardVersion, VersionFilter, VersionRow } from '@/lib/ozon-export/history-types';
 import { CardViewer, HistoryError } from './card-viewer';
-import { sizeLabel, versionTime } from './format';
+import { CatalogExport } from './catalog-export';
+import { useCatalogExport } from './use-catalog-export';
+import { sizeLabel, versionOptionTime, versionTime } from './format';
 import {
   cardOptions,
   downloadUrl,
@@ -25,7 +27,7 @@ import {
 import type { useExports } from './use-exports';
 
 const filters: [VersionFilter, string][] = [
-  ['all', 'Все'],
+  ['all', 'Все в сравнении'],
   ['changed', 'Изменены'],
   ['added', 'Новые'],
   ['removed', 'Нет в версии'],
@@ -101,17 +103,20 @@ function VersionRows({
   ozonId,
   version,
   versions,
+  pin,
   expanded,
   toggle,
 }: {
   ozonId: string;
   version: CardVersion;
   versions: CardVersion[];
+  pin: () => void;
   expanded: boolean;
   toggle: (on: boolean) => void;
 }) {
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState(initial);
+  const catalog = useCatalogExport(ozonId, version.id, pin);
   const term = search.trim();
   useEffect(() => {
     if (term === query.q) return;
@@ -119,19 +124,23 @@ function VersionRows({
     return () => clearTimeout(timer);
   }, [term, query.q]);
 
-  const { loading, data, error, retry } = useCardHistory({
+  const { loading, data, error, retry, zipOnly } = useCardHistory({
     ozonId,
     action: 'cards',
     id: version.id,
     ...query,
   });
+  if (zipOnly) return <p className="oe-notes" role="status" data-tone="warn">{error}</p>;
   const busy = loading || term !== query.q;
+  const activeRows = data?.rows.filter((row) => !row.archived && row.change !== 'removed') ?? [];
+  const pageMarked = activeRows.every((row) => catalog.marked.has(row.productId));
   const previous = data
     ? versions.find((v) => v.id === data.previousId)
     : versions[versions.indexOf(version) + 1];
 
   return (
-    <div className="grid min-w-0 gap-3 border-t pt-3">
+    <div className="grid min-w-0 gap-3">
+      <CatalogExport version={version} state={catalog} showCards={() => toggle(true)} />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Button
           variant="outline"
@@ -187,7 +196,11 @@ function VersionRows({
           )}
         </div>
       )}
-      {data?.comparisonWarning && <p className="oe-small" role="status">{data.comparisonWarning}</p>}
+      {data?.comparisonWarning && (
+        <p className="oe-small" role="status">
+          {data.comparisonWarning}
+        </p>
+      )}
       {error && <HistoryError error={error} retry={retry} />}
       <div id="oe-list" aria-busy={busy} hidden={!expanded}>
         {busy ? (
@@ -202,8 +215,21 @@ function VersionRows({
                   Найдено · {data.found}
                   {data.counts.removed > 0 &&
                     (query.filter === 'all' || query.filter === 'removed') &&
-                    '. Карточки с пометкой «Нет в версии» показаны по предыдущей выгрузке.'}
+                    '. Карточки «Нет в версии» доступны для экспорта из предыдущей версии.'}
                 </span>
+                {activeRows.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={catalog.busy}
+                    onClick={() => catalog.mark(activeRows, !pageMarked)}
+                  >
+                    {pageMarked
+                      ? 'Снять отметки с активных на странице'
+                      : 'Отметить активные на странице'}
+                  </Button>
+                )}
                 {data.pages > 1 && (
                   <div className="flex items-center gap-2">
                     <Button
@@ -233,13 +259,27 @@ function VersionRows({
               {data.rows.length ? (
                 <div className="oe-card-rows">
                   {data.rows.map((row) => (
-                    <OpenCard
-                      key={row.productId}
-                      row={row}
-                      ozonId={ozonId}
-                      version={version}
-                      previous={previous}
-                    />
+                    <div className="oe-pick" key={row.productId}>
+                      {row.change !== 'removed' ? (
+                        <label className="oe-tick">
+                          <input
+                            className="ot-tick"
+                            type="checkbox"
+                            aria-label={
+                              'Отметить ' +
+                              (row.offerId || row.productId) +
+                              (row.archived ? ' из архива Ozon' : '')
+                            }
+                            checked={catalog.marked.has(row.productId)}
+                            disabled={catalog.busy}
+                            onChange={(e) => catalog.mark([row], e.target.checked)}
+                          />
+                        </label>
+                      ) : (
+                        <span aria-hidden />
+                      )}
+                      <OpenCard row={row} ozonId={ozonId} version={version} previous={previous} />
+                    </div>
                   ))}
                 </div>
               ) : (
@@ -284,7 +324,7 @@ export function CardHistory({
   const version = versions.find((v) => v.id === selected) ?? versions[0];
   const job = jobs?.find(isCapture);
   const capture = running && isCapture(running);
-  const starting = pending === 'start';
+  const starting = pending === 'capture';
   const failed =
     job &&
     job.status !== 'running' &&
@@ -293,28 +333,36 @@ export function CardHistory({
     !versions.some((v) => v.id === job.id);
 
   return (
-    <section className="ot-panel oe-panel col-span-full" aria-label="История карточек">
+    <section className="ot-panel oe-panel col-span-full" aria-label="Каталог на сервере">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0 space-y-1">
-          <h2 className="flex items-center gap-2">
-            <History size={18} /> История карточек
-            {versions.length > 0 && <span className="oe-tag">{versions.length}</span>}
+          <h2 className="flex flex-wrap items-center gap-2">
+            <History size={18} /> Каталог на сервере
+            {versions.length > 0 && <span className="oe-tag">Версии · {versions.length}</span>}
           </h2>
           <p className="oe-small">
-            Сохраняем каталог, доступные фото, видео и исходные данные без отзывов. Прошлые версии
-            остаются здесь.
+            При импорте сохраняются карточки, доступные фото, видео и исходные данные. Прошлые
+            версии остаются в истории.
           </p>
         </div>
         <Button
-          className="ot-primary"
+          className="ot-go oe-import"
+          size="lg"
           disabled={!!pending || !!running || !jobs}
           onClick={() => {
-            select('');
             void execute({ action: 'start', options: cardOptions });
           }}
         >
-          {capture || starting ? <LoaderCircle className="animate-spin" /> : <RefreshCw />}
-          {capture ? 'Обновляем карточки…' : starting ? 'Запускаем выгрузку…' : 'Обновить карточки'}
+          {capture || starting ? (
+            <LoaderCircle className="animate-spin motion-reduce:animate-none" />
+          ) : (
+            <CloudDownload />
+          )}
+          {capture
+            ? 'Импортируем карточки…'
+            : starting
+              ? 'Запускаем импорт…'
+              : 'Импортировать с Ozon'}
         </Button>
       </header>
       {running && (
@@ -323,15 +371,26 @@ export function CardHistory({
             ? 'Получено карточек · ' +
               running.counts.products +
               '. После сборки проверим сохранение версии.'
-            : 'Обновление будет доступно после сборки текущего архива.'}{' '}
+            : 'Импорт будет доступен после сборки текущего архива.'}{' '}
           <a href="#archives" className="underline">
             К текущей выгрузке
           </a>
         </div>
       )}
       {error && (
-        <div className="oe-notes" data-tone="error">
+        <div
+          className="oe-notes flex flex-wrap items-center justify-between gap-2"
+          data-tone="error"
+          role="alert"
+        >
           {error}
+          <Button
+            variant="outline"
+            disabled={!!pending}
+            onClick={() => void execute({ action: 'list' })}
+          >
+            Обновить список
+          </Button>
         </div>
       )}
       {history.loading && (
@@ -348,8 +407,8 @@ export function CardHistory({
       {failed && !running && !starting && (
         <div className="oe-notes" role="status" data-tone="warn">
           {job.status === 'cancelled'
-            ? 'Обновление остановлено.'
-            : 'Последнее обновление не сохранило версию.'}{' '}
+            ? 'Импорт остановлен.'
+            : 'Не удалось сохранить последнюю версию на сервере.'}{' '}
           <a className="underline" href="#archives">
             Подробнее о выгрузке
           </a>
@@ -364,30 +423,33 @@ export function CardHistory({
                 className="ot-input w-full text-ellipsis"
                 value={version.id}
                 onChange={(event) => {
-                  select(event.target.value === versions[0].id ? '' : event.target.value);
+                  select(event.target.value);
                   toggle(true);
                 }}
               >
                 {versions.map((v, index) => (
                   <option key={v.id} value={v.id}>
-                    {index ? '' : 'Последняя · '}
-                    {versionTime(v.startedAt)}
+                    {versionOptionTime(v.startedAt)}
+                    {index ? '' : ' · последняя'}
                   </option>
                 ))}
               </select>
             </label>
             <div className="text-[13px] tabular-nums">
-              <b>Карточек {version.products}</b> · В архиве Ozon {version.archived}
+              <b>Карточки · {version.products}</b> · В архиве Ozon · {version.archived}
               <p className="oe-small">
                 Фото {version.photos} · Видео {version.videos}
               </p>
             </div>
-            <Button variant="outline" asChild>
-              <a href={downloadUrl(ozonId, version.id)} download>
-                <Download />
-                Скачать ZIP · {sizeLabel(version.bytes)}
-              </a>
-            </Button>
+            <div className="grid gap-1">
+              <Button variant="outline" asChild>
+                <a href={downloadUrl(ozonId, version.id)} download>
+                  <Download />
+                  Скачать весь ZIP · {sizeLabel(version.bytes)}
+                </a>
+              </Button>
+              <p className="oe-small text-center">В ZIP есть закрытые данные магазина.</p>
+            </div>
           </div>
           {version.status === 'partial' && (
             <details key={'notes-' + version.id} className="oe-card-notes">
@@ -401,10 +463,19 @@ export function CardHistory({
               ))}
             </details>
           )}
+          {version.id !== versions[0]?.id && (
+            <p className="oe-notes" data-tone="warn" role="status">
+              Открыта прошлая версия. При смене версии отметки сбросятся.{' '}
+              <button type="button" className="underline" onClick={() => select('')}>
+                Открыть последнюю версию
+              </button>
+            </p>
+          )}
           <VersionRows
             key={version.id}
             version={version}
             versions={versions}
+            pin={() => select(version.id)}
             ozonId={ozonId}
             expanded={expanded}
             toggle={toggle}
@@ -413,8 +484,8 @@ export function CardHistory({
       )}
       {history.data && !version && !running && (
         <p className="oe-small">
-          Сохранённых версий пока нет. Нажмите «Обновить карточки», чтобы получить каталог Ozon без
-          отзывов.
+          Сохранённых версий пока нет. Нажмите «Импортировать с Ozon». После загрузки можно будет
+          выбрать карточки и скачать файл для нужной площадки.
         </p>
       )}
     </section>

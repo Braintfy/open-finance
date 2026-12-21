@@ -5,7 +5,7 @@
 // → навигация больше не блокирует весь экран на каждом переходе, а контент
 // страницы закрыт route-level loading.tsx.
 import { Suspense } from 'react';
-import Link from 'next/link';
+import { SectionLink } from '@/components/section-link';
 import { redirect } from 'next/navigation';
 import { ADMIN_NAV, mainNavigation } from '@/components/hub-navigation';
 import { canTransfer } from '@/lib/product-transfer/queries';
@@ -123,21 +123,23 @@ async function SidebarNav({ session, isAdmin, access }: { session: Session; isAd
 
   const mainNav = mainNavigation(await access).filter((i) => i.protected || !hidden.has(i.key));
   const adminNav = ADMIN_NAV.filter((i) => !hidden.has(i.key));
+  const routes = [
+    ...mainNav.map(item => item.href),
+    ...pinnedBoards.map(b => `/app/boards/${b.id}`),
+    ...(isAdmin ? adminNav.map(item => item.href) : []),
+  ];
+  const nested = (href: string) => routes.filter(route => route.startsWith(href + '/'));
 
   return (
     <>
       {mainNav.map(({ key: _k, protected: _p, ...rest }) => (
-        <NavLink key={rest.href} {...rest} />
+        <NavLink key={rest.href} {...rest} nested={nested(rest.href)} />
       ))}
       {pinnedBoards.length > 0 &&
         pinnedBoards.map((b) => (
-          <Link
-            key={b.id}
-            href={`/app/boards/${b.id}`}
-            className="flex items-center gap-2 rounded-md px-2 py-1.5 pl-7 text-[13px] text-foreground/70 transition-colors hover:bg-accent hover:text-foreground"
-          >
+          <SectionLink key={b.id} href={`/app/boards/${b.id}`} pinned>
             <span className="truncate">{b.name}</span>
-          </Link>
+          </SectionLink>
         ))}
       {isAdmin && adminNav.length > 0 && (
         <>
@@ -145,7 +147,7 @@ async function SidebarNav({ session, isAdmin, access }: { session: Session; isAd
             Админ
           </div>
           {adminNav.map(({ key: _k, protected: _p, ...rest }) => (
-            <NavLink key={rest.href} {...rest} />
+            <NavLink key={rest.href} {...rest} nested={nested(rest.href)} />
           ))}
         </>
       )}
@@ -183,18 +185,17 @@ function NavLink({
   href,
   label,
   icon: Icon,
+  nested,
 }: {
+  nested: string[];
   href: string;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
 }) {
   return (
-    <Link
-      href={href}
-      className="flex items-center gap-2 rounded-md px-2 py-1.5 text-[13px] text-foreground/80 transition-colors hover:bg-accent hover:text-foreground"
-    >
+    <SectionLink href={href} nested={nested}>
       <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
       <span className="truncate">{label}</span>
-    </Link>
+    </SectionLink>
   );
 }

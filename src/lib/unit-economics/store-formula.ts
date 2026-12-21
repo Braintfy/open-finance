@@ -4,6 +4,7 @@
 // арифметику и стандартные функции через fast-formula-parser; защита от
 // циклов: уже посещённые ключи во время рекурсии возвращают `'#CYCLE'`.
 
+import { simpleMathEval } from '../blocks/arithmetic';
 import FormulaParser from 'fast-formula-parser';
 
 export const UNKNOWN_VALUE = '#N/A';
@@ -66,14 +67,8 @@ export function evalSingleFormula(formula: string, scope: StoreScope): number | 
 
   const expr = substituteIdentifiers(trimmed, scope);
   // Простой случай: только числа и операторы — eval через Function
-  if (/^[\d\s+\-*/().,%]+$/.test(expr)) {
-    try {
-      const result = new Function('return (' + expr.replace(/(\d),(\d)/g, '$1.$2') + ')')();
-      if (typeof result === 'number' && Number.isFinite(result)) return result;
-    } catch {
-      // fallthrough to fast-formula-parser
-    }
-  }
+  const arithmetic = simpleMathEval(expr);
+  if (arithmetic !== null) return arithmetic;
   try {
     const parser = getParser();
     const result = parser.parse(expr, { row: 1, col: 1, sheet: 'Store' });

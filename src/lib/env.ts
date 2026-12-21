@@ -2,7 +2,10 @@
 // При старте валидируется что все required env есть
 import { z } from 'zod';
 
+// Fixed public integration endpoint. This is a policy constant, never a deployment or user override.
+const restoremindCatalog = 'https://restoremind.ru/api/products';
 const envSchema = z.object({
+  RESTOREMIND_CATALOG_URL: z.literal(restoremindCatalog).default(restoremindCatalog),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   DATABASE_URL: z.string().url(),
   REDIS_URL: z.string().url().optional(),

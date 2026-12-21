@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import type { SiteFilter, SitePage, SiteRow, SiteStatus } from '@/lib/store-inventory/contract';
+import { SITE_FILTERS, type SiteFilter, type SitePage, type SiteRow, type SiteStatus } from '@/lib/store-inventory/contract';
 import {
   amount,
   RefreshSite,
@@ -26,6 +26,7 @@ import {
   useSiteSearch,
   warningClass,
 } from './site-feed';
+import { ReviewHint, SiteComparisonDetails, StorefrontReview } from './site-comparison';
 import { SiteBinding, TargetSummary } from './site-binding';
 import { panelClass } from './warehouse-ui';
 
@@ -66,6 +67,8 @@ function Summary({ counts: c, stale }: { counts: SitePage['counts']; stale: bool
 type Actions = { canEdit: boolean; openStock: (id: string) => void };
 function Breakdown({ row: r, canEdit, openStock }: Actions & { row: SiteRow }) {
   const { linked } = r;
+  const missing = linked?.kind === 'item' ? [{ itemId: linked.id, sku: linked.sku }]
+    : linked?.parts.filter(part => part.needsOpening) ?? [];
   return (
     <div className="mt-3 grid min-w-0 gap-4 rounded-lg bg-muted/40 p-3 text-xs leading-5 sm:grid-cols-2 lg:grid-cols-3">
       <div className="min-w-0">
@@ -86,6 +89,13 @@ function Breakdown({ row: r, canEdit, openStock }: Actions & { row: SiteRow }) {
             Нехватка · {amount(r.shortfall)} шт.
           </p>
           <p>Ожидают возврата · {amount(r.pendingReturns)} шт.</p>
+          {!r.siteOnly && (
+            <p className="border-t pt-2">
+              {r.directFbs
+                ? <>По данным Ozon FBS на {timestamp(r.directFbs.fetchedAt)} доступно {amount(r.directFbs.free)} шт.</>
+                : 'В последней синхронизации с Ozon нет однозначного совпадения товара и склада FBS.'}
+            </p>
+          )}
         </div>
       </div>
       <div className="min-w-0">
@@ -114,18 +124,16 @@ function Breakdown({ row: r, canEdit, openStock }: Actions & { row: SiteRow }) {
         {linked?.own === null && (
           <div className="mt-2 space-y-2">
             <p className={warningClass}>Нужны начальные остатки на своём складе.</p>
-            {canEdit && (
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => openStock(linked.kind === 'item' ? linked.id : '')}
-              >
-                Ввести остатки
+            {canEdit && missing.map(part => (
+              <Button key={part.itemId} size="sm" variant="outline" className="max-w-full"
+                onClick={() => openStock(part.itemId)}>
+                <span className="truncate">Ввести остаток · {part.sku}</span>
               </Button>
-            )}
+            ))}
           </div>
         )}
       </div>
+      <SiteComparisonDetails row={r} />
       {r.attention.length > 1 && (
         <ul className={'col-span-full list-inside list-disc border-t pt-2 ' + warningClass}>
           {r.attention.slice(1).map((reason, i) => (
@@ -201,6 +209,7 @@ function Pool(props: RowProps) {
                   ? 'Совпадение Ozon FBS · ' + r.suggested.sku
                   : 'Без привязки'}
           </p>
+          <ReviewHint row={r} />
           {reason && (
             <p className={'flex items-start gap-1.5 text-xs ' + warningClass}>
               <CircleAlert className="mt-px size-3.5 shrink-0" aria-hidden />
@@ -233,9 +242,11 @@ function Pool(props: RowProps) {
   );
 }
 
-export function SitePanel({ canEdit, openStock }: Actions) {
+export function SitePanel({ canEdit, openStock, focus }: Actions & { focus?: string | null }) {
   const [query, setQuery] = useState('');
-  const [filter, setFilter] = useState<SiteFilter>('all');
+  const [filter, setFilter] = useState<SiteFilter>(
+    SITE_FILTERS.find(key => key === focus) ?? 'all',
+  );
   const [page, setPage] = useState(1);
   const [notice, setNotice] = useState('');
   const q = useSiteSearch(query);
@@ -249,10 +260,23 @@ export function SitePanel({ canEdit, openStock }: Actions) {
         ['attention', 'Проверить', c.attention],
         ['shared', 'Общий запас', c.shared],
         ['linked', 'Привязаны', c.linked],
-        ['suggested', 'Есть совпадение', c.suggested],
+        ['suggested', 'Совпал склад FBS', c.suggested],
         ['unlinked', 'Без привязки', c.pools - c.linked],
       ]
     : [];
+  if (c) filters.splice(1, 0, ['unavailable', 'Без данных', c.pools - c.ready]);
+  const articleDetail = filter === 'article' || filter === 'same' || filter === 'different' || filter === 'missing';
+  if (data?.review) {
+    const review = data.review;
+    filters.push(
+      ['article', 'По артикулу без привязки', review.exactArticle],
+      ['conflict', 'Другая карточка', review.conflicts],
+      ['packs', 'Фасовка и наборы', review.packs],
+      ['site', 'Только сайт', review.siteOnly],
+      ['unlisted', 'Нет на витрине', review.unlisted],
+      ['opening', 'Нужен начальный остаток', review.missingStart],
+    );
+  }
   const reset = () => {
     setQuery('');
     setFilter('all');
@@ -278,6 +302,10 @@ export function SitePanel({ canEdit, openStock }: Actions) {
         </div>
         {status && <SiteTimes status={status} stale={stale} />}
         {status?.generatedAt && c && <Summary counts={c} stale={stale} />}
+        {canEdit && status && data?.review && (
+          <StorefrontReview review={data.review} status={status} waiting={waiting}
+            onSaved={() => { setNotice('Каталог витрины обновлён. Привязки и остатки не изменялись.'); refresh(); }} />
+        )}
         {error && (
           <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">
             {error}
@@ -365,6 +393,19 @@ export function SitePanel({ canEdit, openStock }: Actions) {
                 </button>
               ))}
             </div>
+            {articleDetail && data.review?.storefrontAt && (
+              <div className="flex flex-wrap items-center gap-2 border-t pt-2 text-xs">
+                <span className="text-muted-foreground">Сверка с артикулом витрины</span>
+                {([['article', 'Все', data.review.exactArticle], ['same', 'Совпал', data.review.same],
+                  ['different', 'Отличается', data.review.different], ['missing', 'Не заполнен', data.review.missing]] as const)
+                  .map(([key, label, count]) => (
+                    <Button key={key} type="button" size="sm" variant={key === filter ? 'secondary' : 'outline'}
+                      aria-pressed={key === filter} onClick={() => { setFilter(key); setPage(1); }}>
+                      {label} · {amount(count)}
+                    </Button>
+                  ))}
+              </div>
+            )}
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/30 px-4 py-2 text-xs">
             <span role="status" className="inline-flex items-center gap-1.5">
@@ -415,6 +456,10 @@ export function SitePanel({ canEdit, openStock }: Actions) {
               {query || filter !== 'all' ? 'Совпадений нет.' : 'На сайте пока нет групп остатков.'}
             </p>
           )}
+          {filter === 'unavailable' && data.found > 0 && <p className="border-t px-4 py-3 text-xs leading-5">
+            Если группа получает остатки из Ozon, проверьте артикул и склад FBS в подробностях.
+            Отсутствие строки по складу не подтверждает нулевой остаток.
+          </p>}
           <div aria-busy={waiting}>
             {data.rows.map((row) => (
               <Pool

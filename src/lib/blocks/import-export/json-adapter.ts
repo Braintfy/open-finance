@@ -3,7 +3,8 @@
 // registry, и как «лучший» формат для переносимости (полная копия блока).
 
 import { z } from 'zod';
-import type { BlockDef, BlockInstance } from '../types';
+import { MAX_BLOCK_FORMULA, type BlockDef, type BlockInstance } from '../types';
+import { BlockInstanceSchema } from '../layout-input';
 import { APP_VERSION } from '@/lib/version';
 import {
   BLOCK_EXPORT_SCHEMA,
@@ -20,37 +21,11 @@ const PayloadSchema = z.object({
   appVersion: z.string(),
   blockType: z.string(),
   displayName: z.string().default(''),
-  size: z.object({
-    w: z.number().int().positive(),
-    h: z.number().int().positive(),
-  }),
+  size: BlockInstanceSchema.pick({ w: true, h: true }),
   config: z.record(z.string(), z.unknown()).default({}),
-  appearance: z
-    .object({
-      title: z.string().optional(),
-      borderColor: z.string().optional(),
-      accentColor: z.string().optional(),
-      icon: z.string().optional(),
-    })
-    .optional(),
-  dependencies: z
-    .object({
-      sources: z
-        .array(
-          z.object({
-            blockId: z.string(),
-            pageKey: z.string().optional(),
-            field: z.string().optional(),
-            label: z.string().optional(),
-          }),
-        )
-        .default([]),
-      aggregation: z.string(),
-      formulaExpression: z.string().optional(),
-    })
-    .passthrough()
-    .optional(),
-  aiPromptSupplement: z.string().optional(),
+  appearance: BlockInstanceSchema.shape.appearance,
+  dependencies: BlockInstanceSchema.shape.dependencies,
+  aiPromptSupplement: BlockInstanceSchema.shape.aiPromptSupplement,
 });
 
 /** Сериализация блока в JSON-payload (без id, x, y). */
@@ -91,6 +66,10 @@ export function parseJsonPayload(text: string): { ok: true; payload: BlockExport
       ok: false,
       error: `Неверный формат файла: ${issue?.path.join('.') || 'root'} — ${issue?.message ?? 'unknown'}`,
     };
+  }
+  if (result.data.blockType === 'computed.sum' && result.data.config.expression !== undefined &&
+      !z.string().max(MAX_BLOCK_FORMULA).safeParse(result.data.config.expression).success) {
+    return { ok: false, error: `Формула должна быть строкой до ${MAX_BLOCK_FORMULA} символов.` };
   }
   return { ok: true, payload: result.data as BlockExportPayload };
 }

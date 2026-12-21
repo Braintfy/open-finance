@@ -230,13 +230,13 @@ function Workspace({
           {busy || draft.pending ? (
             <Button disabled variant="outline">
               <FileArchive />
-              Выгрузка Ozon для сайта
+              Импорт и экспорт
             </Button>
           ) : (
             <Button asChild variant="outline">
               <Link href="/app/marketplaces/transfer/export">
                 <FileArchive />
-                Выгрузка Ozon для сайта
+                Импорт и экспорт
               </Link>
             </Button>
           )}

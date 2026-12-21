@@ -26,3 +26,10 @@ const versionDate = new Intl.DateTimeFormat('ru-RU', {
   timeStyle: 'medium',
 });
 export const versionTime = (value: string) => versionDate.format(new Date(value));
+// Put the complete date and time first in native mobile selectors, even if the label is truncated.
+const compactVersionDate = new Intl.DateTimeFormat('ru-RU', {
+  timeZone: 'Europe/Moscow',
+  dateStyle: 'short',
+  timeStyle: 'medium',
+});
+export const versionOptionTime = (value: string) => compactVersionDate.format(new Date(value));

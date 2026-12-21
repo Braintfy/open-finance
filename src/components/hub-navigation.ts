@@ -1,6 +1,6 @@
 // PURPOSE: Shared destinations for the sidebar, visibility settings and command palette.
 import {
-  ArrowRightLeft, BarChart3, Calculator, Cpu, Inbox, LayoutDashboard, LayoutGrid,
+  ArrowRightLeft, BarChart3, Calculator, Cpu, FileArchive, Inbox, LayoutDashboard, LayoutGrid,
   Settings, Shield, Sparkles, Store, UserRoundX, Wallet, Warehouse,
 } from 'lucide-react';
 
@@ -20,6 +20,7 @@ const MAIN_NAV: NavItem[] = [
   { key: 'unit-economics', href: '/app/unit-economics', label: 'Юнит-экономика', icon: Calculator, description: 'Калькулятор маржи и плановой прибыли' },
   { key: 'warehouse', href: '/app/warehouse', label: 'Склад', icon: Warehouse, description: 'Остатки, документы и себестоимость товаров' },
   { key: 'marketplaces-ozon', href: '/app/marketplaces/ozon', label: 'Аналитика', icon: BarChart3, description: 'Ozon · оплаты покупателей, возвраты и расходы' },
+  { key: 'ozon-export', href: '/app/marketplaces/transfer/export', label: 'Импорт и экспорт', icon: FileArchive, description: 'Карточки Ozon, версии на сервере, файлы для WB и Яндекс Маркета, выгрузка отзывов, фото, видео, ZIP, CSV, YML, XLSX' },
   { key: 'product-transfer', href: '/app/marketplaces/transfer', label: 'Перенос товаров', icon: ArrowRightLeft, description: 'Карточки из Ozon в Wildberries, шаблоны и остатки' },
   { key: 'boards', href: '/app/boards', label: 'Мои доски', icon: LayoutGrid, description: 'Персональные страницы с блоками' },
   { key: 'marketplace', href: '/app/marketplace', label: 'Маркет блоков', icon: Store, description: 'Каталог блоков и шаблонов' },
@@ -34,5 +35,5 @@ export const ADMIN_NAV: NavItem[] = [
 ];
 
 export function mainNavigation(canTransfer: boolean) {
-  return MAIN_NAV.filter((item) => canTransfer || item.key !== 'product-transfer');
+  return MAIN_NAV.filter((item) => canTransfer || (item.key !== 'product-transfer' && item.key !== 'ozon-export'));
 }

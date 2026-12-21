@@ -7,7 +7,7 @@
 import { Calculator, Sigma, TrendingUp, ChevronDown } from 'lucide-react';
 import { useContext, useMemo } from 'react';
 import { z } from 'zod';
-import type { BlockDef, BlockRenderProps, BlockSettingsFormProps } from '../types';
+import { MAX_BLOCK_FORMULA, type BlockDef, type BlockRenderProps, type BlockSettingsFormProps } from '../types';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
@@ -25,7 +25,7 @@ import {
   useBlockValuePublisher,
 } from '../values';
 import { BlockValuesContext } from '../values';
-import { sourcePage } from '../computed-values';
+import { computedFormat, sourcePage } from '../computed-values';
 import { usePagePeriod } from '../page-period-context';
 import { useBlockSources } from '../use-block-sources';
 
@@ -47,14 +47,13 @@ function formatPercent(value: number): string {
 // ============================================================================
 
 const ComputedConfig = z.object({
-  showKopecks: z.boolean().nullable().default(null),
-  title: z.string().optional(),
+  showKopecks: z.boolean().nullable().catch(null),
+  title: z.string().optional().catch(undefined),
   /** Формат вывода: auto = смотрим moneyFields у источников. */
-  format: z.enum(['auto', 'rub', 'int', 'percent']).default('auto'),
-  /** Выражение для aggregation='formula' (см. types.ts). */
-  expression: z.string().optional(),
+  format: z.preprocess(computedFormat, z.enum(['auto', 'rub', 'int', 'percent'])),
+  expression: z.string().optional().catch(undefined),
   /** Подзаголовок (опционально). */
-  subtitle: z.string().optional(),
+  subtitle: z.string().optional().catch(undefined),
 });
 
 type Cfg = z.infer<typeof ComputedConfig>;
@@ -403,21 +402,22 @@ function ComputedSettingsForm({ config, onChange }: BlockSettingsFormProps) {
           cols={4}
         />
         <p className="text-[11px] text-muted-foreground">
-          «Авто» — определяется по типу источников (money/число) и aggregation.
+          В режиме «Авто» формат зависит от единиц измерения источников и способа расчёта.
         </p>
       </div>
 
       <div className="space-y-1.5">
-        <Label>Формула (для aggregation = formula)</Label>
+        <Label>Формула</Label>
         <Input
+          maxLength={MAX_BLOCK_FORMULA}
           value={cfg.expression ?? ''}
           onChange={(e) => set('expression', e.target.value || undefined)}
           placeholder="например: (a + b) * 0.13"
           spellCheck={false}
         />
         <p className="text-[11px] text-muted-foreground">
-          Переменные: <code>a</code> = источник 1, <code>b</code> = источник 2, …
-          Операторы: + - * / ( ) %. Используйте aggregation = «formula» во вкладке Связи.
+          В разделе «Связи» выберите «Формула». <code>a</code> соответствует первому источнику, <code>b</code> — второму.
+          Для 13% от суммы используйте <code>(a + b) * 0,13</code>. Знак % даёт остаток от деления.
         </p>
       </div>
 
@@ -430,7 +430,7 @@ export const ComputedSumBlock: BlockDef = {
   type: 'computed.sum',
   displayName: 'Агрегация (формула)',
   description:
-    'Считает sum/avg/min/max/median/variance/first/last/formula из значений других блоков. Excel-style ссылки между блоками.',
+    'Считает сумму, среднее, медиану и другие показатели по данным выбранных блоков. Можно задать свою формулу.',
   category: 'custom',
   icon: Sigma,
   defaultSize: { w: 4, h: 2 },

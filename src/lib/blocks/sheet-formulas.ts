@@ -1,4 +1,5 @@
 // PURPOSE: Evaluate linked Excel cells and sheets with identical missing-data and money semantics.
+import { simpleMathEval } from './arithmetic';
 import FormulaParser, { MAX_COLUMN, MAX_ROW } from 'fast-formula-parser';
 import { bindFormula, formulaMoney, moneyReference, type FormulaValues } from './source-values';
 
@@ -29,15 +30,8 @@ function compute(raw: string, links: FormulaValues, moneyRefs?: MoneyRefs, grid?
   if (missing) return { value: null, money: unit() };
   // Existing workbooks also accept numeric ** and remainder expressions.
   // Keep this path strictly arithmetic, without identifiers or linked text.
-  if (/^[\d\s+*/().%\-]+$/.test(bound.expression) && !/\/[*\/]/.test(bound.expression)) {
-    try {
-      const n = new Function('return (' + bound.expression + ')')();
-      if (typeof n === 'number' && Number.isFinite(n)) return { value: n, money: unit() };
-    } catch {
-      // Excel postfix percentages and other spreadsheet syntax go through the parser.
-    }
-  }
-
+  const n = simpleMathEval(bound.expression);
+  if (n !== null) return { value: n, money: unit() };
   function read(row: number, col: number) {
     const cell = grid!.read(row, col);
     money ||= cell.money;

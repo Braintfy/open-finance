@@ -20,7 +20,7 @@
 - [intelligence](areas/intelligence.md) — Prompts, model calls, vision and mail
 - [money](areas/money.md) — Costs, inventory, taxes, prices and money
 - [operations](areas/operations.md) — Deploy, verify a release or recover
-- [ozon-export](areas/ozon-export.md) — Full card or review export, local media and CSV
+- [ozon-export](areas/ozon-export.md) — Server versions, WB XLSX, Market YML, reviews, local media and CSV
 - [sellers](areas/sellers.md) — Seller, Performance and analytics pipelines
 - [storage](areas/storage.md) — Schemas, isolation and data upgrades
 

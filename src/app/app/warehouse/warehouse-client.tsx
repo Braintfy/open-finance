@@ -85,7 +85,7 @@ export function WarehouseClient({ tenantId, workspaceId, initialBlocks, canEdit 
       {tab === 'costs' ? <CostsPanel key={JSON.stringify([costSearch(costQuery).toString(), focus, sku])}
         query={sku} scope={costQuery} focus={focus} openStock={setOpening} /> :
         tab === 'ozon' ? <StockOzonPanel key={JSON.stringify([costQuery.accountId, cases])} cases={cases} shop={costQuery.accountId ?? ''} openStock={() => setOpening('')} /> :
-        tab === 'sites' ? <SitePanel key={tenantId} canEdit={canEdit} openStock={setOpening} /> :
+        tab === 'sites' ? <SitePanel key={tenantId + ':' + search.get('focus')} focus={search.get('focus')} canEdit={canEdit} openStock={setOpening} /> :
         <BlockGrid key={`${workspaceId ?? 'default'}:warehouse`} pageKey="warehouse" tenantId={tenantId}
           workspaceId={workspaceId} initialBlocks={initialBlocks} periodPanel="auto"
           periodPanelDescription="Период относится к журналу и пробелам в данных. Остатки показаны на текущий момент." />}

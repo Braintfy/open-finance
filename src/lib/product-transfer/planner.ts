@@ -1,4 +1,5 @@
 // PURPOSE: Build the same WB card preview and payload in the browser and on the server. No IO.
+import { validGtin, wbBarcode } from './barcodes';
 import { isDocumentField, planDocuments } from './documents';
 import {
   codeField,
@@ -15,20 +16,7 @@ import type { SourceProduct } from './ozon-catalog';
 import type { WbCharacteristic, WbUpload } from './wb-client';
 import { isTransferPhoto } from './wb-photo';
 
-const barcodePattern = /^[a-z0-9/*+@№%&$!=(){}[\]-]{1,30}$/i;
-const internalCode = /^(?:ozn|ozon)/i;
 const code = (s = '') => s.replace(/[.\s]/g, '');
-
-function validGtin(text: string) {
-  if (!/^(?:\d{8}|\d{12}|\d{13}|\d{14})$/.test(text) || /^0+$/.test(text)) return false;
-  return (
-    [...text]
-      .reverse()
-      .reduce((sum, digit, index) => sum + Number(digit) * (index % 2 ? 3 : 1), 0) %
-      10 ===
-    0
-  );
-}
 
 function maxLength(field: PlanField, max: number) {
   const count = field.value.length;
@@ -170,10 +158,7 @@ function sizeFields(product: SourceProduct, add: AddField, warnings: string[]) {
     ...new Set(
       product.barcodes
         .map((s) => s.trim())
-        .filter(
-          (value) =>
-            barcodePattern.test(value) && !internalCode.test(value) && value !== product.sku,
-        ),
+        .filter((value) => wbBarcode(value) && value !== product.sku),
     ),
   ];
   if (codes.length < product.barcodes.length)
@@ -191,10 +176,7 @@ function sizeFields(product: SourceProduct, add: AddField, warnings: string[]) {
   if (!barcode.value) {
     if (barcode.origin === 'empty') barcode.origin = 'wb';
     warnings.push('Баркод сгенерирует WB. Проверьте этикетку перед поставкой.');
-  } else if (
-    !skus.length ||
-    skus.some((c) => !barcodePattern.test(c) || internalCode.test(c) || c === product.sku)
-  ) {
+  } else if (!skus.length || skus.some((c) => !wbBarcode(c) || c === product.sku)) {
     barcode.issue = 'До 30 знаков без пробелов, кириллицы и служебных кодов Ozon.';
   } else if (new Set(skus).size !== skus.length) barcode.issue = 'Уберите повторяющиеся баркоды.';
   const gtin = add({

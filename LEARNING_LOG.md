@@ -469,3 +469,9 @@
 - A refunded sale and an unsold unit can coexist on first import. Before posting, prove the full purchase against the original FBS posting. Preserve initial and latest assessments. Recheck disappearing terminal events and flag potential losses after opening. Covered by `stock-ozon` and `check-stock-cases-db`.
 - A valid snapshot may contain an expired observation. Check both time bounds. Keep Pause independent from comparison and discard in-flight responses after revision changes. Covered by `site-stock` and `check-site-stock-db`.
 - Isolate website credentials at the source, check the local service owner before sending its bearer and project the approved storefront only. Exercise the SSH forced command and data contract independently. See `test_site_export.py` and `docs/RESTOREMIND_STOCK.md`.
+
+## 2026-12-21 · Catalog versions, website reconciliation and saved workspaces
+
+- FBS article and warehouse checks need explicit zero rows. Fetch pinned offers even when the summary is zero. A public variant and a warehouse pool can legitimately disagree. Retain both and require review. See `site-stock` and `ozon-fbs-stocks-map`.
+- A partial catalog download can hide duplicate barcodes. Inspect the full version before filtering. Keep the actor, store and version fixed while refreshing history. See `ozon-export-catalog` and `ozon-export-history`.
+- Node-only formula tests missed a production CSP failure. Share bounded arithmetic and verify a computed result after a real browser save and reload. Preserve old expressions, money units, cell references and hidden sections. See `analytics-formulas`, `blockgrid-responsive` and `block-import-export`.

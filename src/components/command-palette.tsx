@@ -5,7 +5,7 @@
 import { Command } from 'cmdk';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { FileArchive, Moon, Plus, Search, Sun, Warehouse } from 'lucide-react';
+import { Moon, Plus, Search, Sun, Warehouse } from 'lucide-react';
 import { mainNavigation, type NavItem } from '@/components/hub-navigation';
 import { useTheme } from 'next-themes';
 
@@ -55,10 +55,6 @@ export function CommandPalette({ canTransfer }: { canTransfer: boolean }) {
     ...mainNavigation(canTransfer),
     { key: 'warehouse-costs', href: '/app/warehouse?tab=costs', label: 'Себестоимость товаров', icon: Warehouse, description: 'Склад, закупки, затраты, COGS' },
   ];
-  if (canTransfer) destinations.push({
-    key: 'ozon-export', href: '/app/marketplaces/transfer/export', label: 'Выгрузка Ozon для сайта',
-    icon: FileArchive, description: 'Выгрузка карточек, отзывы, фото, видео, архив ZIP, CSV, JSON',
-  });
   const actions: CommandAction[] = [
     ...destinations.map((item) => ({
       id: `nav-${item.key}`,

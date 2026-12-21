@@ -5,7 +5,7 @@ import { canTransfer } from '@/lib/product-transfer/queries';
 import { ExportPage } from '@/components/ozon-export/export-page';
 
 export const metadata = {
-  title: 'Выгрузка Ozon для сайта',
+  title: 'Импорт и экспорт',
   robots: { index: false, follow: false },
 };
 
@@ -14,7 +14,7 @@ export default async function Page() {
   if (!(await canTransfer(ctx))) {
     return (
       <section className="rounded-xl border bg-card p-6">
-        <h1 className="text-xl font-semibold">Выгрузка Ozon</h1>
+        <h1 className="text-xl font-semibold">Импорт и экспорт</h1>
         <p>Войдите как владелец или администратор магазина.</p>
       </section>
     );

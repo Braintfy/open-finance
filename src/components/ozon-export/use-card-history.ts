@@ -17,7 +17,7 @@ export const cardOptions: ExportOptions = {
   videos: true,
 };
 
-export function isCapture({ options }: ExportJob) {
+export function isCapture({ options }: Pick<ExportJob, 'options'>) {
   return (
     options.source === 'api' &&
     options.scope === 'products' &&
@@ -42,7 +42,7 @@ const failure = 'Не удалось открыть историю. Провер
 export function useCardHistory<R extends VersionRequest>(request: R, revision = '') {
   type Data = Results[R['action']];
   const [attempt, setAttempt] = useState(0);
-  const [reply, setReply] = useState<{ key: string; error?: string; data?: Data }>();
+  const [reply, setReply] = useState<{ body: string; key: string; error?: string; data?: Data; status?: number }>();
   const body = JSON.stringify(request);
   const key = JSON.stringify([body, revision, attempt]);
   useEffect(() => {
@@ -64,11 +64,11 @@ export function useCardHistory<R extends VersionRequest>(request: R, revision = 
         if (!mounted) return;
         setReply(
           response.ok && result.ok && result.data
-            ? { key, data: result.data }
-            : { key, error: result.error || failure },
+            ? { body, key, data: result.data }
+            : { body, key, error: result.error || failure, status: response.status },
         );
       } catch {
-        if (mounted) setReply({ key, error: failure });
+        if (mounted) setReply({ body, key, error: failure });
       } finally {
         clearTimeout(timeout);
       }
@@ -83,7 +83,9 @@ export function useCardHistory<R extends VersionRequest>(request: R, revision = 
   const loading = reply?.key !== key;
   return {
     loading,
-    data: loading ? undefined : reply?.data,
+    // Keep this shop's version selector mounted during background refresh only.
+    data: !loading || (request.action === 'versions' && reply?.body === body) ? reply?.data : undefined,
+    zipOnly: !loading && reply?.status === 413,
     error: loading ? undefined : reply?.error,
     retry: () => setAttempt((n) => n + 1),
   };

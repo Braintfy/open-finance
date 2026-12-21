@@ -9,7 +9,7 @@ export type Binding = {
   poolId: string; active: boolean; revision: string; identity: string;
   itemId: string | null; linkId: string | null; qty: number;
 };
-export type Fbs = { account: string; sku: string; offer: string; warehouse: string };
+export type Fbs = { account: string; sku: string; offer: string; warehouse: string; free?: number; fetched?: string };
 
 const hash = (parts: unknown) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 export function identity(p: FeedRow) {
@@ -20,12 +20,12 @@ const key = (offer: string, warehouse: string) => JSON.stringify([offer, warehou
 const skuKey = (account: string, sku: string, offer: string) => JSON.stringify([account, sku, offer]);
 
 // A second account or SKU disqualifies a suggestion even when only one has a local mapping.
-export function matcher(catalog: CostCatalog, stocks: Fbs[], day: string) {
-  const index = new Map<string, string | null>();
+function matcher(catalog: CostCatalog, stocks: Fbs[], day: string) {
+  const index = new Map<string, Fbs | null>();
   for (const r of stocks) {
     const k = key(r.offer, r.warehouse);
-    const value = skuKey(r.account, r.sku, r.offer);
-    index.set(k, index.has(k) && index.get(k) !== value ? null : value);
+    // Multiple rows for one article and warehouse are ambiguous, even at zero.
+    index.set(k, index.has(k) ? null : r);
   }
   const eligible = new Map<string, CostLink | null>();
   for (const l of catalog.links.values()) {
@@ -33,10 +33,11 @@ export function matcher(catalog: CostCatalog, stocks: Fbs[], day: string) {
     const k = skuKey(l.account, l.sku, l.offer);
     eligible.set(k, eligible.has(k) ? null : l);
   }
-  return (p: FeedRow): SiteTarget | null => {
+  return (p: FeedRow): { target: SiteTarget; directFbs: SiteRow['directFbs'] } | null => {
     if (p.siteOnly) return null;
-    const k = index.get(key(p.offerId, p.warehouseId));
-    const l = k && eligible.get(k);
+    const stock = index.get(key(p.offerId, p.warehouseId));
+    if (!stock) return null;
+    const l = eligible.get(skuKey(stock.account, stock.sku, stock.offer));
     if (!l || !l.sku) return null;
     const recipe = effectiveParts(l.recipes, day, { itemId: l.itemId, qty: l.qty });
     if (!recipe.length) return null;
@@ -46,13 +47,21 @@ export function matcher(catalog: CostCatalog, stocks: Fbs[], day: string) {
     for (const part of recipe) {
       const item = catalog.items.get(part.itemId);
       if (!item?.active || part.qty < 1 || !Number.isSafeInteger(part.qty)) return null;
-      parts.push({ sku: item.sku, name: item.name, qty: part.qty });
+      parts.push({
+        itemId: item.id, sku: item.sku, name: item.name, qty: part.qty, needsOpening: !catalog.starts.has(item.id),
+      });
       qty += part.qty;
       if (!catalog.starts.has(item.id)) own = null;
       else if (own !== null) own = Math.min(own, Math.max(0, Math.floor(item.own / part.qty)));
     }
     if (qty > 100_000) return null;
-    return { kind: 'ozon', id: l.id, sku: l.sku, name: l.name, shop: l.shop, qty, own, parts };
+    const fetchedAt = new Date(Number(stock.fetched));
+    const directFbs = stock.free != null && Number.isSafeInteger(stock.free) && Number.isFinite(fetchedAt.getTime())
+      ? { free: stock.free, fetchedAt: fetchedAt.toISOString() } : null;
+    return {
+      target: { kind: 'ozon', id: l.id, sku: l.sku, name: l.name, shop: l.shop, qty, own, parts },
+      directFbs,
+    };
   };
 }
 
@@ -69,7 +78,7 @@ export function rowsFor(
   const match = matcher(catalog, stocks, day);
   return pools.map(p => {
     const b = bound.get(p.poolId);
-    const candidate = match(p);
+    const { target: candidate = null, directFbs = null } = match(p) ?? {};
     const attention: string[] = [];
     const observed = p.observedAt && new Date(p.observedAt * 1000);
     const expired = !!observed && stale(observed, now);
@@ -81,7 +90,9 @@ export function rowsFor(
         if (b.itemId && !b.linkId) linked = manualTarget(catalog.items.get(b.itemId), b.qty, catalog);
         if (b.linkId && !b.itemId && candidate?.id === b.linkId) linked = candidate;
       }
-      if (!linked) attention.push('Изменилась группа или товар. Подтвердите привязку заново.');
+      if (!linked) attention.push(b.identity === group && b.linkId && !candidate
+        ? 'Привязка сохранена. Не удалось подтвердить товар на складе FBS.'
+        : 'Изменилась группа или товар. Подтвердите привязку заново.');
     }
     if (status === 'unknown') attention.push('Сайт пока не передал остаток.');
     if (status === 'needs_baseline') attention.push('На сайте нужен начальный остаток.');
@@ -98,8 +109,8 @@ export function rowsFor(
       ...p, status, observedAt: observed ? observed.toISOString() : null,
       ozonAvailable: expired ? null : p.ozonAvailable,
       websiteAvailable: status === 'ready' ? p.websiteAvailable : null,
-      attention, fingerprint, linkRevision: b?.revision ?? null,
-      hasBinding: !!b?.active, linked, suggested: linked ? null : candidate,
+      directFbs, attention, fingerprint, linkRevision: b?.revision ?? null,
+      hasBinding: !!b?.active, linked, suggested: linked || status !== 'ready' ? null : candidate,
     };
   });
 }
@@ -110,8 +121,8 @@ export function counts(rows: SiteRow[]): SiteCounts {
     out.variants += r.mappings.length;
     out.shared += Number(r.shared);
     out.ready += Number(r.status === 'ready');
-    out.linked += Number(!!r.linked);
-    out.suggested += Number(!!r.suggested);
+    out.linked += Number(r.hasBinding);
+    out.suggested += Number(!r.hasBinding && !!r.suggested);
     out.attention += Number(!!r.attention.length);
     out.held += r.held;
     out.pendingReturns += r.pendingReturns;
@@ -124,9 +135,19 @@ export function pageOf(rows: SiteRow[], view: { q: string; filter: SiteFilter; p
   const filter = view.filter;
   const selected = rows.filter(r => {
     if (filter === 'attention' && !r.attention.length || filter === 'shared' && !r.shared ||
-      filter === 'suggested' && !r.suggested || filter === 'linked' && !r.linked || filter === 'unlinked' && r.linked) return false;
+      filter === 'suggested' && (r.hasBinding || !r.suggested) ||
+      filter === 'linked' && !r.hasBinding || filter === 'unlinked' && r.hasBinding) return false;
+    const check = r.comparison;
+    if (filter === 'unavailable' && r.status === 'ready' || filter === 'article' && !check?.exactArticle ||
+      ((filter === 'same' || filter === 'different' || filter === 'missing') && (!check?.exactArticle || check.match !== filter)) ||
+      filter === 'conflict' && check?.match !== 'other' || filter === 'packs' && !check?.bundleHint && !check?.packMismatch ||
+      filter === 'site' && !r.siteOnly || filter === 'unlisted' && !check?.unlisted ||
+      filter === 'opening' && r.linked?.own !== null) return false;
     const target = r.linked ?? r.suggested;
     return !q || [r.label, r.poolId, r.offerId, r.warehouseId, target?.name, target?.sku, target?.shop,
+      check?.card?.name, check?.card?.sku, ...(check?.card?.barcodes ?? []),
+      ...(check?.alternatives.flatMap(a => [a.offer, a.name, a.sku, ...a.barcodes]) ?? []),
+      ...(check?.listings.flatMap(l => [l?.name, l?.sku]) ?? []),
       ...r.mappings.flatMap(m => [m.productId, m.variantId])].some(t => t?.toLowerCase().includes(q));
   });
   const pages = Math.max(1, Math.ceil(selected.length / 24));

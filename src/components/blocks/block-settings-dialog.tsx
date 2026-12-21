@@ -22,6 +22,7 @@ import type {
   SourceBinding,
 } from '@/lib/blocks/types';
 import { ACCENT_COLORS, ICON_NAMES } from '@/lib/blocks/types';
+import { blockSettingsConfig } from '@/lib/blocks/computed-values';
 import { resolveIcon } from '@/lib/blocks/icon-resolver';
 import { cn } from '@/lib/utils';
 import { BlockReferencePicker } from './block-reference-picker';
@@ -70,6 +71,7 @@ export function BlockSettingsDialog({
       ? 'links'
       : 'style';
   const [tab, setTab] = useState<TabKey>(initialTab);
+  const settings = blockSettingsConfig(instance);
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
@@ -130,12 +132,12 @@ export function BlockSettingsDialog({
                 />
               )}
               <def.SettingsForm
-                config={instance.config ?? {}}
+                config={settings.config}
                 instance={instance}
                 pageKey={pageKey}
                 allBlocks={allBlocks}
                 blockLabels={blockLabels}
-                onChange={(config) => onChange({ config })}
+                onChange={(config) => onChange(settings.patch(config))}
               />
             </div>
           )}
