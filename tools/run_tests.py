@@ -23,7 +23,7 @@ decimal-resolution fill-handle formula-pick-mode kpi-grid-config metrics-allocat
 metrics-formulas metrics-lines metrics-period metrics-resolve-link metrics-tax metrics-tax-profile
 my-store-compute ozon-accruals-map ozon-ai-insights-parse ozon-analytics ozon-analytics-window
 ozon-cluster-agg ozon-fbs-stocks-map ozon-import-mapping ozon-last-sync ozon-orders-map
-ozon-export-archive ozon-export-certificates ozon-export-csv ozon-export-jobs ozon-export-media ozon-export-products
+market-read ozon-export-archive ozon-export-certificates ozon-export-csv ozon-export-history ozon-export-jobs ozon-export-media ozon-export-products
 ozon-export-reviews ozon-export-site
 ozon-perf-campaigns ozon-perf-client ozon-perf-expense ozon-perf-period ozon-realization-map
 ozon-sales ozon-sync-diff ozon-sync-incremental ozon-sync-presets ozon-upsert page-period-context

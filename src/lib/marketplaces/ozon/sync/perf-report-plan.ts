@@ -5,8 +5,9 @@ import { expenseTypeResolver, resolveCpoDay, type ExpensePart } from '../perf-ex
 import { OzonPerfApiError, OzonPerfDeadlineError } from '../performance/client';
 import {
   isCpoDailyHeader, isSkuStatsHeader, parseCpoDailyRow, parseCsv, parsePhraseRow, parseSkuStatsRow,
-  PerformanceReportError, type ExpenseDailyRow,
+  PerformanceReportError, PerformanceReportFailedError, PerformanceReportPendingError, type ExpenseDailyRow,
 } from '../performance/endpoints';
+import type { PerformanceReportQueue } from '../performance/report-history';
 import { MAX_PERF_WINDOW_DAYS, type PerfPeriod } from './perf-period';
 import type { StageContext } from './types';
 
@@ -77,6 +78,8 @@ export async function collectReports<T>(
 /** Never propagate external payloads, request URLs, campaign IDs or database errors. */
 export function safePerfError(error: unknown) {
   if (error instanceof OzonPerfDeadlineError) return new OzonPerfDeadlineError().message;
+  if (error instanceof PerformanceReportPendingError) return new PerformanceReportPendingError().message;
+  if (error instanceof PerformanceReportFailedError) return new PerformanceReportFailedError().message;
   if (error instanceof PerformanceReportError) return new PerformanceReportError().message;
   if (error instanceof OzonPerfApiError && Number.isInteger(error.status) && error.status >= 400 && error.status < 600) {
     return 'Ozon Performance отклонил запрос (HTTP ' + error.status + ').';
@@ -130,7 +133,7 @@ function campaignAdjustment(raw: Record<string, string>) {
   const present = Object.entries(raw).filter(([, v]) => v.trim());
   const charge = present.find(([k]) => /^расход(?:,?\s*₽)?(?:,?\s*с ндс)?$/i.test(k));
   verify(present.length === 2 && charge);
-  const amount = charge[1].replace(/\s/g, '').replace(',', '.');
+  const amount = charge[1].replace(/[ \u00a0\u202f]/g, '').replace(',', '.');
   verify(/^[+-]?\d{1,12}(?:\.\d{1,2})?$/.test(amount));
   return Math.round(Number(amount) * 100);
 }
@@ -328,6 +331,7 @@ export function correctionKey(scope: Scope, id: string, day: string) {
   return JSON.stringify([scope.tenantId, scope.accountId, id, day]);
 }
 export type PerfReportSnapshot = {
+  queue?: PerformanceReportQueue;
   corrections?: Map<string, CampaignCorrection | null>;
   expense?: {
     key: string;

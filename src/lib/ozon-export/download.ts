@@ -21,31 +21,35 @@ export function rangeFor(header: string | null, size: number) {
 }
 
 export async function archiveResponse(req: Request, job: ExportJob, file: FileHandle) {
+  const date = job.startedAt.slice(0, 10);
+  const name = 'ozon-' + job.options.scope + '-' + date + '-' + job.id.slice(0, 8) + '.zip';
+  return sendRange(req, file, job.bytes, 0, 'application/zip', 'attachment; filename="' + name + '"');
+}
+
+export async function sendRange(req: Request, file: FileHandle, size: number, offset: number, mime: string, disposition: string) {
   const header = req.headers.get('range');
-  const range = rangeFor(header, job.bytes);
+  const range = rangeFor(header, size);
   if (!range) {
     await file.close();
     return new Response(null, {
       status: 416,
-      headers: { ...privateHeaders, 'Content-Range': 'bytes */' + job.bytes },
+      headers: { ...privateHeaders, 'Content-Range': 'bytes */' + size },
     });
   }
   const { start, end } = range;
-  const date = job.startedAt.slice(0, 10);
-  const name = 'ozon-' + job.options.scope + '-' + date + '-' + job.id.slice(0, 8) + '.zip';
   const headers = {
     ...privateHeaders,
-    'Content-Type': 'application/zip',
-    'Content-Disposition': 'attachment; filename="' + name + '"',
+    'Content-Type': mime,
+    'Content-Disposition': disposition,
     'Accept-Ranges': 'bytes',
     'Content-Length': String(end - start + 1),
-    ...(header && { 'Content-Range': 'bytes ' + start + '-' + end + '/' + job.bytes }),
+    ...(header && { 'Content-Range': 'bytes ' + start + '-' + end + '/' + size }),
   };
   if (req.method === 'HEAD') {
     await file.close();
     return new Response(null, { status: header ? 206 : 200, headers });
   }
-  const stream = file.createReadStream({ start, end, autoClose: true, signal: req.signal });
+  const stream = file.createReadStream({ start: offset + start, end: offset + end, autoClose: true, signal: req.signal });
   const body = Readable.toWeb(stream, {
     strategy: { highWaterMark: 512 * 1024, size: (chunk) => chunk.byteLength },
   });

@@ -160,6 +160,32 @@ check_storage() {
     if (stale) console.log("WARN export cache contains expired files");
     if (parts) console.log("WARN export in progress or incomplete");
   ' "$HOME/.openfinance-ozon-exports" || warn "cannot verify private export cache"
+  # Durable product-only versions have no TTL. Inspect pairs and permissions without reading their contents.
+  node -e '
+    const fs=require("fs"), path=require("path"), dir=process.argv[1];
+    if (!fs.existsSync(dir)) process.exit(0);
+    const check=s=>process.platform==="win32" || (s.uid===process.getuid() && !(s.mode & 63));
+    const st=fs.lstatSync(dir);
+    if (!st.isDirectory() || !check(st)) process.exit(1);
+    const pairs=new Map(), scopes=new Map();
+    let bytes=0, count=0, partial=false;
+    for (const name of fs.readdirSync(dir)) {
+      if (!/^[a-f0-9]{64}-[0-9a-f-]{36}\.(zip|json|json\.part)$/.test(name)) continue;
+      const entry=fs.lstatSync(path.join(dir,name));
+      if (!entry.isFile() || !check(entry)) process.exit(1);
+      if (name.endsWith(".part")) { partial=true; continue; }
+      const [id,ext]=name.split("."), key=id.slice(0,64);
+      pairs.set(id,(pairs.get(id)||0)+1);
+      if (ext==="zip") {
+        count++; bytes+=entry.size;
+        scopes.set(key,(scopes.get(key)||0)+1);
+      }
+    }
+    console.log("INFO product versions "+count+", MiB "+Math.ceil(bytes/1024**2));
+    if (partial || [...pairs.values()].some(n=>n!==2)) console.log("WARN incomplete product archive pair");
+    if (bytes>48*1024**3 || count>512 || [...scopes.values()].some(n=>n>180)) console.log("WARN product history exceeds configured limits");
+    else if (bytes>43*1024**3 || count>=460 || [...scopes.values()].some(n=>n>=162)) console.log("WARN product history near capacity");
+  ' "$HOME/.openfinance-ozon-history" || warn "cannot verify private product history"
   if [ -e "$OF_STATE_DIR/deploy.lock" ] || [ -L "$OF_STATE_DIR/deploy.lock" ]; then
     warn "deploy lock present"
   fi

@@ -257,17 +257,27 @@ export async function getReportStatus(
   };
 }
 
-/**
- * Опрашивает статус отчёта пока он не будет OK или ERROR.
- * Возвращает ссылку (или бросает).
- */
+/** Ozon can still be occupying the account's only export slot. No further submissions this run. */
+export class PerformanceReportPendingError extends Error {
+  constructor() {
+    super('Ozon Performance ещё не подтвердил готовность отчёта. Повторите синхронизацию позже.');
+  }
+}
+
+/** The exporter explicitly returned ERROR, so its slot is free. */
+export class PerformanceReportFailedError extends Error {
+  constructor() {
+    super('Ozon Performance завершил формирование отчёта с ошибкой.');
+  }
+}
+
+/** Bound both poll count and wall time. Only scheduled jobs slow down after the first five minutes. */
 export async function waitForReport(
   client: OzonPerformanceClient,
   uuid: string,
   opts: { maxAttempts?: number; intervalMs?: number; deadlineAt?: number } = {},
 ): Promise<string> {
-  const maxAttempts = opts.maxAttempts ?? 60; // ~10 минут при 10s интервале
-  const intervalMs = opts.intervalMs ?? 10_000;
+  const maxAttempts = opts.maxAttempts ?? 60;
   const deadline = Math.min(opts.deadlineAt ?? Infinity, client.deadlineAt ?? Infinity);
   for (let i = 0; i < maxAttempts; i += 1) {
     if (Date.now() >= deadline) throw new OzonPerfDeadlineError();
@@ -277,12 +287,14 @@ export async function waitForReport(
       check(link);
       return link;
     }
-    if (state === 'ERROR') throw new Error('Ozon не сформировал отчёт.');
+    if (state === 'ERROR') throw new PerformanceReportFailedError();
+    check(state === 'NOT_STARTED' || state === 'IN_PROGRESS');
     if (i + 1 === maxAttempts) break;
+    const intervalMs = opts.intervalMs ?? (Number.isFinite(deadline) && i >= 30 ? 20_000 : 10_000);
     if (Date.now() + intervalMs >= deadline) throw new OzonPerfDeadlineError();
     await new Promise((r) => setTimeout(r, intervalMs));
   }
-  throw new Error('Ожидание отчёта Ozon завершилось по тайм-ауту.');
+  throw new PerformanceReportPendingError();
 }
 
 /** The CSV often omits campaign ID. Bind its only download key to the polled export. */
@@ -338,6 +350,8 @@ function check(value: unknown): asserts value {
 
 function requiredNumber(value: unknown, integer = false) {
   check(typeof value === 'number' || typeof value === 'string');
+  // A line break inside a quoted number must never turn "1\n2" into 12.
+  check(typeof value !== 'string' || !/[\r\n]/.test(value));
   const raw = String(value).trim().replace(/\s/g, '').replace(',', '.');
   const parsed = Number(raw);
   check(/^[+-]?\d+(?:\.\d+)?$/.test(raw) && Number.isSafeInteger(Math.round(parsed * 100)));
@@ -595,11 +609,28 @@ export function detectHeaderIndex(lines: string[]): number {
   return 0;
 }
 
+/** Preserve embedded CR/LF verbatim. An escaped pair of quotes leaves the quote state unchanged. */
+function csvRecords(text: string, strict: boolean) {
+  const records: string[] = [];
+  let start = text.startsWith('\uFEFF') ? 1 : 0;
+  let quoted = false;
+  for (let i = start; i <= text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '"') quoted = !quoted;
+    if (i < text.length && (quoted || (ch !== '\n' && ch !== '\r'))) continue;
+    if (i > start) {
+      if (strict) check(records.length < 150_000);
+      records.push(text.slice(start, i));
+    }
+    start = i + 1;
+  }
+  if (strict) check(!quoted && records.length > 0);
+  return records;
+}
+
 export function parseCsv(text: string, strict = false): Array<Record<string, string>> {
   if (strict) check(typeof text === 'string' && text.length > 0 && text.length <= 32 * 1024 * 1024 && !text.includes('\0'));
-  // Простой парсер: split строки и split по `;` с поддержкой кавычек.
-  const lines = text.split(/\r?\n/).filter((l) => l.length > 0);
-  if (strict) check(lines.length > 0 && lines.length <= 150_000);
+  const lines = csvRecords(text, strict);
   if (lines.length === 0) return [];
   const headerIdx = detectHeaderIndex(lines);
   const header = parseCsvLine(lines[headerIdx], strict).map((h) => h.trim());
@@ -647,6 +678,7 @@ function parseCsvLine(line: string, strict = false): string[] {
           i += 2;
           continue;
         }
+        if (strict) check(i + 1 === line.length || line[i + 1] === ';');
         inQuote = false;
         i += 1;
         continue;
@@ -656,11 +688,13 @@ function parseCsvLine(line: string, strict = false): string[] {
       continue;
     }
     if (ch === '"') {
+      if (strict) check(cur.length === 0);
       inQuote = true;
       i += 1;
       continue;
     }
     if (ch === ';') {
+      if (strict) check(out.length < 127);
       out.push(cur);
       cur = '';
       i += 1;
@@ -767,9 +801,11 @@ function spend(get: Field, strict: boolean) {
 /** The beta report publishes impressions and clicks only, by query, product and day. */
 export function parsePhraseRow(row: Record<string, string>) {
   const get = values(row);
-  // A buyer can paste tabs into the search input. Treat them as word separators.
-  const phrase = get('Поисковый запрос')?.replace(/\t/g, ' ').trim();
-  check(phrase && phrase.length <= 500 && !/[\u0000-\u001f]/.test(phrase));
+  // Only normalize pasted separators after parsing the complete quoted CSV field.
+  const query = get('Поисковый запрос')?.replace(/\r\n|[\r\n\t]/g, ' ');
+  check(query && !/[\u0000-\u001f\u007f]/.test(query));
+  const phrase = query.trim();
+  check(phrase && phrase.length <= 500);
   return {
     date: statsDate(get),
     campaignId: campaign(get, true),

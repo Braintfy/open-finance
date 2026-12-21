@@ -63,7 +63,7 @@ class MediaError extends Error {
 }
 
 // Detect the body independently of the URL suffix. Some CDNs negotiate WebP for .jpg.
-function identify(b: Buffer, kind: Kind): [string, string] {
+export function identify(b: Buffer, kind: Kind): [string, string] {
   const word = (offset: number) => b.toString('latin1', offset, offset + 4);
   const box =
     b.length >= 24 &&

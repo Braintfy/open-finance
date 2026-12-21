@@ -41,7 +41,7 @@ const invalid = () => new ExportIssue('Проверьте параметры в�
 const large = () =>
   new ExportIssue('Уменьшите объём запроса. Суммарный размер CSV не должен превышать 22 МиБ.', 413);
 
-async function bounded(req: Request, limit: number) {
+export async function bounded(req: Request, limit: number) {
   if (Number(req.headers.get('content-length')) > limit) throw large();
   const reader = req.body?.getReader();
   if (!reader) throw invalid();

@@ -7,6 +7,7 @@
 // - Никогда не логируем api_key
 
 import type { ZodSchema } from 'zod';
+import { foreignOzonCredential } from '@/lib/marketplaces/types';
 
 const BASE_URL = 'https://api-seller.ozon.ru';
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -122,6 +123,9 @@ export class OzonClient {
   private readonly deadline?: AbortSignal;
 
   constructor(creds: OzonCredentials & { deadlineAt?: number }) {
+    if (foreignOzonCredential(creds.apiKey) || foreignOzonCredential(creds.clientId)) {
+      throw new Error('Проверьте данные Ozon Seller.');
+    }
     this.creds = creds;
     this.deadlineAt = creds.deadlineAt;
     if (creds.deadlineAt !== undefined) {

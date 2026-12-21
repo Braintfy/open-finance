@@ -1,5 +1,5 @@
 // PURPOSE: Клиентский UI интеграций маркетплейсов.
-// - Список аккаунтов (Ozon)
+// - Подключение Ozon, ключи чтения Wildberries и Яндекс Маркета
 // - Создание/удаление/правка
 // - Тогглы «что синхронизировать»
 // - Тест подключения, ручная синхронизация, история job'ов
@@ -61,6 +61,7 @@ import {
   type OzonSyncSettings,
 } from '@/lib/marketplaces/types';
 import { OzonKeyHelp } from '@/components/integrations/ozon-key-help';
+import { MarketReader, type ReaderSettings } from '@/components/integrations/market-readers';
 
 type AccountPublic = {
   id: string;
@@ -112,9 +113,11 @@ type Job = {
 export function IntegrationsClient({
   initialAccounts,
   tenantPlan,
+  readers,
 }: {
   initialAccounts: AccountPublic[];
   tenantPlan: string;
+  readers: ReaderSettings | null | undefined;
 }) {
   const [allAccounts, setAccounts] = useState<AccountPublic[]>(initialAccounts);
   const accounts = allAccounts.filter((account) => account.marketplace === 'ozon');
@@ -137,15 +140,17 @@ export function IntegrationsClient({
 
   return (
     <div className="mx-auto max-w-[900px] space-y-4">
-      <div className="flex items-center justify-between gap-4 border-b border-border/60 pb-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 pb-3">
         <div className="min-w-0">
-          <h1 className="truncate text-lg font-semibold tracking-tight">
-            Интеграции маркетплейсов
-          </h1>
+          <h1 className="text-lg font-semibold tracking-tight">Интеграции</h1>
           <p className="text-xs text-muted-foreground">
-            Подключите Seller API магазинов для синхронизации цен, остатков и комиссий.
-            Ключ хранится в зашифрованном виде (AES-256-GCM).
+            Ключи хранятся на сервере в зашифрованном виде. Вводите их только здесь.
           </p>
+          <nav aria-label="Подключения" className="mt-2 flex flex-wrap gap-1">
+            <Button asChild size="sm" variant="outline"><a href="#ozon">Ozon</a></Button>
+            <Button asChild size="sm" variant="outline"><a href="#wb">Wildberries</a></Button>
+            <Button asChild size="sm" variant="outline"><a href="#yandex">Яндекс Маркет</a></Button>
+          </nav>
         </div>
         <Button
           size="sm"
@@ -157,11 +162,11 @@ export function IntegrationsClient({
               : undefined
           }
         >
-          <Plus /> Добавить магазин
+          <Plus /> Добавить Ozon
         </Button>
       </div>
 
-      <section>
+      <section id="ozon" className="scroll-mt-4">
         <div className="mb-2 flex items-center justify-between">
           <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
             Ozon Seller
@@ -210,16 +215,19 @@ export function IntegrationsClient({
         </AlertDescription>
       </Alert>
 
-      <section className="rounded-lg border bg-card p-4 text-sm">
-        <h2 className="font-medium">Wildberries</h2>
-        <p className="mt-1 text-xs text-muted-foreground">
-          {wbAccounts.length ? wbAccounts.map((a) => a.name).join(' · ') : 'Магазин пока не подключён.'}
-        </p>
-        <Link className="mt-2 inline-flex items-center gap-1 font-medium hover:underline" href="/app/marketplaces/transfer">
-          {wbAccounts.length ? 'Открыть перенос товаров' : 'Подключить WB для переноса товаров'}
-          <ChevronRight className="h-4 w-4" />
-        </Link>
-      </section>
+      <div className="space-y-2">
+        <MarketReader key={readers?.scope} provider="wb" settings={readers} premium={isPremium} />
+        <div className="rounded-lg border bg-muted/20 px-4 py-3 text-xs">
+          <Link className="inline-flex items-center gap-1 font-medium hover:underline" href="/app/marketplaces/transfer">
+            Перенос товаров из Ozon на WB <ChevronRight className="size-4" />
+          </Link>
+          <p className="mt-1 text-muted-foreground [overflow-wrap:anywhere]">
+            Для публикации используется отдельное подключение.
+            {!!wbAccounts.length && <> Магазины для переноса · {wbAccounts.map(a => a.name).join(' · ')}</>}
+          </p>
+        </div>
+      </div>
+      <MarketReader key={readers?.scope} provider="yandex" settings={readers} premium={isPremium} />
 
       {showCreate && (
         <CreateAccountDialog

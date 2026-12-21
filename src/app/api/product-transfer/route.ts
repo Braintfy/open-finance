@@ -5,12 +5,12 @@ import { requireTenantRoute, type TenantContext } from '@/lib/auth/guards';
 import { rateLimit, rateLimitResponse } from '@/lib/rate-limit';
 import { getWorkspaceScope } from '@/lib/workspaces/active';
 import {
-  canAddAccount,
   createAccount,
   decryptAccountApiKey,
   getAccount,
   updateAccount,
 } from '@/lib/marketplaces/queries';
+import { ReadIssue } from '@/lib/marketplaces/read-policy';
 import { OzonApiError, OzonClient } from '@/lib/marketplaces/ozon/client';
 import { readOzonPage } from '@/lib/product-transfer/ozon-catalog';
 import { WbClient, WbError } from '@/lib/product-transfer/wb-client';
@@ -72,11 +72,7 @@ async function verifySeller(wb: WbClient, token: string, expected?: string) {
 async function connect(ctx: TenantContext, input: Extract<TransferRequest, { action: 'connect' }>) {
   const { tenantId, userId } = ctx;
   const previous = input.accountId ? await account(tenantId, input.accountId, 'wb') : null;
-  if (!previous) {
-    const gate = await canAddAccount({ tenantId, marketplace: 'wb' });
-    if (!gate.allowed)
-      throw new TransferError(gate.reason ?? 'Достигнут лимит подключений WB.', 409);
-  }
+  // The account gate runs after WB resolves the seller. A reader may already use this identity.
   const apiKey = input.token.replace(/^Bearer +/i, '');
   const wb = new WbClient(apiKey);
   const seller = await verifySeller(wb, apiKey, previous?.clientId);
@@ -206,7 +202,7 @@ function failure(error: unknown): Extract<TransferReply, { ok: false }> {
   // Neither raw HTTP responses nor SQL/driver errors are safe to forward or log.
   let status = 500;
   let message = 'Не удалось завершить операцию. Перед повтором сверьте журнал переноса.';
-  if (error instanceof TransferError || error instanceof WbError) {
+  if (error instanceof TransferError || error instanceof WbError || error instanceof ReadIssue) {
     status = error.status >= 400 && error.status < 600 ? error.status : 502;
     message = error.message;
   } else if (error instanceof OzonApiError) {

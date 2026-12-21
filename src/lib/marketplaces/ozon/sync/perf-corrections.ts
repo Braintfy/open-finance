@@ -2,8 +2,8 @@
 import { and, eq, gte, lte, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { ozonPerfExpenseDaily as daily } from '@/lib/db/schema/marketplaces';
-import { OzonPerfDeadlineError, type OzonPerformanceClient } from '../performance/client';
-import { matchingReport } from '../performance/report-history';
+import { OzonPerfDeadlineError } from '../performance/client';
+import type { PerformanceReportQueue } from '../performance/report-history';
 import { submitStatisticsReport } from '../performance/endpoints';
 import { correctionKey, skuPlan, type CampaignCorrection, type DailyExpense } from './perf-report-plan';
 import type { StageContext } from './types';
@@ -14,20 +14,19 @@ type Review = Map<string, CampaignCorrection | null>;
 type Row = { date: string; expenseKopecks?: number };
 type Request = {
   ctx: StageContext;
-  client: OzonPerformanceClient;
+  queue: PerformanceReportQueue;
   part: PerfPeriod;
   campaignId: string;
-  history: unknown;
   latest: readonly DailyExpense[];
   rows: Row[];
   adjustment: number;
-  download: (client: OzonPerformanceClient, uuid: string) => Promise<string>;
+  fail: (cause: unknown) => void;
   warn: (message: string) => void;
 };
 
 /** A period-wide difference can select a daily export to check. It never proves a date on its own. */
 export async function confirmAdjustments({
-  ctx, client, part, campaignId, history, latest, rows, adjustment, download, warn,
+  ctx, queue, part, campaignId, latest, rows, adjustment, fail, warn,
 }: Request): Promise<Review> {
   const totals = new Map<string, { sum: number; count: number }>();
   for (const r of rows) {
@@ -68,10 +67,12 @@ export async function confirmAdjustments({
     const [date, t] = candidates[0];
     try {
       const one = { dateFrom: date, dateTo: date, windowDays: 1 };
-      const id = matchingReport(history, { ...one, kind: 'sku', campaignId }) ??
-        await submitStatisticsReport(client, { ...one, campaigns: [campaignId] });
+      const csv = await queue.csv(
+        () => submitStatisticsReport(queue.client, { ...one, campaigns: [campaignId] }),
+        { ...one, kind: 'sku', campaignId },
+      );
       const parsed: number[] = [];
-      const detail = skuPlan(await download(client, id), one, campaignId, (n) => parsed.push(n));
+      const detail = skuPlan(csv, one, campaignId, (n) => parsed.push(n));
       if (parsed[0] === delta && detail.length === t.count &&
           detail.reduce((sum, r) => sum + r.expenseKopecks, 0) === t.sum) {
         cleared.set(date, { kopecks: delta, skuSum: t.sum });
@@ -80,6 +81,7 @@ export async function confirmAdjustments({
     } catch (error) {
       if (error instanceof OzonPerfDeadlineError) throw error;
       // Keep validated SKU rows even if a separate one-day export is unavailable.
+      fail(error);
     }
   }
   warn('В отчёте есть корректировка без даты. В расходе магазина она уже учтена. Распределение по товарам не менялось.');

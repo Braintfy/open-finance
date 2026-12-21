@@ -4,6 +4,7 @@
 
 import { and, desc, eq, inArray, lt, or, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
+import { ordinaryAccount, reserveSeller } from './account-scope';
 import {
   lockSyncAccount, MIN_STALE_MINUTES, ownedJob, requireJobRecord, STALE_RUNNING_MINUTES, type SyncJobScope,
 } from './ozon/sync/job-scope';
@@ -47,7 +48,7 @@ export async function listAccounts(args: {
   tenantId: string;
   marketplace?: MarketplaceKind;
 }): Promise<MarketplaceAccount[]> {
-  const conds = [eq(marketplaceAccounts.tenantId, args.tenantId)];
+  const conds = [eq(marketplaceAccounts.tenantId, args.tenantId), ordinaryAccount];
   if (args.marketplace) {
     conds.push(eq(marketplaceAccounts.marketplace, args.marketplace));
   }
@@ -69,6 +70,7 @@ export async function getAccount(args: {
       and(
         eq(marketplaceAccounts.tenantId, args.tenantId),
         eq(marketplaceAccounts.id, args.id),
+        ordinaryAccount,
       ),
     )
     .limit(1);
@@ -135,6 +137,13 @@ export async function createAccount(input: {
     status: 'active',
     syncSettings: { ...DEFAULT_OZON_SYNC_SETTINGS, ...(input.syncSettings ?? {}) },
   };
+  if (input.marketplace === 'wb') {
+    return db.transaction(async tx => {
+      await reserveSeller(tx, input.tenantId, 'wb', input.clientId);
+      const [row] = await tx.insert(marketplaceAccounts).values(payload).returning();
+      return row;
+    });
+  }
   const [row] = await db.insert(marketplaceAccounts).values(payload).returning();
   return row;
 }
@@ -192,6 +201,7 @@ export async function updateAccount(args: {
       and(
         eq(marketplaceAccounts.tenantId, args.tenantId),
         eq(marketplaceAccounts.id, args.id),
+        ordinaryAccount,
       ),
     )
     .returning();
@@ -270,6 +280,7 @@ export async function deleteAccount(args: {
       and(
         eq(marketplaceAccounts.tenantId, args.tenantId),
         eq(marketplaceAccounts.id, args.id),
+        ordinaryAccount,
       ),
     );
 }

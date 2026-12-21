@@ -5,9 +5,9 @@ read_when: Seller, Performance and analytics pipelines
 owns: ["src/lib/marketplaces/**","src/components/marketplaces/**","src/app/api/marketplaces/**","src/app/app/marketplaces/ozon/**","src/app/app/settings/integrations/**","src/components/integrations/**","src/components/unit-economics/ozon-*","src/lib/db/schema/marketplaces.ts","src/lib/db/schema/ozon-*.ts","scripts/*ozon*.ts","scripts/test-analytics-*.ts","src/lib/blocks/catalog/unit-ozon-*","src/lib/blocks/analytics-*.ts","src/lib/metrics/ozon-sales*.ts","deploy/ozon-sync/**"]
 sources: ["docs/MARKETPLACES_OZON_PERFORMANCE.md",".cursor/rules/marketplaces.mdc","src/lib/marketplaces/ozon/sync/full.ts","scripts/sync-ozon-daily.ts"]
 guides: ["ozon"]
-tests: ["ozon-*","analytics-*","transfer-credentials","stock-ozon"]
-tags: ["ozon","seller","performance","ads","analytics","sync","озон","реклама","аналитика","синхронизация","выручка","удержания","удержания озона","сверка озона","сверка удержаний","реализация","отчёты озона","дрр","оплаты","settlement","realization","accruals"]
-updated: 2026-12-20
+tests: ["ozon-*","analytics-*","transfer-credentials","stock-ozon","market-read"]
+tags: ["wb","yandex","wildberries","вб","маркет","ozon","seller","performance","ads","analytics","sync","озон","реклама","аналитика","синхронизация","выручка","удержания","удержания озона","сверка озона","сверка удержаний","реализация","отчёты озона","дрр","оплаты","settlement","realization","accruals"]
+updated: 2026-12-21
 ---
 <!-- // PURPOSE: Ozon integrations and sync. -->
 # Ozon integrations and sync
@@ -26,3 +26,8 @@ seller accruals and profit have different meanings. Keep real figures and report
 
 For FBS receipts and sale costs use the [warehouse checks](../runbooks/finance.md). Loading accruals also
 refreshes physical receipt evidence. A financial refund alone cannot restock a seller shelf.
+
+For WB and Yandex Market read-only credentials see [access](access.md). Test issuer checks with
+mocked endpoints. Never use a live key in a test. These connections do not schedule sales imports.
+For Performance reuse only the exact campaign, kind and closed period. Check queued UUIDs before
+submitting. Test terminal failure, timeouts, embedded CSV newlines and scheduled recovery after review.

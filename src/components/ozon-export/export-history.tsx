@@ -22,8 +22,10 @@ import {
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog';
 import type { ExportJob } from '@/lib/ozon-export/types';
+import type { CardVersion } from '@/lib/ozon-export/history-types';
 import { jobTime, scopeLabel, sizeLabel } from './format';
 import type { useExports } from './use-exports';
+import { downloadUrl } from './use-card-history';
 
 const stageLabel: Record<ExportJob['stage'], string> = {
   checking: 'Проверяем данные',
@@ -55,8 +57,8 @@ function Stop({ cancel, disabled }: { cancel: () => void; disabled: boolean }) {
         <AlertDialogHeader>
           <AlertDialogTitle>Остановить сборку ZIP?</AlertDialogTitle>
           <AlertDialogDescription>
-            Незавершённый файл будет удалён. Ранее собранные архивы останутся доступными до конца
-            срока хранения.
+            Незавершённый файл будет удалён. Ранее сохранённые версии карточек останутся в истории.
+            Срок хранения временных ZIP не изменится.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -70,10 +72,12 @@ function Stop({ cancel, disabled }: { cancel: () => void; disabled: boolean }) {
 
 function JobCard({
   job,
+  permanent,
   cancel,
   disabled,
 }: {
   job: ExportJob;
+  permanent?: string;
   cancel: () => void;
   disabled: boolean;
 }) {
@@ -206,12 +210,14 @@ function JobCard({
           </details>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Button asChild className="ot-primary">
-              <a href={'/api/ozon-export?id=' + job.id} download>
+              <a href={permanent ?? '/api/ozon-export?id=' + job.id} download>
                 <Download />
                 Скачать ZIP · {sizeLabel(job.bytes)}
               </a>
             </Button>
-            <small className="oe-small">До {jobTime(job.expiresAt)} мск</small>
+            <small className="oe-small">
+              {permanent ? 'Сохранено в истории карточек' : 'До ' + jobTime(job.expiresAt) + ' мск'}
+            </small>
           </div>
         </>
       )}
@@ -224,7 +230,16 @@ function JobCard({
   );
 }
 
-export function ExportHistory({ jobs, pending, execute }: ReturnType<typeof useExports>) {
+export function ExportHistory({
+  ozonId,
+  jobs,
+  pending,
+  execute,
+  versions,
+}: ReturnType<typeof useExports> & {
+  ozonId: string;
+  versions?: CardVersion[];
+}) {
   return (
     <section id="archives" className="ot-panel oe-history" aria-label="Мои архивы">
       <header className="flex flex-wrap items-center justify-between gap-2">
@@ -245,13 +260,18 @@ export function ExportHistory({ jobs, pending, execute }: ReturnType<typeof useE
         <div className="oe-empty">
           <FileArchive size={34} strokeWidth={1.5} />
           <h3 className="font-medium">Здесь появится ваш ZIP</h3>
-          <p className="oe-small">Файл будет доступен для скачивания 24 часа с момента сборки.</p>
+          <p className="oe-small">
+            Список показывает последние 24 часа. Старые версии товаров доступны в истории карточек.
+          </p>
         </div>
       ) : (
         jobs.map((job) => (
           <JobCard
             key={job.id}
             job={job}
+            permanent={
+              versions?.some((v) => v.id === job.id) ? downloadUrl(ozonId, job.id) : undefined
+            }
             disabled={!!pending}
             cancel={() => void execute({ action: 'cancel', id: job.id })}
           />

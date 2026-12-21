@@ -7,7 +7,7 @@ import { isPerfAccessError, PerformanceReportError, submitCpoDailyReport } from 
 import {
   collectReports, cpoPlan, cpoReportPlan, expenseEvidence, type DailyCpoReport,
 } from './perf-report-plan';
-import { eligibleCampaigns, incompleteExpenseDays, readExpense, reportCsv, runPerfStage } from './perf-report-stage';
+import { eligibleCampaigns, incompleteExpenseDays, readExpense, runPerfStage } from './perf-report-stage';
 import type { StageContext, StageResult } from './types';
 
 export function syncPerfCpoDailyStage(ctx: StageContext): Promise<StageResult> {
@@ -29,9 +29,8 @@ export function syncPerfCpoDailyStage(ctx: StageContext): Promise<StageResult> {
       if (evidence) evidence.allSkuReport = [];
       try {
         reports = await collectReports(span, async (part) => {
-          if (ctx.deadlineAt && Date.now() >= ctx.deadlineAt) throw new PerformanceReportError();
-          const uuid = await submitCpoDailyReport(client, part);
-          return cpoReportPlan(await reportCsv(client, uuid, ctx.deadlineAt), part);
+          const csv = await stage.queue.csv(() => submitCpoDailyReport(client, part));
+          return cpoReportPlan(csv, part);
         });
         if (evidence) evidence.allSkuReport = reports;
       } catch (cause) {

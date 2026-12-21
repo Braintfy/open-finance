@@ -69,8 +69,8 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: false, error: msg }, { status: 400 });
     }
 
-    if (body.marketplace === 'wb') {
-      return NextResponse.json({ ok: false, error: 'Подключите WB в разделе «Перенос товаров» для проверки продавца.' }, { status: 400 });
+    if (body.marketplace !== 'ozon') {
+      return NextResponse.json({ ok: false, error: 'Подключите площадку в её разделе интеграций для проверки продавца.' }, { status: 400 });
     }
     const gate = await canAddAccount({
       tenantId: session.tenantId,

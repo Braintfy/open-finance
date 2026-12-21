@@ -4,7 +4,7 @@ title: Mac health and production release
 read_when: Check Mac health, release the hub or recover a release
 owns: []
 sources: ["deploy/macos/status.sh", "docs/DEPLOY_MAC.md"]
-updated: 2026-12-20
+updated: 2026-12-21
 ---
 
 <!-- // PURPOSE: Check and release the private Mac hub without disturbing other sessions. -->
@@ -55,7 +55,7 @@ tar -xOf "$bundle" db.dump | { of_pg_restore --file=/dev/null && cat >/dev/null;
 ## Deploy and verify
 
 - Before restarting, check for active ZIP builds (`.part` files in `~/.openfinance-ozon-exports`).
-  Finished ZIPs expire after 24 h. Check cache size and stale files when present. The timer resumes on startup.
+  Temporary ZIPs expire after 24 h. Inspect private product version capacity and incomplete pairs via status.sh. Durable product ZIPs in `~/.openfinance-ozon-history` have no TTL and are outside the DB backup. Check cache size and stale files when present. The timer resumes on startup.
 - Run the standard command only for an authorized release. It pulls fast-forward only, stops the app while building and checks health after restart. Do not use `--during-sync` or bypass a lock.
 
   ```bash

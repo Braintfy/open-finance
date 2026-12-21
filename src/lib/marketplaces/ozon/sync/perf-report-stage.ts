@@ -7,11 +7,9 @@ import {
   ozonPerfCampaigns, ozonPerfCpoDaily, ozonPerfExpenseDaily, ozonPerfPhrases, ozonPerfSkuStats,
 } from '@/lib/db/schema/marketplaces';
 import { invalidateOzonAnalyticsCache } from '../analytics-cache';
-import { matchingReport, recentReports } from '../performance/report-history';
-import type { OzonPerformanceClient } from '../performance/client';
-import {
-  downloadReport, getExpenseDaily, isPerfAccessError, PerformanceReportError, waitForReport,
-} from '../performance/endpoints';
+import { PerformanceReportQueue } from '../performance/report-history';
+import { OzonPerfDeadlineError, type OzonPerformanceClient } from '../performance/client';
+import { getExpenseDaily, isPerfAccessError, PerformanceReportError } from '../performance/endpoints';
 import type { PerfPeriod } from './perf-period';
 import {
   campaignEligible, collectReports, expenseEvidence, expensePlan, expenseSnapshot, incompleteDays, incompleteExpenses,
@@ -34,6 +32,7 @@ async function campaignsFor(scope: Scope) {
 type Stage = {
   scope: Scope;
   client: OzonPerformanceClient;
+  queue: PerformanceReportQueue;
   campaigns: Awaited<ReturnType<typeof campaignsFor>>;
   span: PerfPeriod;
   perfSnapshot: StageContext['perfSnapshot'];
@@ -66,12 +65,21 @@ export function runPerfStage(ctx: StageContext, run: (stage: Stage) => Promise<v
     let itemsProcessed = 0;
     let error: string | undefined;
     const warnings = new Set<string>();
-    const fail = (cause: unknown) => { error ??= safePerfError(cause); };
+    const fail = (cause: unknown) => {
+      const reason = safePerfError(cause);
+      if (!error) error = reason;
+      else if (reason !== error && warnings.size < 8) warnings.add(reason);
+    };
     try {
       const span = perfWindow(ctx, ctx.jobStartedAt);
       const campaigns = await campaignsFor(scope);
+      const snapshot = ctx.perfSnapshot ?? {};
+      if (snapshot.queue?.client !== ctx.perfClient) {
+        const scheduledAt = ctx.deadlineAt && !ctx.overrideFromDate && !ctx.overrideToDate ? ctx.jobStartedAt : undefined;
+        snapshot.queue = new PerformanceReportQueue(ctx.perfClient, { scheduledAt, deadlineAt: ctx.deadlineAt });
+      }
       await run({
-        scope, campaigns, span, client: ctx.perfClient, perfSnapshot: ctx.perfSnapshot, fail,
+        scope, campaigns, span, client: ctx.perfClient, perfSnapshot: snapshot, queue: snapshot.queue, fail,
         warn(message) { if (warnings.size < 8) warnings.add(message); },
         committed(count) {
           itemsProcessed += count;
@@ -90,12 +98,6 @@ export function runPerfStage(ctx: StageContext, run: (stage: Stage) => Promise<v
     }
     return { ok: !error, error, itemsProcessed, itemsTotal: itemsProcessed, warnings: [...warnings] };
   });
-}
-
-export async function reportCsv(client: OzonPerformanceClient, uuid: string, deadlineAt?: number) {
-  // Even a small SEARCH_PHRASES report may take more than four minutes to generate.
-  const path = await waitForReport(client, uuid, { maxAttempts: 60, intervalMs: 10_000, deadlineAt });
-  return downloadReport(client, path, uuid);
 }
 
 type CampaignRow = { date: string; campaignId: string; sku: string };
@@ -136,24 +138,24 @@ export function runCampaignReport<K extends { date: string }, T extends Campaign
       return;
     }
     const target = report.kind === 'sku' ? ozonPerfSkuStats : ozonPerfPhrases;
-    const history = await recentReports(client);
+    const { queue } = stage;
     for (const { campaignId } of eligible) {
       if (ctx.deadlineAt && Date.now() >= ctx.deadlineAt) {
-        fail(new PerformanceReportError());
+        fail(new OzonPerfDeadlineError());
         warn('Для оставшихся кампаний требуется продолжить загрузку.');
         break;
       }
       try {
         const corrections = new Map<string, CampaignCorrection | null>();
         const rows = await collectReports(span, async (part) => {
-          if (ctx.deadlineAt && Date.now() >= ctx.deadlineAt) throw new PerformanceReportError();
-          const uuid = matchingReport(history, { ...part, kind: report.kind, campaignId }) ??
-            await report.submit(client, part, campaignId);
+          const csv = await queue.csv(
+            () => report.submit(client, part, campaignId), { ...part, kind: report.kind, campaignId },
+          );
           let adjustment = 0;
-          const parsed = report.parse(await reportCsv(client, uuid, ctx.deadlineAt), part, campaignId, (n) => { adjustment += n; });
+          const parsed = report.parse(csv, part, campaignId, (n) => { adjustment += n; });
           if (report.kind === 'sku') {
             const review = await confirmAdjustments({
-              ctx, client, part, campaignId, history, latest, rows: parsed, adjustment, download: (p, id) => reportCsv(p, id, ctx.deadlineAt), warn,
+              ctx, queue, part, campaignId, latest, rows: parsed, adjustment, warn, fail,
             });
             for (const [day, proof] of review) corrections.set(day, proof);
           }
@@ -204,7 +206,7 @@ export function runCampaignReport<K extends { date: string }, T extends Campaign
       } catch (cause) {
         fail(cause);
         warn('Не удалось обновить одну из кампаний. Её данные сохранены без изменений.');
-        if (isPerfAccessError(cause)) break;
+        if (isPerfAccessError(cause) || queue.blocked) break;
       }
     }
   });

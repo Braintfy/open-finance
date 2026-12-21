@@ -72,6 +72,10 @@ export class ExportCache {
     if (!validId.test(id)) throw missing();
     return join(this.root, 'ozon-' + id + '.' + ext);
   }
+  productArchive(id: string) {
+    return this.path(id, 'zip');
+  }
+
   private async available() {
     const space = await statfs(this.root);
     return space.bsize * space.bavail - reserve;

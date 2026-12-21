@@ -6,7 +6,8 @@ import { redirect } from 'next/navigation';
 import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { tenants } from '@/lib/db/schema/tenants';
-import { auth } from '@/lib/auth';
+import { requireTenant } from '@/lib/auth/guards';
+import { readerSettings } from '@/lib/marketplaces/read-accounts';
 import {
   listAccounts,
   toPublicAccountsWithCoverage,
@@ -15,8 +16,7 @@ import type { AccountPublic } from '@/lib/marketplaces/types';
 import { IntegrationsClient } from './integrations-client';
 
 export default async function IntegrationsPage() {
-  const session = await auth();
-  if (!session?.userId || !session.tenantId) redirect('/login');
+  const session = await requireTenant().catch(() => redirect('/login'));
 
   const [tenant] = await db
     .select({ plan: tenants.plan })
@@ -36,9 +36,13 @@ export default async function IntegrationsPage() {
     accountsPublic = [];
   }
 
+  // Preserve the Ozon page if the additional list is temporarily unavailable.
+  const readers = await readerSettings(session).catch(() => undefined);
+
   return (
     <IntegrationsClient
       initialAccounts={accountsPublic}
+      readers={readers}
       tenantPlan={tenant?.plan ?? 'free'}
     />
   );

@@ -140,6 +140,26 @@ done
         self.assertFalse(self.last.exists())
         self.assertFalse(self.attempts.exists())
 
+    def test_recovery_only_after_exhaustion(self):
+        self.invoke(0, '--recover-daily', result=1)
+        self.assertFalse(self.calls.exists())
+        self.attempts.write_bytes(b'20261201 3\n')
+        self.invoke(0, '--recover-daily', '--dry-run', result=1)
+        self.invoke(0, '--recover-daily', '--account=a', result=1)
+        self.invoke(0, result=1)
+        self.assertFalse(self.calls.exists())
+        self.invoke(1, '--recover-daily')
+        self.invoke(3, '--recover-daily')
+        self.assertFalse(self.last.exists())
+        self.assertEqual(self.attempts.read_text().strip(), '20261201 3')
+        self.invoke(0, '--recover-daily')
+        self.assertEqual(self.last.read_text().strip(), '20261201')
+        self.invoke(0, '--recover-daily')
+        self.invoke(0)
+        calls = self.calls.read_text()
+        self.assertEqual(calls.count('--strict --take-over-stale --deadline='), 3)
+        self.assertNotIn('recover-daily', calls)
+
     def test_manual_checks_never_stamp(self):
         self.invoke(0, '--dry-run')
         self.invoke(0, '--now', '--dry-run', hour=1)

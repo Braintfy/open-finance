@@ -161,6 +161,25 @@ class MacStatus(unittest.TestCase):
         self.assertIn("export in progress",result)
         self.assertEqual(part.read_bytes(),b"PRIVATE_SENTINEL")
 
+    def test_private_product_versions_do_not_expire(self):
+        folder = self.root / ".openfinance-ozon-history"
+        folder.mkdir(mode=0o700)
+        key = "d" * 64 + "-" + "1" * 36
+        part = folder / (key + ".zip")
+        part.write_bytes(b"PRIVATE_SENTINEL")
+        part.chmod(0o600)
+        os.utime(part, (1, 1))
+        result = self.probe()
+        self.assertIn("incomplete product archive pair", result)
+        self.assertNotIn(key, result)
+        meta = folder / (key + ".json")
+        meta.write_bytes(b"PRIVATE_SENTINEL")
+        meta.chmod(0o600)
+        result = self.probe()
+        self.assertIn("product versions 1", result)
+        self.assertNotIn("WARN", result)
+        self.assertEqual(part.read_bytes(), b"PRIVATE_SENTINEL")
+
     def test_missed_sync_is_visible_after_successful_hourly_tick(self):
         self.stamp.write_bytes(b"1999-12-31\n")
         (self.root / "state/ozon-sync.attempts").write_bytes((self.due + " 3\n").encode())

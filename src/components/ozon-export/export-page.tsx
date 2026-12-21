@@ -21,6 +21,8 @@ import { Button } from '@/components/ui/button';
 import { storeLabel, type TransferAccount } from '@/lib/product-transfer/model';
 import { maxCsvBytes, maxCsvFiles, type ExportOptions } from '@/lib/ozon-export/types';
 import { ExportHistory } from './export-history';
+import { CardHistory } from './card-history';
+import { useVersions } from './use-card-history';
 import { scopeLabel, sizeLabel } from './format';
 import { useExports } from './use-exports';
 import '../product-transfer/transfer.css';
@@ -74,6 +76,7 @@ function Guide() {
 
 function Builder({ ozonId }: { ozonId: string }) {
   const state = useExports(ozonId);
+  const history = useVersions(ozonId, state.jobs);
   const { pending, running, execute, probe, error } = state;
   const [options, setOptions] = useState(defaults);
   const [files, setFiles] = useState<File[]>([]);
@@ -104,6 +107,7 @@ function Builder({ ozonId }: { ozonId: string }) {
   }
   return (
     <div className="oe-columns">
+      <CardHistory {...state} ozonId={ozonId} history={history} />
       {!!state.jobs?.length && (
         <a href="#archives" className="oe-jump">
           <FileArchive size={16} />
@@ -135,6 +139,11 @@ function Builder({ ozonId }: { ozonId: string }) {
             {options.raw &&
               options.scope !== 'reviews' &&
               ' Остатки по складам, комиссии и реестр документов попадут в закрытую часть архива.'}
+          </p>
+          <p className="oe-small">
+            {options.scope === 'products' && options.raw && options.videos && options.photos
+              ? 'Полный ZIP с товарами останется в истории карточек.'
+              : 'Для истории нажмите «Обновить карточки» вверху. Так можно сохранить товары отдельно от отзывов, со всеми доступными файлами и исходными данными.'}
           </p>
         </fieldset>
         {reviews && (
@@ -277,14 +286,14 @@ function Builder({ ozonId }: { ozonId: string }) {
                   : 'Собрать ZIP'}
           </Button>
           <p className="oe-small">
-            До 8 ГиБ на ZIP · Хранение 24 часа
+            До 8 ГиБ на ZIP · В «Моих архивах» 24 часа
             <br />
             Выгрузка ничего не публикует.
           </p>
         </footer>
       </section>
       <aside className="oe-aside">
-        <ExportHistory {...state} />
+        <ExportHistory {...state} ozonId={ozonId} versions={history.data?.versions} />
         <Guide />
       </aside>
     </div>

@@ -69,6 +69,10 @@ assert.equal(row.ordersRub, 1234.01);
 assert.equal(row.date, '2026-11-01');
 const sku = skuPlan(csv, period, '001');
 const correction = ';Корректировка;;;-1,42;;;;;;';
+for (const invalid of ['1\n2', '1\r2', '1\r\n2', '1\t2']) {
+  const line = correction.replace('-1,42', '"' + invalid + '"');
+  assert.throws(() => skuPlan(csv + '\n' + line, period, '001'));
+}
 const seen: number[] = [];
 assert.deepEqual(skuPlan(csv + '\n' + correction, period, '001', (kop) => seen.push(kop)), sku);
 assert.deepEqual(seen, [-142]);

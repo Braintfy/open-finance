@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import type { OzonClient } from '../marketplaces/ozon/client';
 import { buildArchive } from './archive';
+import { fullCapture, serverHistory, type HistoryStore } from './history-store';
 import {
   ExportCache,
   serverCache,
@@ -66,6 +67,7 @@ export class ExportService {
   constructor(
     private readonly cache: ExportCache = serverCache,
     private readonly build = buildArchive,
+    private readonly versions: HistoryStore | undefined = cache === serverCache ? serverHistory : undefined,
   ) {}
 
   private async history(scope: Scope, ids: string[]) {
@@ -144,6 +146,12 @@ export class ExportService {
         0,
       );
       work.budget = await this.cache.capacity(used, held);
+      if (this.versions && fullCapture(options)) {
+        const remaining = await this.versions.quota(scope);
+        if (remaining - held < 32 * 1024 ** 2)
+          throw new ExportIssue('Недостаточно места в истории карточек. Сохранённые версии остаются доступны.', 507);
+        work.budget = Math.min(work.budget, remaining - held);
+      }
       await this.cache.save(work.record);
       const done = this.run(work, client, files);
       return { job: structuredClone(job), done };
@@ -182,6 +190,14 @@ export class ExportService {
         stage: 'complete',
         expiresAt: new Date(Date.now() + lifetime).toISOString(),
       };
+      if (this.versions && fullCapture(job.options)) {
+        try {
+          await this.versions.save({ ...record, job: final }, this.cache.productArchive(job.id));
+        } catch {
+          final.status = 'partial';
+          final.notes.push('Версия не попала в историю. Скачайте временный ZIP и проверьте свободное место и права на папку.');
+        }
+      }
       await this.cache.save({ ...record, job: final });
     } catch (error) {
       work.committing = true;

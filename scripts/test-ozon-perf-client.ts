@@ -4,15 +4,25 @@
 //   - mergeHistoricalAndOnDemand / periodIncludesToday / todayInMoscow
 // Запуск: pnpm tsx scripts/test-ozon-perf-client.ts
 
+import { strict as assert } from 'node:assert';
 import {
   parseTokenResponse,
   calcTokenTtl,
+  OzonPerfApiError,
+  OzonPerfDeadlineError,
+  type OzonPerformanceClient,
 } from '../src/lib/marketplaces/ozon/performance/client';
 import {
   parseCsv,
   parseSkuStatsRow,
   parseRuNumber,
+  PerformanceReportError,
+  PerformanceReportFailedError,
+  PerformanceReportPendingError,
+  waitForReport,
 } from '../src/lib/marketplaces/ozon/performance/endpoints';
+import { matchingReport, PerformanceReportQueue } from '../src/lib/marketplaces/ozon/performance/report-history';
+import { phrasePlan, safePerfError } from '../src/lib/marketplaces/ozon/sync/perf-report-plan';
 import {
   mergeHistoricalAndOnDemand,
   periodIncludesToday,
@@ -108,6 +118,45 @@ console.log('\n# CSV parser');
   // Пустой текст
   const rows = parseCsv('');
   expect(rows.length === 0, 'empty CSV → empty array');
+}
+
+console.log('\n# Search report, logical CSV records');
+{
+  const span = { dateFrom: '2026-11-01', dateTo: '2026-11-02', windowDays: 2 };
+  const header = 'День;SKU;Название товара;Поисковый запрос;Показы;Клики;CTR (%)';
+  const row = (query: string) => '01.11.2026;007;"A;B";' + query + ';12;3;25,0';
+  const parse = (data: string) => phrasePlan(header + '\n' + data, span, '001');
+  for (const newline of ['\n', '\r\n', '\r']) {
+    const phrase = 'тест; ""две' + newline + 'строки""';
+    const csv = [
+      '\uFEFF"Кампания";"Месяц"', '""', header, row('первая'),
+      row('"' + phrase + '"'), row('последняя'), 'Всего', '',
+    ].join(newline);
+    const raw = parseCsv(csv, true);
+    expect(raw.length === 3 && raw[1]['Поисковый запрос'] === 'тест; "две' + newline + 'строки"',
+      'quoted line break and escaped quotes preserved in the raw cell');
+    const items = phrasePlan(csv, span, '001');
+    expect(items.map((r) => r.phrase).join('|') === 'первая|тест; "две строки"|последняя' &&
+      items[1].sku === '007' && items[1].views === 12 && items[1].clicks === 3,
+      'only the search query is normalized, adjacent records and counts stay intact');
+  }
+  for (const [label, data] of [
+    ['unclosed quote', row('"начало\nпродолжение')],
+    ['stray quote', row('до"после"')],
+    ['text following a closing quote', row('"начало\nконец"х')],
+    ['empty normalized query', row('"\r\n\t"')],
+    ['unsupported control', row('"слово\n\u0001"')],
+    ['leading control', row('"\u000bслово"')],
+    ['oversized query', row('"' + 'а'.repeat(499) + '\nб"')],
+    ['duplicate normalized query', row('"одно\r\nдва"') + '\n' + row('одно два')],
+    ['duplicate with tab', row('"одно\nдва"') + '\n' + row('одно\tдва')],
+    ['bad following row', row('"одно\nдва"') + '\n01.11.2026;007;обрыв'],
+    ['broken count', row('текст').replace(';12;', ';"1\n2";')],
+  ]) {
+    let rejected = false;
+    try { parse(data); } catch (error) { rejected = error instanceof PerformanceReportError; }
+    expect(rejected, 'reject entire phrase report on ' + label);
+  }
 }
 
 console.log('\n# RU number parser');
@@ -248,5 +297,111 @@ console.log('\n# mergeHistoricalAndOnDemand');
   expect(merged.length === 0, 'empty SKU skipped');
 }
 
-console.log(`\n## ${passed} PASS · ${failed} FAIL\n`);
-if (failed > 0) process.exit(1);
+async function checkReportQueue() {
+  const request = { kind: 'phrases' as const, campaignId: '007', dateFrom: '2025-02-01', dateTo: '2025-02-02' };
+  const meta = {
+    UUID: 'prior', state: 'OK', kind: 'SEARCH_PHRASES', createdAt: '2026-12-21T05:45:00+03:00',
+    request: { campaigns: ['007'], groupBy: 'DATE', from: '2025-02-01T00:00:00+03:00', to: '2025-02-02T23:59:59+03:00' },
+  };
+  const history = { items: [{ meta }] };
+  const run = new Date('2026-12-21T07:45:00+03:00');
+  const now = run.getTime() + 30 * 60_000;
+  assert.equal(matchingReport(history, request, now, run), 'prior');
+  assert.equal(matchingReport(history, request, now), null);
+  assert.equal(matchingReport(history, request, now + 2 * 3600_000, run), null);
+  const midnight = new Date('2026-12-21T00:10:00+03:00');
+  const yesterday = { items: [{ meta: { ...meta, createdAt: '2026-12-20T21:45:00+03:00' } }] };
+  assert.equal(matchingReport(yesterday, request, midnight.getTime(), midnight), null);
+  const today = { ...meta, createdAt: run.toISOString(), request: { ...meta.request, to: '2026-12-21T23:59:59+03:00' } };
+  assert.equal(matchingReport({ items: [{ meta: today }] }, { ...request, dateTo: '2026-12-21' }, now, run), null);
+  const late = { ...today, state: 'IN_PROGRESS', createdAt: '2026-12-21T23:59:00+03:00' };
+  const nextDay = new Date('2026-12-22T00:10:00+03:00');
+  assert.equal(matchingReport({ items: [{ meta: late }] }, { ...request, dateTo: '2026-12-21' },
+    nextDay.getTime(), nextDay), null);
+  expect(true, 'only an exact closed-day match qualifies for longer scheduled reuse');
+
+  // A synthetic GET dispatcher has no transport, token or storage.
+  function client(get: (path: string) => unknown) {
+    return { get: async <T>(path: string) => get(path) as T } as OzonPerformanceClient;
+  }
+  const completed = (id: string) => ({ state: 'OK', UUID: id, link: '/api/client/statistics/report?UUID=' + id });
+  let polls = 0;
+  await assert.rejects(waitForReport(client(() => ({ state: ++polls === 1 ? 'NOT_STARTED' : 'IN_PROGRESS' })),
+    'prior', { maxAttempts: 2, intervalMs: 0 }), PerformanceReportPendingError);
+  assert.equal(polls, 2);
+  await assert.rejects(waitForReport(client(() => ({ state: 'ERROR' })), 'prior'), PerformanceReportFailedError);
+  await assert.rejects(waitForReport(client(() => ({ state: 'unknown' })), 'prior'), PerformanceReportError);
+  await assert.rejects(waitForReport(client(() => assert.fail()), 'prior', { deadlineAt: 1 }), OzonPerfDeadlineError);
+  const pending = new PerformanceReportPendingError();
+  pending.message = 'private';
+  assert.equal(safePerfError(pending), new PerformanceReportPendingError().message);
+  assert.notEqual(safePerfError(pending), safePerfError(new PerformanceReportFailedError()));
+  expect(true, 'bounded polling keeps timeout, terminal failure, bad status and scheduler deadline distinct');
+
+  const calls: string[] = [];
+  const prior = { ...meta, createdAt: new Date().toISOString(), state: 'IN_PROGRESS' };
+  const queue = new PerformanceReportQueue(client((path) => {
+    const key = path.split('/').at(-1)!;
+    calls.push(key);
+    if (key === 'externallist') return { items: [{ meta: prior }] };
+    if (key.startsWith('report?')) return 'csv';
+    return completed(key);
+  }));
+  await queue.csv(async () => { calls.push('submit'); return 'cpo'; });
+  assert.equal(await queue.csv(async () => assert.fail(), request), 'csv');
+  assert.deepEqual(calls, ['externallist', 'prior', 'submit', 'cpo', 'report?UUID=cpo', 'prior', 'report?UUID=prior']);
+  expect(true, 'clear an outstanding report before CPO, reuse it only for the matching phrase request');
+
+  const recovered: string[] = [];
+  const afterFailure = new PerformanceReportQueue(client((path) => {
+    const key = path.split('/').at(-1)!;
+    recovered.push(key);
+    if (key === 'externallist') return { items: [{ meta: prior }] };
+    if (key === 'prior') return { state: 'ERROR' };
+    if (key.startsWith('report?')) return 'csv';
+    return completed(key);
+  }));
+  await afterFailure.csv(async () => 'cpo');
+  await afterFailure.csv(async () => 'replacement', request);
+  assert.deepEqual(recovered, ['externallist', 'prior', 'cpo', 'report?UUID=cpo', 'replacement', 'report?UUID=replacement']);
+  expect(true, 'a known terminal failure is not reused by the next stage');
+
+  const paused = new PerformanceReportQueue(client((path) => {
+    if (path.endsWith('/externallist')) return { items: [{ meta: prior }] };
+    throw new PerformanceReportPendingError();
+  }));
+  let submissions = 0;
+  const submit = async () => { submissions++; return 'next'; };
+  await assert.rejects(paused.csv(submit, request), PerformanceReportPendingError);
+  await assert.rejects(paused.csv(submit), PerformanceReportPendingError);
+  assert.equal(submissions, 0);
+  const uncertain = new PerformanceReportQueue(client(() => ({ items: [] })));
+  await assert.rejects(uncertain.csv(async () => { throw new OzonPerfApiError('private', 0, ''); }), OzonPerfApiError);
+  await assert.rejects(uncertain.csv(submit), PerformanceReportPendingError);
+  const expired = new PerformanceReportQueue(client(() => assert.fail()), { deadlineAt: 1 });
+  await assert.rejects(expired.csv(submit), OzonPerfDeadlineError);
+  const limited = new PerformanceReportQueue(client(() => { throw new OzonPerfApiError('private', 429, ''); }));
+  await assert.rejects(limited.csv(submit), { status: 429 });
+  assert.equal(submissions, 0);
+  expect(true, 'pending poll and ambiguous submit both prevent another export during the job');
+
+  const next = new PerformanceReportQueue(client((path) => {
+    if (path.endsWith('/externallist')) return { items: [] };
+    if (path.endsWith('/failed')) return { state: 'ERROR' };
+    if (path.endsWith('/next')) return completed('next');
+    return 'csv';
+  }));
+  await assert.rejects(next.csv(async () => 'failed'), PerformanceReportFailedError);
+  await assert.rejects(next.csv(async () => { throw new OzonPerfApiError('range', 400, ''); }), OzonPerfApiError);
+  assert.equal(await next.csv(submit), 'csv');
+  assert.equal(submissions, 1);
+  expect(true, 'terminal error and rejected range leave the slot free for another request');
+}
+
+checkReportQueue().catch((error: unknown) => {
+  const line = error instanceof Error ? error.stack?.match(/test-ozon-perf-client\.ts:(\d+)/)?.[1] : undefined;
+  expect(false, 'Performance queue assertions', line && 'line ' + line);
+}).finally(() => {
+  console.log(`\n## ${passed} PASS · ${failed} FAIL\n`);
+  if (failed > 0) process.exitCode = 1;
+});

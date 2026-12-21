@@ -1,0 +1,7 @@
+{
+  "date": "2026-12-21",
+  "release": "Ozon card history and marketplace access · 0.65.0",
+  "summary": "Preserve private full Ozon product captures beyond the temporary ZIP window. Compare by product and browse previous versions. Add issuer-verified WB and Yandex Market read credentials. Process quoted multiline Performance queries and serialize report generation. Allow an explicit full recovery after three failed scheduled attempts.",
+  "checks": "86 offline suites against 84 green baseline, 55 tooling checks, typecheck, lint and production build. Disposable PostgreSQL verified seller and tenant isolation, renewal, plan and write races. Chrome at 375, 768 and 1440 px with synthetic issuers checked credentials, date switches, filters, old names, details, permissions, ZIPs, media, update and reload. Verified the host backup by hashes and full decode.",
+  "rollback": "Keep private history and the original account bindings. Older code cannot isolate the additional read credentials. After the first connection, prefer a reviewed forward fix. Never revert across an active sync or archive build. No schema migration or seller write."
+}

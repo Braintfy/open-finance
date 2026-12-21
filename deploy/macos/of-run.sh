@@ -2,6 +2,7 @@
 # PURPOSE: Единая точка запуска служб Open Finance под launchd на macOS.
 #   of-run.sh app                  next start на 0.0.0.0:3000 — ОДИН процесс; ждёт Docker и базу
 #   of-run.sh ozon-sync [--now]    синк Ozon раз в сутки после 05:00 МСК (scripts/sync-ozon-daily.ts)
+#   of-run.sh ozon-sync --recover-daily    полный повтор после разбора трёх неудачных попыток
 #   of-run.sh backup [--now]       бэкап раз в сутки после 04:00 МСК (deploy/macos/of-backup.sh)
 #   of-run.sh postgres             только режим OF_DB_MODE=brew: Postgres 16 из Homebrew
 # Вызывается из plist-ов deploy/macos/launchd/*.plist; руками — для отладки и разового запуска.
@@ -20,6 +21,12 @@ MODE="${1:-}"
 [ -n "$MODE" ] || of_die "использование: of-run.sh app|ozon-sync|backup|postgres [--now]"
 shift
 FORCE=0
+RECOVER=0
+if [ "${1:-}" = "--recover-daily" ]; then
+  [ "$MODE" = ozon-sync ] && [ "$#" -eq 1 ] || of_die "Ожидается только ozon-sync --recover-daily"
+  RECOVER=1
+  shift
+fi
 if [ "${1:-}" = "--now" ]; then FORCE=1; shift; fi
 # Informational and scoped runs cannot satisfy a scheduled full sync.
 if [ "$MODE" = ozon-sync ] && [ "$#" -gt 0 ]; then FORCE=1; fi
@@ -67,9 +74,17 @@ run_ozon_sync() {
     if [ "$saved_day" != "$today" ]; then tries=0; fi
     case "$tries" in
       0|1|2) ;;
-      3) echo "Ozon не завершил синк за три попытки. Проверьте журнал. Следующий запуск завтра."; return 1 ;;
+      3)
+        if [ "$RECOVER" -eq 0 ]; then
+          echo "Ozon не завершил синк за три попытки. Проверьте журнал. Следующий запуск завтра."
+          return 1
+        fi ;;
       *) of_die "неверный счётчик попыток Ozon" ;;
     esac
+  fi
+  if [ "$RECOVER" -eq 1 ]; then
+    [ "$tries" = 3 ] || of_die "Нет трёх неудачных попыток за текущий день."
+    echo "Ручное восстановление полной синхронизации после трёх неудачных попыток."
   fi
   cd "$OF_APP_DIR"
   of_wait_db 120 || of_die "база не готова — повтор в следующий час"
@@ -107,6 +122,10 @@ run_ozon_sync() {
       0) mark_done ;;
       2|3) echo "запуск отложен до следующего часа" ;;
       *)
+        if [ "$RECOVER" -eq 1 ]; then
+          echo "Восстановление не завершено. Счётчик попыток сохранён."
+          return "$rc"
+        fi
         mkdir -p "$OF_STATE_DIR"
         printf '%s %d\n' "$today" "$((tries + 1))" > "$attempts"
         echo "неудачная попытка $((tries + 1)) из 3"

@@ -1,0 +1,6 @@
+<!-- PURPOSE: Local Open Finance tab icon, usable without a public asset server. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <rect width="32" height="32" rx="8" fill="#111827"/>
+  <circle cx="10.5" cy="16" r="5.5" stroke="#fff" stroke-width="3"/>
+  <path d="M20 23V10h8m-8 6h6" stroke="#93c5fd" stroke-width="3" stroke-linejoin="round"/>
+</svg>

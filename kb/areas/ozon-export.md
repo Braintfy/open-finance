@@ -6,8 +6,8 @@ owns: ["src/instrumentation.ts","src/lib/ozon-export/**","src/components/ozon-ex
 sources: ["docs/OZON_EXPORT.md","src/lib/ozon-export/archive.ts","src/lib/ozon-export/jobs.ts","src/lib/ozon-export/media.ts","src/app/api/ozon-export/route.ts","src/components/ozon-export/export-page.tsx"]
 guides: ["transfer","testing"]
 tests: ["ozon-export-*"]
-tags: ["export","ozon-export","photo","csv","reviews","cards","zip","отзывы","отзывы с фото","выгрузка отзывов","выгрузка отзывов с фото","сайт","выгрузка","выгрузка ozon для сайта","выгрузка из озон","выгрузка товаров","выгрузка карточек","все карточки","фото","фотографии","рич-контент"]
-updated: 2026-12-20
+tags: ["история карточек","card history","export","ozon-export","photo","csv","reviews","cards","zip","отзывы","отзывы с фото","выгрузка отзывов","выгрузка отзывов с фото","сайт","выгрузка","выгрузка ozon для сайта","выгрузка из озон","выгрузка товаров","выгрузка карточек","все карточки","фото","фотографии","рич-контент"]
+updated: 2026-12-21
 ---
 <!-- // PURPOSE: Ozon products, reviews and website drafts. -->
 # Ozon products, reviews and website drafts
@@ -27,3 +27,8 @@ updated: 2026-12-20
 4. Verify the 24 h private cache, range requests, limits and restart handling. Keep files outside public
    and Git. Use synthetic actors, browser fixtures and Python zipfile verification. On Mac, authorized
    reads only. Never record actual seller content in receipts or issue trackers.
+5. Full products-only API captures with photos, videos and raw fields also enter private version
+   history. No TTL or automatic eviction. Test expiry and restart, exact scope, missing or corrupt
+   predecessor, media access, download and comparison after repeated date switches. Before upgrading
+   a legacy cache, preserve valid full product ZIPs and matching metadata under the original owner.
+   Never archive reviews with card versions. Check limits and backup scope in the guide.

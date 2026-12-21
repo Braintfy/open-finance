@@ -7,7 +7,7 @@
 
 import { createHash } from 'node:crypto';
 import type { ZodSchema } from 'zod';
-import { looksLikeWbToken } from '@/lib/marketplaces/types';
+import { foreignOzonCredential } from '@/lib/marketplaces/types';
 
 const BASE_URL = 'https://api-performance.ozon.ru';
 const TOKEN_PATH = '/api/client/token';
@@ -234,7 +234,7 @@ export class OzonPerformanceClient {
   readonly deadlineAt?: number;
 
   constructor(creds: OzonPerfCredentials & { deadlineAt?: number }) {
-    if (looksLikeWbToken(creds.clientSecret) || looksLikeWbToken(creds.clientId)) {
+    if (foreignOzonCredential(creds.clientSecret) || foreignOzonCredential(creds.clientId)) {
       throw new Error('Проверьте данные Ozon Performance.');
     }
     this.#creds = { ...creds };

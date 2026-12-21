@@ -179,6 +179,15 @@ export function looksLikeWbToken(value: string): boolean {
   }
 }
 
+// Reject a misplaced Market Api-Key before forwarding credentials to another vendor.
+export function looksLikeMarketKey(value: string): boolean {
+  return /^(?:api-key\s*:\s*|bearer +)?ACMA:/i.test(value.trim());
+}
+
+export function foreignOzonCredential(value: string): boolean {
+  return looksLikeWbToken(value) || looksLikeMarketKey(value);
+}
+
 // Check the account tag before opening its secret, then check the contents for legacy mix-ups.
 export function checkedMarketplaceKey(
   actual: MarketplaceKind,
@@ -187,7 +196,8 @@ export function checkedMarketplaceKey(
 ): string {
   if (actual !== expected) throw new Error('Ключ принадлежит другому маркетплейсу.');
   const key = read();
-  if ((expected === 'wb') !== looksLikeWbToken(key)) {
+  if ((expected === 'wb') !== looksLikeWbToken(key) ||
+      (expected === 'yandex') !== looksLikeMarketKey(key)) {
     throw new Error('Проверьте формат ключа и подключение маркетплейса.');
   }
   return key;
@@ -196,7 +206,7 @@ export function checkedMarketplaceKey(
 function genericCredential(min: number, max: number) {
   return z.string().trim().min(min).max(max)
     .refine((value) => !/[\r\n]/.test(value) && !value.includes('\0'), 'Проверьте формат ключа.')
-    .refine((value) => !looksLikeWbToken(value), 'Подключите токен WB в разделе «Перенос товаров».');
+    .refine((value) => !foreignOzonCredential(value), 'Здесь нужны данные Ozon. Выберите раздел вашей площадки.');
 }
 const clientIdentifier = genericCredential(1, 200);
 const clientSecret = genericCredential(8, 500);

@@ -18,3 +18,11 @@ export const jobTime = (value: string) =>
     hour: '2-digit',
     minute: '2-digit',
   }).format(new Date(value));
+
+// Saved versions can span years or be created in the same minute.
+const versionDate = new Intl.DateTimeFormat('ru-RU', {
+  timeZone: 'Europe/Moscow',
+  dateStyle: 'medium',
+  timeStyle: 'medium',
+});
+export const versionTime = (value: string) => versionDate.format(new Date(value));
